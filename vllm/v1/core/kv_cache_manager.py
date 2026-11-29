@@ -195,6 +195,7 @@ class KVCacheManager:
                     manager.shared_prefix_checkpoint = True
         self.num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
         self.block_pool = self.coordinator.block_pool
+        self.split_device_pools = len(self.coordinator.device_pools) > 1
         self.retained_hit_group_ids = tuple(
             manager.kv_cache_group_id
             for manager in self.coordinator.single_type_managers
@@ -231,7 +232,27 @@ class KVCacheManager:
             The KV cache usage (between 0.0 and 1.0).
 
         """
+        if self.split_device_pools:
+            return max(p.get_usage() for p in self.coordinator.device_pools.values())
         return self.block_pool.get_usage()
+
+    def _fits_device_pools(
+        self,
+        total: int,
+        by_arena: dict[int, int] | None,
+        reserve: int,
+        reserved_by_arena: dict[int, int] | None = None,
+    ) -> bool:
+        if by_arena is None:
+            return total + reserve <= self.block_pool.get_num_free_blocks()
+        # Only untagged headroom (e.g. watermark) applies to every pool.
+        return all(
+            by_arena.get(arena, 0)
+            + reserve
+            + (reserved_by_arena.get(arena, 0) if reserved_by_arena else 0)
+            <= pool.get_num_free_blocks()
+            for arena, pool in self.coordinator.device_pools.items()
+        )
 
     def make_prefix_cache_stats(self) -> PrefixCacheStats | None:
         """Get (and reset) the prefix cache stats.
@@ -388,6 +409,7 @@ class KVCacheManager:
         skip_zeroing_group_ids: tuple[int, ...] = (),
         producer_reserved_blocks: int = 0,
         future_blocks: int = 0,
+        reserved_by_arena: dict[int, int] | None = None,
     ) -> KVCacheBlocks | None:
         """Add slots for a request with new tokens to append.
 
@@ -539,6 +561,7 @@ class KVCacheManager:
         # extends it to resumed requests replaying their output tokens.
         prefill_end = max(request.num_prompt_tokens, request.num_tokens - 1)
 
+        arena_demand: dict[int, int] | None = {} if self.split_device_pools else None
         if full_sequence_must_fit:
             # First check and fail if the full request sequence won't fit.
             full_num_tokens = min(request.num_tokens, self.max_model_len)
@@ -553,10 +576,14 @@ class KVCacheManager:
                 num_tokens_main_model=full_num_tokens,
                 apply_admission_cap=True,
                 prefill_end=prefill_end,
+                arena_demand=arena_demand,
             )
-            required_blocks = num_blocks_to_allocate + watermark_blocks
-            if required_blocks > self.block_pool.get_num_free_blocks():
+            if not self._fits_device_pools(
+                num_blocks_to_allocate, arena_demand, watermark_blocks
+            ):
                 return None
+            if arena_demand is not None:
+                arena_demand.clear()
 
         num_tokens_main_model = total_computed_tokens + num_new_tokens
         num_tokens_need_slot = min(
@@ -588,22 +615,26 @@ class KVCacheManager:
             num_local_computed_tokens=num_local_computed_tokens,
             num_tokens_main_model=num_tokens_main_model,
             prefill_end=prefill_end,
+            arena_demand=arena_demand,
         )
 
         # Keep `reserved_blocks` free for other in-flight sequences, and an
         # additional watermark of headroom for waiting/preempted admissions.
-        available_blocks = self.block_pool.get_num_free_blocks() - reserved_blocks
-        required_blocks = num_blocks_to_allocate + watermark_blocks
-        if required_blocks > available_blocks:
+        reserve = reserved_blocks + watermark_blocks
+        if not self._fits_device_pools(
+            num_blocks_to_allocate, arena_demand, reserve, reserved_by_arena
+        ):
             # Cannot allocate new blocks
             return None
 
         # Native physical/legacy/watermark checks have already passed. Reuse
         # the original step demand/free; never repeat predictors or guards.
         additional_blocks = producer_reserved_blocks + future_blocks
-        if additional_blocks and (
-            max(num_blocks_to_allocate, 0) + watermark_blocks + additional_blocks
-            > available_blocks
+        if additional_blocks and not self._fits_device_pools(
+            max(num_blocks_to_allocate, 0),
+            arena_demand,
+            reserve + additional_blocks,
+            reserved_by_arena,
         ):
             self._producer_budget_rejection_request_id = request.request_id
             return None
@@ -699,7 +730,8 @@ class KVCacheManager:
             block_ids: Set of block IDs to evict from cache.
 
         """
-        self.block_pool.evict_blocks(block_ids)
+        for pool in self.coordinator.device_pools.values():
+            pool.evict_blocks(block_ids)
 
     def reset_prefix_cache(self) -> bool:
         """Reset prefix cache. This function may be used in RLHF
@@ -731,6 +763,10 @@ class KVCacheManager:
 
         """
         events = self.block_pool.take_events()
+        if self.split_device_pools:
+            for arena, pool in self.coordinator.device_pools.items():
+                if arena:
+                    events.extend(pool.take_events())
         for event in events:
             if not isinstance(event, BlockStored):
                 continue
@@ -860,11 +896,25 @@ class KVCacheManager:
             truncated.append(list(group_blocks[:num_blocks]))
         return self.create_kv_cache_blocks(tuple(truncated))
 
-    def take_new_block_ids(self) -> list[int]:
-        """Drain and return new attention block IDs for zeroing."""
+    def take_new_block_ids(
+        self, *, by_arena: dict[int, list[int]] | None = None
+    ) -> list[int]:
+        """Drain new blocks: return arena 0 IDs and put others in by_arena."""
         ids: list[int] = []
-        for mgr in self.coordinator.single_type_managers:
-            ids.extend(mgr.take_new_block_ids())
+        for group, mgr in zip(
+            self.kv_cache_config.kv_cache_groups,
+            self.coordinator.single_type_managers,
+            strict=True,
+        ):
+            new_ids = mgr.take_new_block_ids()
+            if not new_ids:
+                continue
+            if group.arena_id == 0:
+                ids.extend(new_ids)
+            elif by_arena is not None:
+                by_arena.setdefault(group.arena_id, []).extend(new_ids)
+            else:
+                raise ValueError("Nonzero KV arena requires a zeroing destination")
         return ids
 
     def record_blocks_for_zeroing(self, request_id: str, start_token: int) -> None:
@@ -883,19 +933,34 @@ class KVCacheManager:
 
     def take_kv_cache_block_copies(
         self,
+        *,
+        by_arena: dict[int, list[KVCacheBlockCopy]] | None = None,
+        by_group: dict[int, list[KVCacheBlockCopy]] | None = None,
     ) -> tuple[list[KVCacheBlockCopy], list[KVCacheBlock]]:
-        """Drain pending copies and return their retained endpoints."""
-        pending_copies: list[tuple[KVCacheBlock, KVCacheBlock]] = []
-        for mgr in self.coordinator.single_type_managers:
-            pending_copies.extend(mgr.take_pending_cow_copies())
-        copies = [
-            KVCacheBlockCopy(
-                src_block_id=source_block.block_id,
-                dst_block_id=cow_block.block_id,
+        """Drain copies by arena and return retained endpoints from every pool."""
+        copies: list[KVCacheBlockCopy] = []
+        retained_blocks: list[KVCacheBlock] = []
+        for gid, (group, mgr) in enumerate(
+            zip(
+                self.kv_cache_config.kv_cache_groups,
+                self.coordinator.single_type_managers,
+                strict=True,
             )
-            for source_block, cow_block in pending_copies
-        ]
-        retained_blocks = [block for pair in pending_copies for block in pair]
+        ):
+            pending = mgr.take_pending_cow_copies()
+            if not pending:
+                continue
+            if by_group is not None:
+                destination = by_group.setdefault(gid, [])
+            elif group.arena_id == 0:
+                destination = copies
+            elif by_arena is not None:
+                destination = by_arena.setdefault(group.arena_id, [])
+            else:
+                raise ValueError("Nonzero KV arena requires a CoW destination")
+            for src, dst in pending:
+                destination.append(KVCacheBlockCopy(src.block_id, dst.block_id))
+                retained_blocks.extend((src, dst))
         return copies, retained_blocks
 
     def take_boundary_state_offloads(

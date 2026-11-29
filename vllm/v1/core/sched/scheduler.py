@@ -39,7 +39,7 @@ from vllm.v1.core.encoder_cache_manager import (
 )
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
-from vllm.v1.core.kv_cache_utils import KVCacheBlock
+from vllm.v1.core.kv_cache_utils import KVCacheBlock, KVCacheBlockCopy
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import (
     CachedRequestData,
@@ -368,6 +368,18 @@ class Scheduler(SchedulerInterface):
             for manager in self.kv_cache_manager.coordinator.single_type_managers
             if not isinstance(manager.kv_cache_spec, MambaSpec)
         )
+        self._spec_step_by_arena: dict[int, int] = {}
+        if self.kv_cache_manager.split_device_pools:
+            for group, manager in zip(
+                kv_cache_config.kv_cache_groups,
+                self.kv_cache_manager.coordinator.single_type_managers,
+                strict=True,
+            ):
+                if not isinstance(manager.kv_cache_spec, MambaSpec):
+                    arena = group.arena_id
+                    self._spec_step_by_arena[arena] = self._spec_step_by_arena.get(
+                        arena, 0
+                    ) + cdiv(num_spec_decode_tokens, manager.block_size)
         # Bind after construction so connectors can access the cache manager.
         if self.connector is not None:
             self.connector.bind_kv_cache_manager(self.kv_cache_manager)
@@ -402,9 +414,12 @@ class Scheduler(SchedulerInterface):
         self.mamba_has_prefill_checkpoint_blocks = bool(mamba_specs) and all(
             spec.num_prefill_checkpoint_blocks > 0 for spec in mamba_specs
         )
-        self.mamba_checkpoint_layouts = tuple(dict.fromkeys(
-            (spec.block_size, spec.prefill_checkpoint_alignment) for spec in mamba_specs
-        ))
+        self.mamba_checkpoint_layouts = tuple(
+            dict.fromkeys(
+                (spec.block_size, spec.prefill_checkpoint_alignment)
+                for spec in mamba_specs
+            )
+        )
         # Fine-grained hits reuse the prompt's hash-aligned Mamba checkpoint.
         # Split there only if the backend cannot save it within the final chunk.
         self.mamba_partial_cache_hit = (
@@ -1306,16 +1321,21 @@ class Scheduler(SchedulerInterface):
                     )
 
                 reserved_blocks = 0
+                arena_reserve = None
                 if load_kv_async:
                     # An async load holds its blocks for the whole transfer with
                     # no forward progress and isn't preemptible here. Admit it
                     # only if it fits in (free - other in-flight reservations)
                     # plus its own spec decode step blocks, to avoid deadlock and
                     # predictable preemptions.
-                    reserved_blocks = (
-                        self._inflight_prefill_reserved_blocks()
-                        + self._spec_decode_step_blocks
-                    )
+                    if self.kv_cache_manager.split_device_pools:
+                        arena_reserve = self._spec_step_by_arena.copy()
+                        self._inflight_prefill_reserved_blocks(arena_reserve)
+                    else:
+                        reserved_blocks = (
+                            self._inflight_prefill_reserved_blocks()
+                            + self._spec_decode_step_blocks
+                        )
 
                 # Replayed tokens are already counted in the adopted hit; a
                 # chunk that ends inside the replayed range needs no new slots.
@@ -1336,6 +1356,7 @@ class Scheduler(SchedulerInterface):
                     num_encoder_tokens=num_encoder_tokens,
                     full_sequence_must_fit=self.scheduler_reserve_full_isl,
                     reserved_blocks=reserved_blocks,
+                    reserved_by_arena=arena_reserve,
                     has_scheduled_reqs=bool(self.running),
                 )
 
@@ -1558,16 +1579,25 @@ class Scheduler(SchedulerInterface):
                 boundary_state_offloads=boundary_state_offloads,
             )
 
-        kv_cache_block_copies, cow_retained_blocks = (
-            self.kv_cache_manager.take_kv_cache_block_copies()
+        copies_by_arena: dict[int, list[KVCacheBlockCopy]] = {}
+        copies_by_group = (
+            {}
+            if self.cache_config.use_kda_recoverssm and self.use_v2_model_runner
+            else None
         )
-        if kv_cache_block_copies:
+        kv_cache_block_copies, cow_retained_blocks = (
+            self.kv_cache_manager.take_kv_cache_block_copies(
+                by_arena=copies_by_arena, by_group=copies_by_group
+            )
+        )
+        if cow_retained_blocks:
             # The copies run with this step's execution; the first non-empty
             # step at or after it gets seq `sched_step_seq + 1` (0-token steps
             # do not advance the seq), and its completion implies the copies
             # have run.
             self._free_cow_retained_blocks(cow_retained_blocks, self.sched_step_seq + 1)
-        pending_kv_cache_block_copies = kv_cache_block_copies or None
+        zero_by_arena: dict[int, list[int]] = {}
+        new_block_ids_to_zero = self._get_new_block_ids_to_zero(by_arena=zero_by_arena)
 
         # Dynamic speculative decoding: compute optimal K
         num_spec_tokens_to_schedule = self.num_spec_tokens
@@ -1600,9 +1630,12 @@ class Scheduler(SchedulerInterface):
             # the previous and the current steps.
             finished_req_ids=self.finished_req_ids,
             free_encoder_mm_hashes=self.encoder_cache_manager.get_freed_mm_hashes(),
-            new_block_ids_to_zero=self._get_new_block_ids_to_zero(),
+            new_block_ids_to_zero=new_block_ids_to_zero,
+            new_block_ids_to_zero_by_arena=zero_by_arena or None,
             has_sync_kv_loads=has_sync_kv_loads,
-            kv_cache_block_copies=pending_kv_cache_block_copies,
+            kv_cache_block_copies=kv_cache_block_copies or None,
+            kv_cache_block_copies_by_arena=copies_by_arena or None,
+            kv_cache_block_copies_by_group=copies_by_group or None,
             kv_connector_block_state=kv_connector_block_state,
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
             ec_manager_metadata=self.encoder_cache_manager.get_manager_metadata(),
@@ -1647,11 +1680,17 @@ class Scheduler(SchedulerInterface):
     ) -> KVConnectorMetadata:
         return connector.build_connector_meta(scheduler_output)
 
-    def _get_new_block_ids_to_zero(self) -> list[int] | None:
+    def _get_new_block_ids_to_zero(
+        self, *, by_arena: dict[int, list[int]] | None = None
+    ) -> list[int] | None:
         # Drain new attention block ids every step so the manager-side list
         # does not grow unbounded; only kv-cache zeroing consumes them.
-        new_block_ids_to_zero = self.kv_cache_manager.take_new_block_ids()
+        new_block_ids_to_zero = self.kv_cache_manager.take_new_block_ids(
+            by_arena=by_arena
+        )
         if not self.needs_kv_cache_zeroing:
+            if by_arena is not None:
+                by_arena.clear()
             return None
         return new_block_ids_to_zero or None
 
@@ -3180,7 +3219,9 @@ class Scheduler(SchedulerInterface):
             except Exception as exc:
                 budget.fault("forget_" + type(exc).__name__, request.request_id)
 
-    def _request_remaining_blocks(self, request: Request) -> int:
+    def _request_remaining_blocks(
+        self, request: Request, arena_demand: dict[int, int] | None = None
+    ) -> int:
         """Blocks `request` still needs to hold its full sequence and be promoted."""
         full_num_tokens = min(request.num_tokens, self.max_model_len)
         num_tokens = full_num_tokens
@@ -3196,6 +3237,7 @@ class Scheduler(SchedulerInterface):
             num_tokens_main_model=full_num_tokens,
             apply_admission_cap=True,
             prefill_end=max(request.num_prompt_tokens, request.num_tokens - 1),
+            arena_demand=arena_demand,
         )
 
     def _set_kv_fetch_stage(self, request: Request, stage: str | None) -> None:
@@ -3208,12 +3250,15 @@ class Scheduler(SchedulerInterface):
                 kv_fetch_stages[request] = stage
                 self._kv_fetch_counts[stage] += 1
 
-    def _inflight_prefill_reserved_blocks(self) -> int:
+    def _inflight_prefill_reserved_blocks(
+        self, arena_demand: dict[int, int] | None = None
+    ) -> int:
         """Num blocks in-flight prefills still need to finish (their reservation)."""
         budget = getattr(self, "_hot_tail_budget", None)
         if budget is None or budget.failed:
             return sum(
-                self._request_remaining_blocks(req) for req in self._inflight_prefills
+                self._request_remaining_blocks(req, arena_demand)
+                for req in self._inflight_prefills
             )
         try:
             budget.begin_legacy()
@@ -3221,7 +3266,7 @@ class Scheduler(SchedulerInterface):
             budget.fault("legacy_begin_" + type(exc).__name__)
         total = 0
         for req in self._inflight_prefills:
-            amount = self._request_remaining_blocks(req)
+            amount = self._request_remaining_blocks(req, arena_demand)
             total += amount
             try:
                 budget.record_legacy(req, amount)

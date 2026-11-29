@@ -9,7 +9,7 @@ from torch import nn
 from transformers import Glm5NextTextConfig
 
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
 from vllm.distributed import divide
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.linear import (
@@ -45,6 +45,7 @@ from vllm.model_executor.utils import (
 )
 from vllm.platforms import current_platform
 from vllm.third_party.flash_linear_attention.ops.kda import FusedRMSNormGated
+from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.worker.workspace import current_workspace_manager
@@ -160,6 +161,37 @@ def _resolve_kda_prefill_backend(
     return "flashkda" if supported and backend != "triton" else "triton"
 
 
+def glm_kda_state_dtypes(
+    model_dtype: torch.dtype, cache_config: CacheConfig
+) -> tuple[torch.dtype, ...]:
+    dtypes = MambaStateDtypeCalculator.kda_state_dtype(
+        model_dtype, cache_config.mamba_cache_dtype, cache_config.mamba_ssm_cache_dtype
+    )
+    if cache_config.use_kda_recoverssm:
+        return MambaStateDtypeCalculator.append_kda_recoverssm_record(
+            dtypes, model_dtype
+        )
+    return dtypes
+
+
+def glm_kda_state_shapes(
+    tp_size: int,
+    heads: int,
+    head_dim: int,
+    conv_size: int,
+    num_spec: int,
+    recover: bool,
+) -> tuple[tuple[int, ...], ...]:
+    shapes = MambaStateShapeCalculator.kda_state_shape(
+        tp_size, heads, head_dim, conv_kernel_size=conv_size, num_spec=num_spec
+    )
+    if recover:
+        return MambaStateShapeCalculator.append_kda_recoverssm_record(
+            shapes, heads, head_dim, tp_size, spec_query_len=1 + num_spec
+        )
+    return shapes
+
+
 class Glm5NextLinearAttention(GatedDeltaNetAttention):
     head_dim: int
     num_heads: int
@@ -175,30 +207,38 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             prefill_checkpoint_alignment=alignment,
         )
 
-    def get_state_dtype(
-        self,
-    ) -> tuple[torch.dtype, torch.dtype]:
+    def get_attn_backend(self) -> type[AttentionBackend]:
+        if self.cache_config.use_kda_recoverssm:
+            from vllm.models.kimi_k3.nvidia.kda_metadata import (
+                KimiK3KDAAttentionBackend,
+            )
+
+            return KimiK3KDAAttentionBackend
+        return super().get_attn_backend()
+
+    @property
+    def gate_lower_bound(self) -> float | None:
+        return self.kda_lower_bound
+
+    def get_state_dtype(self) -> tuple[torch.dtype, ...]:
         if self.model_config is None or self.cache_config is None:
             raise ValueError("model_config and cache_config must be set")
-        return MambaStateDtypeCalculator.kda_state_dtype(
-            self.model_config.dtype,
-            self.cache_config.mamba_cache_dtype,
-            self.cache_config.mamba_ssm_cache_dtype,
-        )
+        return glm_kda_state_dtypes(self.model_config.dtype, self.cache_config)
 
     def get_state_shape(
         self,
-    ) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    ) -> tuple[tuple[int, ...], ...]:
         # conv_state width must include num_spec so the spec-decode conv update
         # (causal_conv1d_update with num_accepted_tokens + max_query_len) can
         # slide the window across the draft-verify tokens without reading past
         # the allocated width. Matches qwen_gdn_linear_attn.get_state_shape.
-        return MambaStateShapeCalculator.kda_state_shape(
+        return glm_kda_state_shapes(
             self.tp_size,
             self.num_heads,
             self.head_dim,
-            conv_kernel_size=self.conv_size,
-            num_spec=self.num_spec,
+            self.conv_size,
+            self.num_spec,
+            self.cache_config.use_kda_recoverssm,
         )
 
     def __init__(
@@ -224,8 +264,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         projection_size = self.head_dim * self.num_heads
         self.local_projection_size = divide(projection_size, self.tp_size)
 
-        _, recurrent_state_shape = self.get_state_shape()
-        _, recurrent_state_dtype = self.get_state_dtype()
+        recurrent_state_shape = self.get_state_shape()[1]
+        recurrent_state_dtype = self.get_state_dtype()[1]
         scatter_states.register_warmup(
             state_shape=recurrent_state_shape,
             state_dtype=recurrent_state_dtype,
@@ -525,14 +565,13 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         )  # noqa: E501
         num_actual_tokens = attn_metadata_narrowed.num_actual_tokens
         # Spec-decode metadata (all None when speculative decoding is disabled).
-        spec_sequence_masks = attn_metadata_narrowed.spec_sequence_masks
         spec_query_start_loc = attn_metadata_narrowed.spec_query_start_loc
         spec_state_indices_tensor = attn_metadata_narrowed.spec_state_indices_tensor
         spec_token_indx = attn_metadata_narrowed.spec_token_indx
         non_spec_token_indx = attn_metadata_narrowed.non_spec_token_indx
         num_accepted_tokens = attn_metadata_narrowed.num_accepted_tokens
         num_spec_decodes = attn_metadata_narrowed.num_spec_decodes
-        use_spec = spec_sequence_masks is not None and num_spec_decodes > 0
+        use_spec = num_spec_decodes > 0
         # Safe-gate checkpoints use the bounded sigmoid variant.
         safe_gate = self.kda_safe_gate
         lower_bound = self.kda_lower_bound
@@ -542,7 +581,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         g1 = g1[:, :num_actual_tokens]
         beta = beta[:, :num_actual_tokens]
 
-        (conv_state, recurrent_state) = constant_caches
+        conv_state, recurrent_state, *records = constant_caches
         # conv_state must be (..., dim, width-1) for the conv kernels.
         # DS layout stores it that way directly; SD layout needs a transpose.
         # Layout is process-global and resolved once at init (see __init__).
@@ -603,7 +642,9 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             assert spec_state_indices_tensor is not None
             assert num_accepted_tokens is not None
             conv_idx = spec_state_indices_tensor[:, 0][:num_spec_decodes]
-            conv_mql = spec_state_indices_tensor.size(-1)
+            conv_mql = (
+                1 + self.num_spec if records else spec_state_indices_tensor.size(-1)
+            )
             qkv_spec = causal_conv1d_update(
                 qkv_spec,
                 conv_state,
@@ -663,7 +704,32 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             if non_spec_token_indx is None or non_spec_token_indx.numel() == 0
             else None
         )
-        if use_spec:
+        if use_spec and records:
+            from vllm.models.kimi_k3.nvidia.ops.recoverssm import kda_recoverssm_verify
+
+            assert (
+                spec_query_start_loc is not None
+                and spec_state_indices_tensor is not None
+            )
+            correction, key_gate = records
+            core_attn_out_spec = kda_recoverssm_verify(
+                q=_rearr(q_spec),
+                k=_rearr(k_spec),
+                v=_rearr(v_spec),
+                raw_g=g1_spec,
+                raw_beta=beta_spec,
+                A_log=self.A_log.view(self.local_num_heads),
+                dt_bias=self.dt_bias,
+                lower_bound=lower_bound,
+                checkpoint_state=recurrent_state,
+                correction_cache=correction,
+                kg_cache=key_gate,
+                query_start_loc=spec_query_start_loc[: num_spec_decodes + 1],
+                state_indices=spec_state_indices_tensor[:num_spec_decodes, 0],
+                spec_query_len=1 + self.num_spec,
+                out=spec_out,
+            )
+        elif use_spec:
             assert spec_state_indices_tensor is not None
             assert num_accepted_tokens is not None
             assert spec_query_start_loc is not None

@@ -496,7 +496,8 @@ async fn chat_completion_chunk_stream(
             }
         }
     }
-    Ok(())
+    error!("chat stream ended before the terminal done event");
+    bail_server_error!("The chat completion stream ended before generation completed.");
 }
 
 fn usage_chunk(
@@ -837,8 +838,57 @@ mod tests {
 
     use super::{
         ApiServerOptions, ChatCompletionStreamResponse, ResponseOptions, StreamResponseEnvelope,
-        block_delta_chunk, chat_completion_chunk_stream, final_chunk,
+        block_delta_chunk, chat_completion_chunk_stream, chat_completion_sse_stream, final_chunk,
     };
+
+    #[tokio::test]
+    async fn chat_stream_eof_without_done_emits_an_error_before_the_sse_sentinel() {
+        for partial_output in [false, true] {
+            let mut events = vec![Ok(ChatEvent::Start {
+                prompt_token_ids: vec![1].into(),
+                prompt_logprobs: None,
+            })];
+            if partial_output {
+                events.push(Ok(ChatEvent::BlockDelta {
+                    index: 0,
+                    kind: AssistantBlockKind::Text,
+                    delta: "partial".to_string(),
+                    token_count: None,
+                }));
+            }
+            let chunks = chat_completion_chunk_stream(
+                stream::iter(events),
+                "chatcmpl-test".to_string(),
+                "model".to_string(),
+                1,
+                ApiServerOptions::default(),
+                ResponseOptions {
+                    include_usage: true,
+                    ..Default::default()
+                },
+            );
+            let response = crate::utils::sse_response(chat_completion_sse_stream(chunks), None);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let body = std::str::from_utf8(&bytes).unwrap();
+            let data: Vec<_> = body
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .collect();
+            assert_eq!(data.last(), Some(&"[DONE]"));
+            let payloads: Vec<serde_json::Value> = data[..data.len() - 1]
+                .iter()
+                .map(|data| serde_json::from_str(data).unwrap())
+                .collect();
+            assert_eq!(payloads[0]["choices"][0]["delta"]["role"], "assistant");
+            assert_eq!(payloads.len(), if partial_output { 3 } else { 2 });
+            if partial_output {
+                assert_eq!(payloads[1]["choices"][0]["delta"]["content"], "partial");
+            }
+            assert_eq!(payloads.last().unwrap()["error"]["type"], "server_error");
+            assert!(payloads.iter().all(|value| value.get("usage").is_none()));
+            assert!(payloads.iter().all(|value| value["choices"][0]["finish_reason"].is_null()));
+        }
+    }
 
     /// Terminal usage with the given engine-level counts and zero reasoning tokens.
     fn done_usage(

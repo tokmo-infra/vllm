@@ -611,8 +611,7 @@ class AnthropicServingMessages(OpenAIServingChat):
 
         kv = anthropic_request.kv_transfer_params or {}
         producer = (
-            kv.get("do_remote_decode") is True
-            and bool(kv.get("transfer_id"))
+            kv.get("do_remote_decode") is True and bool(kv.get("transfer_id"))
             and anthropic_request.max_tokens == 1
         )
         return ChatCompletionRequest(

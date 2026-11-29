@@ -1441,6 +1441,8 @@ class KVCacheTensor:
     block_stride: int
     offset: int = 0  # byte offset of layers[0]'s block 0
     host_resident: bool = False
+    # Groups may alias rows only inside the same backing allocation.
+    arena_id: int = 0
 
 
 class KVCacheGroupRole(str, Enum):
@@ -1468,6 +1470,8 @@ class KVCacheGroupSpec:
     # source group after a connector load.
     enable_kv_transfer: bool = True
     role: KVCacheGroupRole = KVCacheGroupRole.DEFAULT
+    # A block ID is unique within its arena. All layers in a group share it.
+    arena_id: int = 0
 
 
 @dataclass

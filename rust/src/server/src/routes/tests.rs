@@ -61,6 +61,8 @@ use crate::lora::LoadLoraError;
 use crate::render::RenderState;
 use crate::state::AppState;
 
+mod glm47_sse;
+
 fn request_output(
     request_id: &str,
     new_token_ids: Vec<u32>,
@@ -2733,6 +2735,95 @@ async fn wrong_model_returns_not_found() {
         .expect("call app");
 
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn stateless_responses_require_full_input_instead_of_previous_response_id() {
+    let history = json!([
+        {"role": "user", "content": "first question"},
+        {"role": "assistant", "content": "first answer"},
+        {"role": "user", "content": "next question"}
+    ]);
+    let (mut app, engine_task) = test_app_with_backend_and_engine_request_check(
+        Arc::new(FakeChatBackend::new()),
+        |request| {
+            let expected = bytes_to_token_ids(
+                b"user: first question\nassistant: first answer\nuser: next question\n",
+            );
+            assert!(
+                request.prompt_token_ids.as_ref().unwrap().starts_with(&expected)
+            );
+        },
+    )
+    .await;
+    let post = |body: serde_json::Value| {
+        Request::post("/v1/responses")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+
+    let response = app
+        .call(post(json!({
+            "input": history,
+            "previous_response_id": null,
+            "store": true,
+        })))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+    let response: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(response["status"], "completed");
+    let id = response["id"].as_str().unwrap();
+    assert!(id.starts_with("resp_"));
+
+    for previous_id in [id, "resp_placeholder"] {
+        for stream in [false, true] {
+            for input in [json!("next question"), history.clone()] {
+                let rejected = app
+                    .call(post(json!({
+                        "input": input,
+                        "previous_response_id": previous_id,
+                        "store": true,
+                        "stream": stream,
+                    })))
+                    .await
+                    .unwrap();
+                assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+                let bytes = to_bytes(rejected.into_body(), 4096).await.unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(body, json!({"error": {
+                    "type": "invalid_request_error",
+                    "code": "previous_response_id_unsupported",
+                    "param": "previous_response_id",
+                    "message": "This endpoint does not store response history. Remove previous_response_id and resend the full conversation in input."
+                }}));
+            }
+        }
+
+        for (method, uri) in [
+            ("GET", format!("/v1/responses/{previous_id}")),
+            ("POST", format!("/v1/responses/{previous_id}/cancel")),
+        ] {
+            let missing = app
+                .call(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+            let bytes = to_bytes(missing.into_body(), 4096).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["error"]["code"], "not_found");
+        }
+    }
+    engine_task.finish().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

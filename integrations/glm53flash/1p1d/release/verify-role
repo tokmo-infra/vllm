@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+set -euo pipefail
+role=$1
+case $role in
+  p) native=7617641f874d021c748b3476ed25ece07f67e477c4ff6bd45de052fddb3a7c67;;
+  d) native=7617641f874d021c748b3476ed25ece07f67e477c4ff6bd45de052fddb3a7c67;;
+  *) exit 64;;
+esac
+if [[ $role == p ]]; then
+  root=/usr/local/lib/python3.12/dist-packages
+else
+  root=/opt/glm-r6/d
+fi
+cd "$root"
+sha256sum --strict --quiet -c "/opt/glm53/release/$role.sha256"
+sha256sum --strict --quiet -c "/opt/glm53/release/$role.runtime.sha256"
+[[ -x vllm/utils/numa_wrapper.sh && -x vllm/vllm-rs ]]
+printf '%s  %s\n' "$native" vllm/_flashkda_C.abi3.so \
+  3beeb300624cbd5290a5832e4fa298067f5170a7acebe4396ddfd14333a89dd1 /usr/local/bin/vllm-rs | sha256sum -c -
+# PathFinder can check the native import target without importing vLLM, Torch or CUDA.
+probe=$(mktemp -d)
+trap 'rm -rf -- "$probe"' EXIT
+venv_args=(--quiet --offline --no-cache --system-site-packages --python /usr/bin/python3.12)
+uv venv "${venv_args[@]}" "$probe/.venv"
+uv run --offline --no-cache --no-project "$probe/.venv/bin/python" -B -P - "$root" <<'PY'
+from importlib.machinery import PathFinder
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1]) / 'vllm'
+pkg = PathFinder.find_spec('vllm', sys.path)
+assert pkg and list(pkg.submodule_search_locations or []) == [str(root)], pkg
+ext = PathFinder.find_spec('vllm._flashkda_C', [str(root)])
+assert ext and ext.origin == str(root / '_flashkda_C.abi3.so'), ext
+print(f'Verified {root.parent.name} runtime and isolated import: {ext.origin}')
+PY

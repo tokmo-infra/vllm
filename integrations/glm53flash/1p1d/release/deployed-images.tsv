@@ -1,0 +1,4 @@
+component	tag	docker_image_id
+vllm	local/glm53-r6:peer-recovery-rust-1130	sha256:1eeb92c9ef57918180a9eb3d84e77717b80d1527d9f15923cacf7cf9aca1d6f8
+router	router:glm53flash-api-v7-20261124	sha256:b697e5b0549411953f9a23f45ad68721933d0e68af2fd6fc7e2a1dc235cfbbf3
+mooncake	local/glm53flash-mooncake:source-71973589	sha256:5c2b06f3d23fb77c61c6ace7d5de5451325f10c0eb13d72b0dccbb7509f30aa3

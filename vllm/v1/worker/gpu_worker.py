@@ -514,6 +514,18 @@ class Worker(WorkerBase):
                 current_platform.dist_backend,
             )
 
+            if (
+                self.parallel_config.enable_expert_parallel
+                and not self.parallel_config.enable_eplb
+                and self.model_config.is_moe
+                and self.model_config.hf_text_config.model_type == "glm5_next_text"
+            ):
+                from vllm.model_executor.layers.fused_moe.glm53_nvfp4 import (
+                    configure_peer_kernel,
+                )
+
+                configure_peer_kernel(self.device)
+
             if self.use_v2_model_runner:
                 logger.info_once("Using V2 Model Runner")
             warn_if_flashinfer_kernels_missing()

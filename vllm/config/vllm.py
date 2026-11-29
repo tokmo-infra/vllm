@@ -3292,10 +3292,17 @@ class VllmConfig:
             self.model_config.hf_text_config
         ):
             pc = self.parallel_config
-            if pc.prefill_context_parallel_size > 1 or pc.decode_context_parallel_size > 1:
-                raise ValueError("GLM sparse NVFP4 KV does not implement context-parallel softmax merging")
+            if (
+                pc.prefill_context_parallel_size > 1
+                or pc.decode_context_parallel_size > 1
+            ):
+                raise ValueError(
+                    "GLM sparse NVFP4 KV does not implement context-parallel softmax merging"
+                )
             if self.attention_config.hisparse_config is not None:
-                raise ValueError("GLM sparse NVFP4 KV does not implement HiSparse host staging")
+                raise ValueError(
+                    "GLM sparse NVFP4 KV does not implement HiSparse host staging"
+                )
             # The per-layer backend will validate platform and native reader.
             # Do not change the public dtype: other groups have different ABIs.
             return self
@@ -3334,10 +3341,29 @@ class VllmConfig:
             self.cache_config.use_kda_recoverssm = False
             return self
 
+        from vllm.platforms import current_platform
+
+        glm_kda_architectures = (
+            "Glm5NextForConditionalGeneration",
+            "Glm5NextForCausalLM",
+        )
         kda_architectures = (
             "KimiLinearForCausalLM",
             "KimiK3ForConditionalGeneration",
+            *glm_kda_architectures,
         )
+        if (
+            self.model_config is not None
+            and self.model_config.architecture in glm_kda_architectures
+            and (
+                not self.use_v2_model_runner
+                or not self.num_speculative_tokens
+                or not current_platform.is_cuda()
+            )
+        ):
+            raise ValueError(
+                "GLM KDA RecoverSSM requires CUDA, the V2 model runner and speculative decoding"
+            )
         is_kda_model = (
             self.model_config is not None
             and self.model_config.architecture in kda_architectures
@@ -3419,10 +3445,16 @@ class VllmConfig:
             self.kv_transfer_config is not None
             and self.kv_transfer_config.is_kv_transfer_instance
         ):
-            raise ValueError(
-                "--use-replayssm is incompatible with KV connectors "
-                "(P/D disaggregation, KV cache offload)"
-            )
+            if not (
+                self.cache_config.use_kda_recoverssm
+                and self.model_config.architecture in glm_kda_architectures
+                and self.cache_config.mamba_cache_mode == "align"
+                and self.kv_transfer_config.supports_glm_kda_state_transfer()
+            ):
+                raise ValueError(
+                    "--use-replayssm is incompatible with KV connectors without "
+                    "a supported committed-state transfer layout"
+                )
         return self
 
 

@@ -5,7 +5,7 @@ from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from itertools import product as iprod
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
@@ -27,6 +27,7 @@ from vllm.v1.attention.backend import (
     CommonAttentionMetadata,
     MultipleOf,
 )
+from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -40,6 +41,9 @@ from vllm.v1.kv_cache_interface import (
     create_kv_cache_views,
 )
 from vllm.v1.worker.block_table import get_block_table_width
+
+if TYPE_CHECKING:
+    from vllm.v1.core.sched.output import SchedulerOutput
 
 logger = init_logger(__name__)
 
@@ -255,7 +259,10 @@ class KVBlockZeroer:
     def warmup(self, num_kv_blocks: int) -> None:
         """JIT-compile the zeroing kernel before the first real request."""
         if num_kv_blocks > 0:
-            self.zero_block_ids([0])
+            self.zero_null_block()
+
+    def zero_null_block(self) -> None:
+        self.zero_block_ids([0])
 
 
 @dataclass(eq=False)
@@ -569,34 +576,36 @@ def allocate_kv_cache(
 ) -> dict[str, torch.Tensor]:
     """Allocate the KV cache and view it as ``[B, H, N, C]`` per layer.
 
-    Every KVCacheTensor places its layers in the same backing allocation: layer ``l`` of
-    block ``b`` starts at ``offset + l * layer_stride + b * block_stride``. Cache
-    groups overlay each other, so tensors may address the same bytes.
+    Tensors in the same arena share storage. Each layer starts at its byte
+    offset plus its layer and block stride contributions within that arena.
     """
     if not kv_cache_config.kv_cache_tensors:
         return {}
 
-    sizes = {tensor.size for tensor in kv_cache_config.kv_cache_tensors}
-    assert len(sizes) == 1, "KV cache tensors must share one backing allocation."
-    raw_size = sizes.pop()
+    sizes: dict[int, int] = {}
+    for tensor in kv_cache_config.kv_cache_tensors:
+        if sizes.setdefault(tensor.arena_id, tensor.size) != tensor.size:
+            raise ValueError("Inconsistent KV allocation size within an arena")
     # wvSplitKrc's process-lifetime static workspaces (csrc/rocm/skinny_gemms.cu)
     # are created lazily on the first qualifying GEMM. Force that now, before
     # the giant backing allocation below: if one landed in this segment's
     # rounding tail it would pin the whole segment at engine shutdown.
-    if current_platform.is_rocm():
+    is_rocm = current_platform.is_rocm()
+    if is_rocm:
         warmup_rocm_skinny_gemm_workspaces(device)
-        # Pad to the page granularity MoRIIO needs to register the shared
-        # backing as a single RDMA memory region. Other platforms keep the
-        # exact-size allocation (see #53974), so anything reading
-        # storage.nbytes() has to tolerate the tail on ROCm alone.
-        page_size = 4096
-        buf_size = ((raw_size + page_size - 1) // page_size) * page_size
-    else:
-        buf_size = raw_size
-    buf = torch.zeros(buf_size, dtype=torch.int8, device=device)
+    # MoRIIO registers each ROCm allocation at 4096-byte page granularity.
+    buffers = {
+        arena: torch.zeros(
+            ((size + 4095) // 4096) * 4096 if is_rocm else size,
+            dtype=torch.int8,
+            device=device,
+        )
+        for arena, size in sizes.items()
+    }
 
     kv_caches: dict[str, torch.Tensor] = {}
     for tensor in kv_cache_config.kv_cache_tensors:
+        buf = buffers[tensor.arena_id]
         layer_name = tensor.layers[0]
         group_id, group = next(
             (group_id, group)
@@ -910,6 +919,8 @@ def copy_kv_cache_blocks_inplace(
     kv_caches: Iterable[torch.Tensor],
     num_blocks: int,
     kv_cache_block_copies: Sequence[KVCacheBlockCopy],
+    *,
+    whole_storage: bool = True,
 ) -> None:
     if not kv_cache_block_copies:
         return
@@ -941,7 +952,7 @@ def copy_kv_cache_blocks_inplace(
         scheduler_block_stride = (
             cache.stride(0) * cache.element_size() * kernel_blocks_per_block
         )
-        if storage.nbytes() == num_blocks * scheduler_block_stride:
+        if whole_storage and storage.nbytes() == num_blocks * scheduler_block_stride:
             if storage_key in copied_storages:
                 continue
             copied_storages.add(storage_key)
@@ -953,6 +964,207 @@ def copy_kv_cache_blocks_inplace(
             # scheduler blocks; unflatten of dim 0 is always a view.
             blocks = cache.unflatten(0, (num_blocks, kernel_blocks_per_block))
         blocks[dst] = blocks[src]
+
+
+class KVCacheBlockOps:
+    """Route GPU block mutations to their owning allocation in split mode."""
+
+    @classmethod
+    def for_config(
+        cls,
+        config: KVCacheConfig,
+        kv_caches: Mapping[str, torch.Tensor],
+        device: torch.device,
+        *,
+        recover_kda: bool = False,
+    ) -> "KVCacheBlockOps | None":
+        if not (
+            recover_kda
+            or any(group.arena_id for group in config.kv_cache_groups)
+            or any(tensor.arena_id for tensor in config.kv_cache_tensors)
+        ):
+            return None  # Preserve the ordinary single-arena paths.
+        return cls(config, kv_caches, device, recover_kda=recover_kda)
+
+    def __init__(
+        self,
+        config: KVCacheConfig,
+        kv_caches: Mapping[str, torch.Tensor],
+        device: torch.device,
+        *,
+        recover_kda: bool = False,
+    ) -> None:
+        self.device = device
+        self.cow_views: dict[int, list[torch.Tensor]] = {}
+        self.group_arenas = [group.arena_id for group in config.kv_cache_groups]
+        self.known_arenas = {0, *self.group_arenas}
+        self.num_blocks: dict[int, int] = {}
+        self.caches: dict[int, dict[str, torch.Tensor]] = defaultdict(dict)
+        self.zeroers: dict[int, KVBlockZeroer] = {}
+        layer_arenas = {
+            name: group.arena_id
+            for group in config.kv_cache_groups
+            for name in group.layer_names
+        }
+        for tensor in config.kv_cache_tensors:
+            arena = tensor.arena_id
+            if any(layer_arenas.get(name) != arena for name in tensor.layers):
+                raise ValueError("KV cache tensor and group disagree on arena")
+            count = config.num_blocks_of(tensor)
+            if count <= 0 or self.num_blocks.setdefault(arena, count) != count:
+                raise ValueError(f"Inconsistent capacity for KV arena {arena}")
+
+        storage_arenas: dict[tuple[torch.device, int], int] = {}
+        for name, cache in kv_caches.items():
+            if cache.device != device:
+                continue
+            arena = layer_arenas.get(name)
+            if arena is None or arena not in self.num_blocks:
+                raise ValueError(f"No KV arena allocation for {name}")
+            key = (cache.device, cache.untyped_storage().data_ptr())
+            if storage_arenas.setdefault(key, arena) != arena:
+                raise ValueError("KV cache storage is shared across arenas")
+            self.caches[arena][name] = cache
+
+        if recover_kda:
+            for gid, group in enumerate(config.kv_cache_groups):
+                views = self.cow_views[gid] = []
+                for name in group.layer_names:
+                    cache = self.caches.get(group.arena_id, {}).get(name)
+                    if cache is None:
+                        continue
+                    spec = group.kv_cache_spec
+                    if isinstance(spec, UniformTypeKVCacheSpecs):
+                        spec = spec.kv_cache_specs[name]
+                    if (
+                        isinstance(spec, MambaSpec)
+                        and spec.mamba_type == MambaAttentionBackendEnum.GDN_ATTN
+                        and len(spec.shapes) == 4
+                    ):
+                        # The last two views are ephemeral verify records. They
+                        # are regenerated on the next step, never read on CoW.
+                        count = self.num_blocks[group.arena_id]
+                        nbytes = sum(
+                            math.prod(s) * d.itemsize
+                            for s, d in zip(
+                                spec.shapes[:2], spec.dtypes[:2], strict=True
+                            )
+                        )
+                        if cache.element_size() != 1 or cache.shape[0] != count:
+                            raise ValueError("Expected raw KDA state pages for CoW")
+                        cache = cache.view(count, -1)[:, :nbytes]
+                    views.append(cache)
+
+    def init_zeroers(
+        self,
+        attn_groups: Iterable[AttentionGroup],
+        kernel_block_sizes: list[int],
+        static_forward_context: dict[str, Any],
+        runner_only_attn_layers: set[str] | None = None,
+    ) -> None:
+        # When a layer occurs in both runner and drafter groups, use the last
+        # group, matching the order used to bind the kernel-block views.
+        seen: set[str] = set(runner_only_attn_layers or ())
+        groups_by_arena: dict[int, list[AttentionGroup]] = defaultdict(list)
+        for group in reversed(list(attn_groups)):
+            if not isinstance(group.kv_cache_spec, AttentionSpec):
+                continue
+            arena = self.group_arenas[group.kv_cache_group_id]
+            layers = []
+            for name in group.layer_names:
+                if name in seen:
+                    continue
+                raw = self.caches.get(arena, {}).get(name)
+                if raw is None:
+                    raise ValueError(f"No local KV cache for attention layer {name}")
+                bound = static_forward_context[name].kv_cache
+                if (
+                    not isinstance(bound, torch.Tensor)
+                    or bound.device != raw.device
+                    or bound.untyped_storage().data_ptr()
+                    != raw.untyped_storage().data_ptr()
+                ):
+                    raise ValueError(f"Bound KV cache for {name} is outside its arena")
+                seen.add(name)
+                layers.append(name)
+            if layers:
+                groups_by_arena[arena].append(replace(group, layer_names=layers))
+        self.zeroers = {
+            arena: KVBlockZeroer(
+                self.device,
+                groups_by_arena.get(arena, ()),
+                kernel_block_sizes,
+                static_forward_context,
+                self.num_blocks[arena],
+            )
+            for arena in self.caches
+        }
+
+    def apply(self, output: "SchedulerOutput") -> None:
+        zero = output.new_block_ids_to_zero_by_arena or {}
+        copies = output.kv_cache_block_copies_by_arena or {}
+        zero_main = output.new_block_ids_to_zero
+        copies_main = output.kv_cache_block_copies
+        group_copies = output.kv_cache_block_copies_by_group or {}
+        if not (zero or copies or zero_main or copies_main or group_copies):
+            return
+        if group_copies and (copies or copies_main):
+            raise ValueError("Ambiguous KV copy destinations")
+        for gid, pairs in group_copies.items():
+            if gid not in self.cow_views:
+                raise ValueError(f"Missing KV copy views for group {gid}")
+            if self.cow_views[gid]:
+                count = self.num_blocks[self.group_arenas[gid]]
+                if any(
+                    not (0 <= src < count and 0 <= dst < count) for src, dst in pairs
+                ):
+                    raise ValueError(
+                        f"Block ID outside KV group {gid} capacity {count}"
+                    )
+        if 0 in zero or 0 in copies:
+            raise ValueError("KV arena 0 mutations must use the legacy fields")
+        arenas = zero.keys() | copies.keys() | {0}
+        if unknown := arenas - self.known_arenas:
+            raise ValueError(f"Unknown KV arenas: {unknown}")
+
+        zero = {0: zero_main or [], **zero}
+        copies = {0: copies_main or [], **copies}
+        # Validate the whole step before issuing writes. A globally known
+        # arena with no local tensors is normal on pipeline-parallel ranks.
+        for arena in arenas.intersection(self.caches):
+            count = self.num_blocks[arena]
+            ids = zero.get(arena, ())
+            if ids and arena not in self.zeroers:
+                raise ValueError(f"Missing KV zeroer for arena {arena}")
+            if any(not 0 <= i < count for i in ids) or any(
+                not (0 <= src < count and 0 <= dst < count)
+                for src, dst in copies.get(arena, ())
+            ):
+                raise ValueError(f"Block ID outside KV arena {arena} capacity {count}")
+        for arena, ids in zero.items():
+            if ids and arena in self.caches:
+                self.zeroers[arena].zero_block_ids(ids)
+        for arena, pairs in copies.items():
+            if pairs and arena in self.caches:
+                copy_kv_cache_blocks_inplace(
+                    self.caches[arena].values(), self.num_blocks[arena], pairs
+                )
+        for gid, pairs in group_copies.items():
+            if pairs and (views := self.cow_views[gid]):
+                copy_kv_cache_blocks_inplace(
+                    views,
+                    self.num_blocks[self.group_arenas[gid]],
+                    pairs,
+                    whole_storage=False,
+                )
+
+    def warmup(self, _num_kv_blocks: int) -> None:
+        for arena, zeroer in self.zeroers.items():
+            zeroer.warmup(self.num_blocks[arena])
+
+    def zero_null_block(self) -> None:
+        for zeroer in self.zeroers.values():
+            zeroer.zero_null_block()
 
 
 def is_uniform_query_len(num_reqs: int, num_tokens: int, max_query_len: int) -> bool:

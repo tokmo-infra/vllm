@@ -1,56 +1,47 @@
-# GLM-5.3-Flash NVFP4 · 85/86 1P1D 部署归档
+# GLM-5.3-Flash NVFP4 · 85/86 1P1D
 
-85 是 Prefill 节点，运行两套 DEP4；86 是 Decode 节点，运行一套 DEP8。客户端通过 85 的 Router 访问 `http://11.1.0.85:28300/v1`，模型名为 `glm-5.3-flash`。部署参数见 `deploy.env`。
+85 运行两套 DEP4 Prefill 和 Router，86 运行一套 DEP8 Decode 和 Mooncake Master；两台各运行一个 Store。82/83 的 MTP3 部署保持原配置。访问入口：`http://11.1.0.85:28300/v1`，模型名 `glm-5.3-flash`。
 
-## 节点与端口
+## 镜像与配置
 
-| 节点 / 角色 | 实例 | GPU | RDMA HCA | HTTP / KV bootstrap / DP RPC |
-| --- | --- | --- | --- | --- |
-| 85 · `p` · `11.1.0.85` | `p0` · DEP4 | 0–3 | `mlx5_2,mlx5_3` | `28483 / 29083 / 29550` |
-| 85 · `p` · `11.1.0.85` | `p1` · DEP4 | 4–7 | `mlx5_4,mlx5_5` | `28493 / 29093 / 29650` |
-| 86 · `d1` · `11.1.0.86` | `d0` · DEP8 | 0–7 | `mlx5_2,mlx5_3,mlx5_4,mlx5_5` | `28483 / 29083 / 29550` |
+P0、P1、D0 共用 `local/glm53-r6:peer-recovery-rust-1130`，ID `sha256:1eeb92c9ef57918180a9eb3d84e77717b80d1527d9f15923cacf7cf9aca1d6f8`。P 使用默认 Python 包，D 使用镜像内 `/opt/glm-r6/d` 角色包；Rust 前端是同一个二进制。配套 Router 为 `router:glm53flash-api-v7-20261124`（`b697e5b05494`），Mooncake 为 `local/glm53flash-mooncake:source-71973589`（`5c2b06f3d23f`）。[导入与构建](release/README.md)。
 
-两台业务网卡均为 `ens86np0`，RDMA GID index 为 `3`。Mooncake Master 在 86，RPC 端口为 `61741`，元数据和指标分别为 `61742/metadata`、`61743/metrics`。85、86 各有一个本服务的 Store，使用各自的业务 IP，RPC 端口为 `61744`，健康检查为 `61745/health`。Router 在 85，API 和指标端口为 `28300`、`28301`，P 使用 cache_aware，D 使用 round_robin（8 个 DP），请求超时为 3600 秒。Mooncake L2 淘汰高水位为 95%，L3 采用 LRU。
+| 节点 / 实例 | GPU / DEP | HTTP / KV bootstrap / DP RPC | seq / batch tokens / Graph 上限 |
+| --- | --- | --- | --- |
+| 85 / P0 | 0–3 / 4 | 28483 / 29083 / 29550 | 24 / 2048 / 144 |
+| 85 / P1 | 4–7 / 4 | 28493 / 29093 / 29650 | 24 / 2048 / 144 |
+| 86 / D0 | 0–7 / 8 | 28483 / 29083 / 29550 | 32 / 1024 / 192 |
 
-三套引擎均使用 TP1、专家并行、NVFP4 KV 和 256 token 前缀匹配单元。DFlash2 每步最多提议 5 token，草稿 KV 为 FP8。P 单实例的序列上限和批 token 上限分别为 24、2048；D 为 32、1024，使用 `FULL_DECODE_ONLY` CUDA Graph。捕获上限为 seq×6：P 144、D 192。
+- **Rust**：脚本默认传入 `VLLM_USE_RUST_FRONTEND=1`、`VLLM_RUST_FRONTEND_PATH=/usr/local/bin/vllm-rs`，每实例一个 API 进程。保留 Chat Completions、Responses、Messages、分词缓存和用量回传。无状态 Responses 续聊由客户端传完整历史。
+- **DFlash2**：脚本指定 `method=dflash`、步长 5、草稿 KV FP8；主模型 KV NVFP4。保留 TP1 + EP、V2 runner、异步和 CUDA Graph。P 使用引擎默认图模式，D 使用 `FULL_DECODE_ONLY`；图上限为 seq × (step + 1)。FlashInfer 使用启动自动调优结果。
+- **KV**：紧凑草稿 KV、P 侧共享前缀检查点、异步 lookup、有界 GPU 保存（默认 96 块）、失效检查点清理由脚本启用。P→D 使用 Mooncake RDMA，Router 的 P 策略是缓存亲和，D 策略是 DP 轮询。Mooncake 对端恢复在描述符发送前有界等待，发送后沿用原失败路径，不重放。
+- **业务缓存**：每台分词共享池 16 GiB，每 API 进程 L1 128 MiB。Mooncake L2：85 为 650 GiB、86 为 750 GiB；高水位 95%。两台 L3 各 2 TB，LRU，路径 `/data/l3/<SERVICE_PREFIX>`。
+- **编译缓存**：`/var/cache/glm53-c32-1126/peerfix-r6/compile/{p0,p1,d0}` 挂到 `/root/.cache`，各自的 `tilelang` 子目录另挂 `/root/.tilelang`。首次成功启动后保留，后续同配置复用；组间只清理业务缓存。
 
-## 公共镜像构建与交付
+## 启动顺序
 
-在 Linux x86_64 的 6000D 构建节点，从源码包根目录执行：
+两台导入同一引擎镜像，并各自导入所需配套镜像。把 `launch.sh`、`deploy.env`、`numa_wrapper.sh` 放在同一目录；用 `deploy.env` 覆盖地址、端口、镜像。两台准备内容相同的 `engine.key`（root:root，0600）；此 key 仅供 Router 访问引擎。检查 `/data` 独立挂载、L3 空间、GPU、网卡和端口。默认网卡 `ens86np0`、GID 3，P0 为 `mlx5_2,mlx5_3`，P1 为 `mlx5_4,mlx5_5`，D 使用四张 HCA。
 
 ```bash
-mkdir -p /var/cache/glm53-c32-1126/build
-BUILD_PARENT=/var/cache/glm53-c32-1126/build BUILD_JOBS=8 bash integrations/glm53flash/1p2d/build/build-all.sh source
-TMPDIR=/var/cache/glm53-c32-1126/build bash integrations/glm53flash/1p1d/build-dflash.sh
+# 86：Master（RPC 61741，metadata 61742，metrics 61743）
+NODE_ROLE=d1 bash launch.sh master
+# 85 / 86：启动引擎，可并行
+NODE_ROLE=p  bash launch.sh models    # 85
+NODE_ROLE=d1 bash launch.sh models    # 86
+NODE_ROLE=p  bash launch.sh wait      # 85，等待三个引擎
+# 引擎就绪后挂载 Store（RPC 61744，health 61745）
+NODE_ROLE=p  bash launch.sh store     # 85
+NODE_ROLE=d1 bash launch.sh store     # 86
+NODE_ROLE=p  bash launch.sh router    # 85，API 28300，metrics 28301
 ```
 
-第一步从公开的 PyTorch CUDA 13 构建镜像获取 SM120 工具链，并从固定源码构建 vLLM、FlashInfer 0.7.1、Mooncake 和 Router。第二步从 Docker Hub 的 Rust 1.95 镜像按 Cargo.lock 编译 Rust 前端，叠加 Rust/DFlash 的运行文件到同 ABI 的 NVFP4 镜像。
+`NODE_ROLE=p bash launch.sh dry-run` 或 `NODE_ROLE=d1 bash launch.sh dry-run` 可查看展开命令。客户端示例不带引擎 key：
 
-- **Rust**：`build-dflash.sh` 生成 `/usr/local/bin/vllm-rs`。启动时配置 `VLLM_USE_RUST_FRONTEND=1`、`VLLM_RUST_FRONTEND_PATH=/usr/local/bin/vllm-rs`，每实例一个 API 进程。
-- **镜像**：两台导入 `local/glm53flash-dflash2:r15b-rust-pd-85-86`、`local/glm53flash-mooncake:source-71973589` 和 `router:glm53flash-api-v7-20261124`。主模型和 DFlash2 权重放在配置里的路径。
-- **TileLang**：0.1.12，在引擎运行时按需编译。启动预热或首次执行相关算子时，缓存未命中便触发编译；重启后复用同一实例目录里仍匹配的缓存。冷启动留足编译时间，正式计时前用代表性请求覆盖相关路径。
-- **系统盘编译缓存**：宿主机根目录为 `/var/cache/glm53-c32-1126`，85 使用 `p0`、`p1` 子目录，86 使用 `d0` 子目录。各实例的目录挂到容器的 `/root/.cache`，其中 `tilelang` 子目录另挂到 `/root/.tilelang`。部署前确认 `/var/cache` 所在系统盘的可用空间，重启和组间清业务缓存时保留这些目录。
+```bash
+curl -fsS http://11.1.0.85:28300/readiness
+curl -fsS http://11.1.0.85:28300/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"glm-5.3-flash","messages":[{"role":"user","content":"用一句话解释月食。"}],"max_tokens":128}'
+```
 
-已有上述同 ABI 的 NVFP4 镜像时，直接运行第二条命令即可构建 Rust/DFlash 层；可用 `BASE_IMAGE` 指定镜像。85/86 现场使用已验证基底派生的镜像；公开基底从零重建仍待实机走完。
-
-## 部署顺序
-
-两台的服务目录均为 `/data/services/glm53flash-1p1d-8586`。使用 root 执行，准备同内容的 `engine.key`（常规文件，`root:root`，权限 `0600`），并确认 GPU 空闲、网卡地址和 HCA 与配置匹配、所需端口可用、宿主机有 `libcuda.so.1`。将 `launch.sh`、`deploy.env` 和 `numa_wrapper.sh` 复制到两台服务目录；跑分节点另复制 `cache8586.py`。主模型 `/data/models/GLM-5.3-Flash-NVFP4` 和草稿模型 `/data/models/GLM-5.3-Flash-DFlash2` 均以只读方式挂入引擎。
-
-Mooncake L2 为 85 上 700 GiB、86 上 650 GiB。每台 L3 上限为 2.5 TB（十进制），目录为 `/data/l3/glm53flash-1p1d-8586`；脚本要求 `/data` 独立挂载，且 L3 目录已有占用加所在盘可用空间至少为 2.5 TB 加 200 GiB。P→D KV 走 Mooncake RDMA；P 通过 Store connector 读写业务缓存，D 读取，命名空间为 `glm53flash-1p1d-8586-nvfp4-prefix256`。
-
-启用组间清缓存时，在两个服务目录准备内容一致的 `cache-reset.key`：在一台用 `openssl rand -hex 32` 生成，安全复制到另一台，两份文件均由 root 持有、权限 `0600`。启动脚本用只读挂载开启鉴权清缓存入口。
-
-按顺序在对应节点的服务目录执行：
-
-1. **86 启动 Master**：`NODE_ROLE=d1 bash launch.sh master`。确认 `http://11.1.0.86:61743/metrics` 可访问后启动引擎。
-2. **两台启动引擎**：85 执行 `NODE_ROLE=p bash launch.sh models`，86 执行 `NODE_ROLE=d1 bash launch.sh models`。可在任一节点设置本机的 `NODE_ROLE` 后运行 `bash launch.sh wait`，检查三个引擎的 `/health`。
-3. **两台启动 Store**：85 执行 `NODE_ROLE=p bash launch.sh store`，86 执行 `NODE_ROLE=d1 bash launch.sh store`。脚本等引擎就绪后启动 Store，并检查本机 Store 的 `/health`。
-4. **85 启动 Router**：`NODE_ROLE=p bash launch.sh router`。Router 启动后，向 `/v1/chat/completions` 发一条短请求。
-
-## 跑分前验收
-
-1. 按配置的 HCA 和 GID 验证 85 → 86 的 RDMA 连通；结合实际请求和引擎日志，确认 P0、P1 均可将 KV 交给 D0。
-2. 检查 Master 指标、两台 Store 健康状态和缓存读写，用重复前缀验证缓存命中。检查 Router 流式响应和指标，确认两个 Prefill 后端及 Decode 后端均正常接入。
-3. 每组跑分前清理并核验本服务的业务缓存，覆盖专用引擎前缀缓存以及本服务的 Mooncake L2/L3。此部署使用专用 Mooncake Master，清缓存会清空该 Master；排空请求后在 86 以 root 运行 `python3 cache8586.py clear`。保留系统盘编译缓存；预热请求与计时样本使用不同前缀。
-4. 按现行 **C160、240 用户 / 240 样本** 口径执行正式跑分，取完成 55% 轮次后到首次持续欠载前的完整分钟。同窗 TTFT P50 严格小于 5 秒时并发加 10，用户和样本各取并发的 1.5 倍。
+换 P/D 容器后核对业务 IP、端口和镜像 ID；若引擎 UUID 变更，排空后刷新 Router 注册，再验证真实 P→D。Store/Master 恢复后核对两侧注册、容量和前缀读写。压测前按环境流程排空并清理本任务 GPU/L2/L3 业务缓存，保留编译缓存。C160 为 240 用户、240 样本、思考 max、输出上限 4096，统计 55% 后至自然欠载的完整分钟。

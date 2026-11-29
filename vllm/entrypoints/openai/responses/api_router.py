@@ -75,16 +75,10 @@ async def create_responses(request: ResponsesRequest, raw_request: Request):
         # private producer hop. Preserve the canonical Responses fields and
         # reuse the very same measured counts, including an observed zero.
         params = request.kv_transfer_params or {}
-        if (
-            params.get("do_remote_decode") is True
-            and params.get("transfer_id")
-            and generator.usage is not None
-        ):
+        if params.get("do_remote_decode") is True and params.get("transfer_id") and generator.usage is not None:
             usage = body["usage"]
             usage["prompt_tokens"] = usage["input_tokens"]
-            usage["prompt_tokens_details"] = {
-                "cached_tokens": usage["input_tokens_details"]["cached_tokens"]
-            }
+            usage["prompt_tokens_details"] = {"cached_tokens": usage["input_tokens_details"]["cached_tokens"]}
         return JSONResponse(content=body)
 
     return StreamingResponse(

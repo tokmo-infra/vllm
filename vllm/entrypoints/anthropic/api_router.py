@@ -86,10 +86,8 @@ async def create_messages(request: AnthropicMessagesRequest, raw_request: Reques
         kv = request.kv_transfer_params or {}
         usage = generator.usage
         if (
-            kv.get("do_remote_decode") is True
-            and kv.get("transfer_id")
-            and request.max_tokens == 1
-            and usage is not None
+            kv.get("do_remote_decode") is True and kv.get("transfer_id")
+            and request.max_tokens == 1 and usage is not None
             and usage.cache_read_input_tokens is not None
         ):
             read = usage.cache_read_input_tokens

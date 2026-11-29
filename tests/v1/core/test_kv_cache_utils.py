@@ -2903,6 +2903,16 @@ def test_generate_scheduler_kv_cache_config():
     )
 
 
+@pytest.mark.parametrize("draft_context,expected_arena", [(False, 0), (True, 1)])
+def test_sliding_draft_does_not_pay_for_wide_target_pages(draft_context, expected_arena):
+    target = new_mla_spec(block_size=1024)
+    window = replace(new_sliding_window_spec(), draft_context=draft_context)
+    specs = {"target": target, "window": window}
+    groups = [KVCacheGroupSpec([name], spec) for name, spec in specs.items()]
+    kv_cache_utils._assign_draft_arena(groups, specs, KVCacheLayout.BLHNC)
+    assert [g.arena_id for g in groups] == [0, expected_arena]
+
+
 def test_packed_groups_glm5_like_hybrid():
     vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=8192))
     vllm_config.cache_config.kv_cache_layout = "BLHNC"

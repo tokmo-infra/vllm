@@ -225,6 +225,7 @@ from vllm.v1.worker.workspace import lock_workspace
 from .utils import (
     AttentionGroup,
     KVBlockZeroer,
+    KVCacheBlockOps,
     add_kv_sharing_layers_to_kv_cache_groups,
     allocate_kv_cache,
     bind_kv_cache,
@@ -578,6 +579,7 @@ class GPUModelRunner(
         # self.model: nn.Module  # Set after load_model
         # Initialize in initialize_kv_cache
         self.kv_caches: list[torch.Tensor] = []
+        self._kv_block_ops: KVCacheBlockOps | None = None
         # indexes: [kv_cache_group_id][attn_group]
         self.attn_groups: list[list[AttentionGroup]] = []
         # self.kv_cache_config: KVCacheConfig
@@ -1135,6 +1137,17 @@ class GPUModelRunner(
 
         Called from gpu_worker.py outside the CuMem pool context.
         """
+        if self._kv_block_ops is not None:
+            self._kv_block_ops.init_zeroers(
+                itertools.chain(
+                    self._kv_cache_spec_attn_group_iterator(),
+                    getattr(getattr(self, "drafter", None), "draft_attn_groups", ()),
+                ),
+                self._kernel_block_sizes,
+                self.compilation_config.static_forward_context,
+                self.runner_only_attn_layers,
+            )
+            return
         self._kv_block_zeroer = KVBlockZeroer(
             self.device,
             attn_groups_iter=self._kv_cache_spec_attn_group_iterator(),
@@ -1205,14 +1218,22 @@ class GPUModelRunner(
 
         # Zero GPU memory for freshly allocated cache blocks to prevent
         # stale NaN/data from corrupting attention or SSM computation.
-        if scheduler_output.new_block_ids_to_zero:
-            self._zero_block_ids(scheduler_output.new_block_ids_to_zero)
-        if scheduler_output.kv_cache_block_copies:
-            copy_kv_cache_blocks_inplace(
-                self.kv_caches,
-                self.kv_cache_config.num_blocks,
-                scheduler_output.kv_cache_block_copies,
-            )
+        if self._kv_block_ops is not None:
+            self._kv_block_ops.apply(scheduler_output)
+        else:
+            if (
+                scheduler_output.new_block_ids_to_zero_by_arena
+                or scheduler_output.kv_cache_block_copies_by_arena
+            ):
+                raise ValueError("Scoped KV mutations require split arena metadata")
+            if scheduler_output.new_block_ids_to_zero:
+                self._zero_block_ids(scheduler_output.new_block_ids_to_zero)
+            if scheduler_output.kv_cache_block_copies:
+                copy_kv_cache_blocks_inplace(
+                    self.kv_caches,
+                    self.kv_cache_config.num_blocks,
+                    scheduler_output.kv_cache_block_copies,
+                )
 
         # Free the cached encoder outputs.
         self._process_encoder_cache_scheduler_output(scheduler_output)
@@ -6268,6 +6289,9 @@ class GPUModelRunner(
 
     def _cleanup_profiling_kv_cache(self) -> None:
         torch.accelerator.synchronize()
+        self._kv_block_ops = None
+        if hasattr(self, "_kv_block_zeroer"):
+            del self._kv_block_zeroer
         if hasattr(self, "kv_caches") and self.kv_caches:
             for i in range(len(self.kv_caches)):
                 self.kv_caches[i] = None  # type: ignore
@@ -7111,6 +7135,10 @@ class GPUModelRunner(
                 kernel_block_sizes,
                 kv_cache_allocation_context=kv_cache_allocation_context,
             )
+
+        self._kv_block_ops = KVCacheBlockOps.for_config(
+            kv_cache_config, kv_caches, self.device
+        )
 
         if (
             self.speculative_config

@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+set -euo pipefail
+site=/usr/local/lib/python3.12/dist-packages
+release=/opt/glm53/release
+stage=/opt/glm53/build
+roles=/opt/glm53/roles
+(cd "$stage/source" && sha256sum --strict --quiet -c ../source-tree.sha256)
+(cd "$stage/source" && sha256sum --strict --quiet -c source.sha256)
+[[ -d $site/vllm ]]
+(cd "$site" && find vllm -name __pycache__ -prune -o \( -type f -o -type l \) -print0) > "$stage/base.paths"
+for role in d p; do
+  root=$roles/$role
+  [[ ! -e $root && ! -L $root ]]
+  mkdir -p "$root"
+  (cd "$stage/source" && awk '{print $2}' source.sha256 | tar -cf - -T -) | tar -xf - -C "$root"
+  (cd "$stage/$role" && sha256sum --strict --quiet -c "$role.sha256")
+  while read -r _ path; do
+    [[ $path == vllm/* && -f $stage/$role/$path && ! -L $stage/$role/$path ]]
+    cp -p -- "$stage/$role/$path" "$root/$path"
+  done < "$stage/$role/$role.sha256"
+  install -m 0644 "$stage/$role/$role.sha256" "$release/$role.sha256"
+  # Inherit only wheel-generated files and native dependencies, never stale base sources.
+  while IFS= read -r -d '' path; do
+    case $path in
+      *.so|*.so.*|vllm/_version.py|vllm/grpc/vllm_engine_pb2.py|vllm/grpc/vllm_engine_pb2.pyi|vllm/grpc/vllm_engine_pb2_grpc.py|\
+      vllm/third_party/triton_kernels/*|vllm/third_party/deep_gemm/*|vllm/third_party/fmha_sm100/*|\
+      vllm/third_party/tml_fa4/*|vllm/third_party/flashmla/*|\
+      vllm/vllm_flash_attn/cute/*|vllm/vllm_flash_attn/layers/*|vllm/vllm_flash_attn/ops/*) ;;
+      *) continue;;
+    esac
+    [[ ! -e $root/$path && ! -L $root/$path && -f $site/$path ]] || continue
+    mkdir -p -- "$root/${path%/*}"
+    ln -s -- "$site/$path" "$root/$path"
+  done < "$stage/base.paths"
+  awk 'NR == FNR {overlay[$2]=$0; next} {print ($2 in overlay ? overlay[$2] : $0)}' \
+    "$stage/$role/$role.sha256" "$stage/source/source.sha256" > "$release/$role.runtime.sha256"
+done
+# Use the same import roots as the deployed R6 image; both roles use stock FlashKDA.
+if [[ -f $stage/flashkda-d.so ]]; then
+  rm -f "$site/vllm/_flashkda_C.abi3.so"
+  install -m 0755 "$stage/flashkda-d.so" "$site/vllm/_flashkda_C.abi3.so"
+fi
+install -m 0755 "$stage/vllm-rs" /usr/local/bin/vllm-rs
+rm -f "$site/vllm/vllm-rs"
+ln -s /usr/local/bin/vllm-rs "$site/vllm/vllm-rs"
+# Copy Git-tracked P source only; keep wheel-installed dependencies and native objects.
+(cd "$roles/p" && awk '{print $2}' "$stage/source/source.sha256" | tar -cf - -T -) |
+  tar -xf - -C "$site"
+find "$site/vllm" -type d -name __pycache__ -prune -exec rm -rf -- '{}' +
+ln -s /usr/local/bin/vllm-rs "$roles/d/vllm/vllm-rs"
+mkdir -p /opt/glm-r6
+mv "$roles/d" /opt/glm-r6/d
+rm -rf -- "$roles/p"
+for role in d p; do
+  GLM53_ROLE=$role /usr/local/bin/glm53-release --verify
+done

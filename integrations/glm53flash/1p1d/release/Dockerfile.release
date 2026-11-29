@@ -1,0 +1,9 @@
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+COPY payload/ /opt/glm53/build/
+COPY release-entrypoint /usr/local/bin/glm53-release
+COPY prepare-role-trees /opt/glm53/release/prepare-role-trees
+COPY verify-role /opt/glm53/release/verify-role
+RUN bash /opt/glm53/release/prepare-role-trees && rm -rf /opt/glm53/build
+ENTRYPOINT ["/usr/local/bin/glm53-release"]
+CMD ["serve"]

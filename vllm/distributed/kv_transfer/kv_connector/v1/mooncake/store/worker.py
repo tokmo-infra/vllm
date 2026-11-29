@@ -41,11 +41,15 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import rdma_utils
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.glm_nvfp4 import (
     GLM_NVFP4_MLA,
+    RECOVERSSM_PAYLOAD,
     glm_layout_manifest,
     glm_transfer_page_view,
     group_layer_specs,
     has_glm_nvfp4_mla,
+    has_recoverssm_payload,
     is_glm_nvfp4_mla,
+    uses_multiple_cache_arenas,
+    validate_cache_arenas,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.coordinator import (  # noqa: E501
     ExternalCachedBlockPool,
@@ -136,6 +140,7 @@ def _compact_group_cache_tensors(
     num_blocks: int,
     *,
     glm_layout: bool = False,
+    recoverssm: bool = False,
 ) -> tuple[list[torch.Tensor], frozenset[int]]:
     """Return every registered state view for exactly one KV-cache group."""
     missing_layers = [name for name in group.layer_names if name not in kv_caches]
@@ -150,10 +155,12 @@ def _compact_group_cache_tensors(
         if glm_layout:
             spec = specs[layer_name]
             if not isinstance(value, torch.Tensor):
-                raise ValueError(f"{GLM_NVFP4_MLA} requires one raw view per layer")
+                raise ValueError("Mooncake requires one raw view per packed layer")
             if is_glm_nvfp4_mla(spec):
                 nvfp4_views.add(len(result))
-            result.append(glm_transfer_page_view(value, spec, num_blocks))
+            result.append(
+                glm_transfer_page_view(value, spec, num_blocks, recoverssm=recoverssm)
+            )
             continue
         states = (value,) if isinstance(value, torch.Tensor) else value
         if (
@@ -1575,8 +1582,15 @@ class MooncakeStoreWorker:
             and not self.can_put
         )
         self._glm_store_manifest = ""
+        self._recoverssm_payload = False
         groups = kv_cache_config.prefix_cacheable_groups
-        if not self._capacity_only and has_glm_nvfp4_mla(groups):
+        if not self._capacity_only:
+            self._recoverssm_payload = has_recoverssm_payload(
+                groups, getattr(vllm_config.cache_config, "use_kda_recoverssm", False)
+            )
+        if self._recoverssm_payload or (
+            not self._capacity_only and has_glm_nvfp4_mla(groups)
+        ):
             if (
                 self.pp_size != 1
                 or self.pcp_size != 1
@@ -1586,10 +1600,12 @@ class MooncakeStoreWorker:
                 or extra_config.get("store_tp_size") is not None
             ):
                 raise ValueError(
-                    f"Mooncake Store {GLM_NVFP4_MLA} requires rank-local Store, "
+                    "Mooncake NVFP4/RecoverSSM requires rank-local Store, "
                     "PP/PCP/DCP=1 and no HiSparse"
                 )
-            self._glm_store_manifest = glm_layout_manifest(groups)
+            self._glm_store_manifest = glm_layout_manifest(
+                groups, recoverssm=self._recoverssm_payload
+            )
             self._store_compact_group_payloads = True
         self.cache_config = vllm_config.cache_config
         self._is_hma_required = len(kv_cache_config.kv_cache_groups) > 1
@@ -1754,8 +1770,13 @@ class MooncakeStoreWorker:
         """Select the opt-in TP layout and its Store namespace."""
         if manifest := getattr(self, "_glm_store_manifest", ""):
             digest = hashlib.sha256(manifest.encode()).hexdigest()[:32]
+            payload = (
+                RECOVERSSM_PAYLOAD
+                if self._recoverssm_payload
+                else f"{GLM_NVFP4_MLA}_v1"
+            )
             namespace = (
-                f"@store_format:{GLM_NVFP4_MLA}_v1@store_tp:{self.tp_size}"
+                f"@store_format:{payload}@store_tp:{self.tp_size}"
                 f"@hash_block:{self.hash_block_size}@layout:{digest}"
             )
             return None, namespace, None
@@ -1992,6 +2013,27 @@ class MooncakeStoreWorker:
         self.num_blocks = self.cache_config.num_gpu_blocks
         use_group_regions = self._kv_cache_config.hisparse_host_num_blocks is not None
         compact_payloads = getattr(self, "_store_compact_group_payloads", False)
+        store_layer_names = {
+            name for group in self._kv_cache_groups for name in group.layer_names
+        }
+        if uses_multiple_cache_arenas(self._kv_cache_config):
+            if (
+                use_group_regions
+                or not compact_payloads
+                or not all(
+                    isinstance(db.store_layout, CompactGroupStoreLayout)
+                    for db in self.token_dbs
+                )
+            ):
+                raise ValueError(
+                    "Mooncake Store multi-arena requires compact rank-local "
+                    "group payloads without HiSparse"
+                )
+            if self.num_blocks != self._kv_cache_config.num_blocks:
+                raise ValueError("Mooncake Store multi-arena block counts disagree")
+            validate_cache_arenas(
+                self._kv_cache_config, self._kv_cache_groups, kv_caches
+            )
         if compact_payloads and use_group_regions:
             raise ValueError(
                 "store_compact_group_payloads currently requires the standard "
@@ -2008,6 +2050,7 @@ class MooncakeStoreWorker:
                     kv_caches,
                     self.num_blocks,
                     glm_layout=bool(getattr(self, "_glm_store_manifest", "")),
+                    recoverssm=getattr(self, "_recoverssm_payload", False),
                 )
                 layout = db.store_layout
                 if isinstance(layout, CompactGroupStoreLayout):
@@ -2045,11 +2088,6 @@ class MooncakeStoreWorker:
                         db.store_layout.tail_trim_reason,
                     )
         elif not use_group_regions:
-            store_layer_names = {
-                layer_name
-                for group in self._kv_cache_groups
-                for layer_name in group.layer_names
-            }
             seen_storage_ptrs: set[int] = set()
             cache_tensors = [
                 group_kernel_blocks(_repr_tensor(cache), self.num_blocks)

@@ -175,14 +175,16 @@ def test_piecewise_capture_uses_pcp_dummy_slot_mappings():
 
 
 @pytest.mark.parametrize(
-    "full_cudagraph,max_query_len,expected_max_query_len",
-    [(False, None, None), (True, None, 8), (True, 1, 1), (True, 3, 3)],
+    "full_cudagraph,max_query_len,expected_max_query_len,prefill_dummy",
+    [(False, None, None, False), (False, None, None, True),
+     (True, None, 8, False), (True, 1, 1, False), (True, 3, 3, False)],
 )
 def test_capture_query_length_covers_replay_batches(
-    full_cudagraph, max_query_len, expected_max_query_len
+    full_cudagraph, max_query_len, expected_max_query_len, prefill_dummy
 ):
     """Mixed FULL graphs must capture prefill kernels as well as decode kernels."""
-    num_tokens = num_reqs = 8
+    num_reqs = 8
+    num_tokens = 97 if prefill_dummy else 8
     buffers = InputBuffers(num_reqs, num_tokens, torch.device("cpu"))
     block_tables = MagicMock()
     block_tables.cp_size = 1
@@ -205,10 +207,16 @@ def test_capture_query_length_covers_replay_batches(
         kv_cache_config,
         full_cudagraph=full_cudagraph,
         max_query_len=max_query_len,
+        prefill_dummy=prefill_dummy,
     )
 
     batch = model_state.prepare_attn.call_args.args[0]
-    assert batch.num_scheduled_tokens.max() == 1
+    if prefill_dummy:
+        assert batch.is_prefilling_np.all() and batch.has_prefill
+        assert not batch.decode_graph_eligible
+        assert (batch.prefill_len_np == batch.num_scheduled_tokens).all()
+    else:
+        assert batch.num_scheduled_tokens.max() == 1
     assert batch.max_query_len == expected_max_query_len
 
 

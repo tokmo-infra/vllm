@@ -12,10 +12,8 @@ use crate::error::{ApiError, bail_invalid_request};
 /// - `store=true` requests still execute, matching the Python frontend's
 ///   implicit downgrade when the store is disabled; only the combination
 ///   with `background=true` is rejected.
-/// - `previous_response_id` cannot be resolved without a store, and is
-///   rejected with a 404 like an unknown response ID would be.
-///
-/// Errors use the shared frontend envelope with numeric HTTP codes.
+/// - Like the stateless P/D router, reject any non-null `previous_response_id`,
+///   even with replayed history. Never silently discard the requested context.
 pub(super) fn validate_request_compat(request: &ResponsesRequest) -> Result<(), ApiError> {
     if request.background.unwrap_or(false) {
         bail_invalid_request!(
@@ -25,8 +23,8 @@ pub(super) fn validate_request_compat(request: &ResponsesRequest) -> Result<(), 
         );
     }
 
-    if let Some(response_id) = &request.previous_response_id {
-        return Err(super::response_not_found(response_id));
+    if request.previous_response_id.is_some() {
+        return Err(ApiError::PreviousResponseIdUnsupported);
     }
 
     if request
@@ -126,12 +124,12 @@ mod tests {
     }
 
     #[test]
-    fn previous_response_id_is_rejected_with_not_found() {
+    fn previous_response_id_is_rejected_as_unsupported() {
         let mut request = base_request();
         request.previous_response_id = Some("resp_missing".to_string());
         let error = validate_request_compat(&request).unwrap_err();
-        assert!(matches!(error, ApiError::NotFound { .. }));
-        assert_eq!(error.status_code(), axum::http::StatusCode::NOT_FOUND);
+        assert!(matches!(error, ApiError::PreviousResponseIdUnsupported));
+        assert_eq!(error.status_code(), axum::http::StatusCode::BAD_REQUEST);
     }
 
     #[test]

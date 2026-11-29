@@ -12,7 +12,10 @@ use asynk_strim_attr::{TryYielder, try_stream};
 use futures::{StreamExt as _, pin_mut};
 use thiserror_ext::AsReport;
 use tracing::warn;
-use vllm_parser::unified::{UnifiedParser, UnifiedParserEvent, UnifiedParserOutput};
+use vllm_parser::tool::ToolParserError;
+use vllm_parser::unified::{
+    UnifiedParser, UnifiedParserError, UnifiedParserEvent, UnifiedParserOutput,
+};
 use vllm_text::output::{DecodedText, DecodedTextEvent, SampledDelta};
 
 use crate::Result;
@@ -65,6 +68,11 @@ impl UnifiedParserState {
                 self.process_parser_output(output, &mut events)?;
                 Ok(events)
             }
+            Err(UnifiedParserError::Tool(ToolParserError::UnfinishedStreamedCall)) => {
+                Err(Error::ToolCallStreamInvariant {
+                    message: "malformed arguments after a streamed tool name".into(),
+                })
+            }
             Err(error) => {
                 warn!(
                     error = %error.as_report(),
@@ -88,7 +96,7 @@ impl UnifiedParserState {
     }
 
     /// Flush parser state at end-of-stream and close any remaining open calls.
-    fn finish(&mut self) -> Result<Vec<AssistantEvent>> {
+    fn finish(&mut self, reason: &crate::FinishReason) -> Result<Vec<AssistantEvent>> {
         let mut events = Vec::new();
 
         if self.parser_failed {
@@ -97,6 +105,18 @@ impl UnifiedParserState {
 
         match self.parser.finish() {
             Ok(output) => self.process_parser_output(output, &mut events)?,
+            Err(UnifiedParserError::Tool(ToolParserError::UnfinishedStreamedCall)) => {
+                // Length/abort already signal an incomplete response. Never turn
+                // an announced but incomplete call into a successful tool stop.
+                if !matches!(
+                    reason,
+                    crate::FinishReason::Length | crate::FinishReason::Abort
+                ) {
+                    return Err(Error::ToolCallStreamInvariant {
+                        message: "incomplete arguments after a streamed tool name".into(),
+                    });
+                }
+            }
             Err(error) => {
                 warn!(
                     error = %error.as_report(),
@@ -269,7 +289,7 @@ pub(crate) async fn unified_event_stream(
                     .await;
                 }
                 if let Some(finished) = finished {
-                    for next in state.finish()? {
+                    for next in state.finish(&finished.finish_reason)? {
                         y.yield_ok(next).await;
                     }
                     y.yield_ok(AssistantEvent::Done {

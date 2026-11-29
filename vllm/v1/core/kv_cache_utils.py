@@ -1207,7 +1207,7 @@ def get_max_concurrency_for_kv_cache_config(
 
     Host groups use a separate pool; the smaller concurrency limit applies.
     """
-    num_blocks_per_request = 0
+    device_blocks_per_request: dict[int, int] = defaultdict(int)
     host_blocks_per_request = 0
     for group in kv_cache_config.kv_cache_groups:
         required = cdiv(
@@ -1217,8 +1217,11 @@ def get_max_concurrency_for_kv_cache_config(
         if group.host_resident:
             host_blocks_per_request += required
         else:
-            num_blocks_per_request += required
-    limits = [kv_cache_config.num_blocks / num_blocks_per_request]
+            device_blocks_per_request[group.arena_id] += required
+    limits = [
+        kv_cache_config.num_blocks / needed
+        for needed in device_blocks_per_request.values() if needed
+    ]
     if host_blocks_per_request:
         assert kv_cache_config.hisparse_host_num_blocks is not None
         limits.append(
@@ -1244,10 +1247,11 @@ def _pool_bytes_per_block(
     `available_memory` into `num_blocks`. Used to compute the effective KV cache
     capacity once `num_gpu_blocks_override` is applied.
     """
-    return _get_kv_cache_bytes_per_block(
+    strides = _arena_block_strides(
         [group for group in kv_cache_groups if not group.host_resident],
         vllm_config.cache_config.get_resolved_kv_cache_layout(),
     )
+    return sum(strides.values())
 
 
 def get_uniform_page_size(kv_cache_specs: Iterable[KVCacheSpec]) -> int:
@@ -1551,6 +1555,39 @@ def _get_kv_cache_bytes_per_block(
     return round_up(bytes_per_block, math.lcm(*alignments))
 
 
+def _arena_block_strides(
+    groups: list[KVCacheGroupSpec], layout: KVCacheLayout
+) -> dict[int, int]:
+    by_arena: dict[int, list[KVCacheGroupSpec]] = defaultdict(list)
+    for group in groups:
+        if group.layer_names:
+            by_arena[group.arena_id].append(group)
+    return {
+        arena: _get_kv_cache_bytes_per_block(members, layout)
+        for arena, members in by_arena.items()
+    }
+
+
+def _assign_draft_arena(
+    groups: list[KVCacheGroupSpec], layer_specs: dict[str, KVCacheSpec],
+    layout: KVCacheLayout,
+) -> None:
+    # Check the original layers: draft_context is not part of spec equality.
+    draft: list[KVCacheGroupSpec] = []
+    target: list[KVCacheGroupSpec] = []
+    for group in groups:
+        is_draft = group.layer_names and all(
+            isinstance(spec := layer_specs[name], SlidingWindowSpec)
+            and spec.draft_context for name in group.layer_names
+        )
+        (draft if is_draft else target).append(group)
+    if draft and target and _get_kv_cache_bytes_per_block(
+        draft, layout
+    ) < _get_kv_cache_bytes_per_block(target, layout):
+        for group in draft:
+            group.arena_id = 1
+
+
 def validate_kv_cache_layout(
     layout: KVCacheLayout,
     kv_cache_groups: list[KVCacheGroupSpec],
@@ -1621,12 +1658,9 @@ def get_kv_cache_config_from_groups(
 
     layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
     validate_kv_cache_layout(layout, kv_cache_groups)
-    bytes_per_block = _get_kv_cache_bytes_per_block(kv_cache_groups, layout)
-    interleaved_block_stride = bytes_per_block if layout.is_block_outermost else None
-
-    num_blocks = available_memory // bytes_per_block
+    strides = _arena_block_strides(kv_cache_groups, layout)
+    num_blocks = available_memory // sum(strides.values())
     num_blocks = may_override_num_blocks(vllm_config, num_blocks)
-    size = bytes_per_block * num_blocks
 
     # Groups alias from byte 0. Spec regions are laid out differently:
     #
@@ -1641,6 +1675,11 @@ def get_kv_cache_config_from_groups(
 
     kv_cache_tensors = []
     for group in kv_cache_groups:
+        if not group.layer_names:
+            continue
+        arena_stride = strides[group.arena_id]
+        size = arena_stride * num_blocks
+        interleaved_block_stride = arena_stride if layout.is_block_outermost else None
         group_spec = group.kv_cache_spec
         layers_by_spec: defaultdict[KVCacheSpec, list[str]] = defaultdict(list)
         if isinstance(group_spec, UniformTypeKVCacheSpecs):
@@ -1670,6 +1709,7 @@ def get_kv_cache_config_from_groups(
                     layer_stride=layer_stride,
                     block_stride=block_stride,
                     offset=byte_offset,
+                    arena_id=group.arena_id,
                 )
             )
             # Block-outer layers share each block; layer-outer ones own regions.
@@ -2217,6 +2257,11 @@ def get_kv_cache_groups(
         packed_groups += [
             KVCacheGroupSpec([name], spec) for name, spec in hidden_specs.items()
         ]
+        if envs.VLLM_DFLASH_COMPACT_DRAFT_KV:
+            _assign_draft_arena(
+                packed_groups, kv_cache_spec,
+                vllm_config.cache_config.get_resolved_kv_cache_layout(),
+            )
         return packed_groups
 
     # Prefer preserving each layer's cache semantics. If physical pages cannot
@@ -2341,6 +2386,22 @@ def update_kv_cache_capacity(
         f"{max_model_len:,}",
         max_concurrency,
     )
+    if len(kv_cache_config.kv_cache_groups) > 1:
+        logger.info_once(
+            "Hybrid KV capacity above is a max-context token equivalent per "
+            "rank, not a shared prompt-token budget. Device pool: %d usable "
+            "block IDs; per-group token spans: %s. Concurrent requests also "
+            "reserve per-sequence state and lookahead where applicable.",
+            kv_cache_config.num_blocks - 1,
+            tuple(
+                resolve_dcp_kv_block_size(
+                    g.kv_cache_spec,
+                    vllm_config.parallel_config.decode_context_parallel_size,
+                )
+                for g in kv_cache_config.kv_cache_groups
+                if not g.host_resident
+            ),
+        )
 
 
 def _max_memory_usage_bytes_from_groups(
@@ -2361,18 +2422,18 @@ def _max_memory_usage_bytes_from_groups(
         return 0
 
     bytes_per_block = _pool_bytes_per_block(vllm_config, kv_cache_groups)
-    total_blocks = 0
+    arena_blocks: dict[int, int] = defaultdict(int)
     for group in kv_cache_groups:
         spec = group.kv_cache_spec
         if isinstance(spec, UniformTypeKVCacheSpecs):
-            total_blocks += spec.max_memory_usage_pages(vllm_config)
+            arena_blocks[group.arena_id] += spec.max_memory_usage_pages(vllm_config)
         else:
-            total_blocks += cdiv(
+            arena_blocks[group.arena_id] += cdiv(
                 spec.max_memory_usage_bytes(vllm_config),
                 spec.page_size_bytes,
             )
 
-    return bytes_per_block * total_blocks
+    return bytes_per_block * max(arena_blocks.values())
 
 
 def _estimate_max_model_len_from_groups(
@@ -2528,9 +2589,10 @@ def _project_kv_cache_groups_to_worker(
                 },
             )
         projected_groups.append(
-            KVCacheGroupSpec(
-                worker_layer_names,
-                group_spec,
+            replace(
+                group,
+                layer_names=worker_layer_names,
+                kv_cache_spec=group_spec,
                 is_eagle_group=group.is_eagle_group and bool(worker_layer_names),
             )
         )

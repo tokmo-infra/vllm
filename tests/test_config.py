@@ -1896,9 +1896,8 @@ def test_draft_model_enables_async_scheduling_by_default():
     assert cfg.scheduler_config.async_scheduling is True
 
 
-def test_dflash_allows_async_scheduling(tmp_path: Path):
-    """DFlash must stay async-schedulable: it was the only parallel-drafting
-    method excluded from the allowlist."""
+@pytest.fixture
+def dflash_local_configs(tmp_path: Path):
     from transformers import LlamaConfig
 
     common = dict(
@@ -1940,6 +1939,37 @@ def test_dflash_allows_async_scheduling(tmp_path: Path):
     model_config = ModelConfig(
         model=str(target_path), tokenizer_mode="skip", max_model_len=2048
     )
+    return draft_path, model_config, parallel_config
+
+
+def test_dflash_renamed_draft_detected_from_architecture(dflash_local_configs):
+    draft_path, target, parallel = dflash_local_configs
+    spec = SpeculativeConfig(
+        model=str(draft_path),
+        num_speculative_tokens=3,
+        target_model_config=target,
+        target_parallel_config=parallel,
+    )
+    assert spec.use_dflash()
+
+
+@pytest.mark.parametrize("store_role,expected", [("kv_both", True), ("kv_consumer", False)])
+def test_checkpoint_eligibility_uses_store_role(store_role, expected):
+    transfer = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "connectors": [
+                {"kv_connector": "MooncakeConnector", "kv_role": "kv_both"},
+                {"kv_connector": "MooncakeStoreConnector", "kv_role": store_role},
+            ]
+        },
+    )
+    assert transfer.writes_mooncake_prefixes() is expected
+
+
+def test_dflash_allows_async_scheduling(dflash_local_configs):
+    draft_path, model_config, parallel_config = dflash_local_configs
     speculative_config = SpeculativeConfig(
         method="dflash",
         model=str(draft_path),

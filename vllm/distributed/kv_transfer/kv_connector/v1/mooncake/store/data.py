@@ -590,6 +590,8 @@ class CompactGroupStoreLayout(RankLocalStoreLayout):
     def _block_values(
         self, block_id: int, valid_tokens: int
     ) -> tuple[list[int], list[int]]:
+        if not 0 <= block_id < self._num_blocks:
+            raise ValueError(f"Compact Store block ID out of range: {block_id}")
         addrs: list[int] = []
         sizes: list[int] = []
         for view_idx, view in enumerate(self._views):

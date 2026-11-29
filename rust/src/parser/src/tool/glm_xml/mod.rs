@@ -3,13 +3,14 @@
 
 use winnow::ascii::multispace0 as ws0;
 use winnow::combinator::{alt, eof, repeat, seq, terminated};
+use winnow::error::ErrMode;
 use winnow::prelude::*;
 use winnow::stream::Partial;
 use winnow::token::{literal, rest, take_until, take_while};
 
 use super::parameters::ToolSchemas;
 use super::utils::{MarkerScanState, parse_buffered_event, safe_text_len_mul, take_until_marker};
-use super::{Result, ToolCallDelta, ToolParserOutput};
+use super::{Result, ToolCallDelta, ToolParserError, ToolParserOutput};
 use crate::tool::Tool;
 
 mod glm45_moe;
@@ -31,7 +32,14 @@ type GlmInput<'i> = Partial<&'i str>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum GlmMode {
     Text,
-    ToolCall { tool_call_end_scan: MarkerScanState },
+    ToolCall {
+        first_tag_scan: Option<MarkerScanState>,
+        tool_call_end_scan: MarkerScanState,
+    },
+    Arguments {
+        name: String,
+        end_scan: MarkerScanState,
+    },
     AfterToolCall,
 }
 
@@ -51,6 +59,7 @@ enum GlmEvent {
         len: usize,
     },
     ToolCallStart,
+    ToolName(String),
     ToolCall {
         name: String,
         raw_params: Vec<(String, String)>,
@@ -87,10 +96,24 @@ impl GlmXmlToolParser {
             }
             GlmEvent::ToolCallStart => {
                 self.mode = GlmMode::ToolCall {
+                    first_tag_scan: (self.separator == Separator::Flexible)
+                        .then(MarkerScanState::default),
                     tool_call_end_scan: MarkerScanState::default(),
                 };
             }
+            GlmEvent::ToolName(name) => {
+                output.push_call(ToolCallDelta {
+                    tool_index: self.emitted_tool_count,
+                    name: Some(name.clone()),
+                    arguments: String::new(),
+                });
+                self.mode = GlmMode::Arguments {
+                    name,
+                    end_scan: MarkerScanState::default(),
+                };
+            }
             GlmEvent::ToolCall { name, raw_params } => {
+                let announced = matches!(self.mode, GlmMode::Arguments { .. });
                 self.mode = GlmMode::AfterToolCall;
                 let arguments = self.tool_parameters.convert_params_with_schema(&name, raw_params);
                 let arguments = serde_json::to_string(&arguments)
@@ -98,7 +121,7 @@ impl GlmXmlToolParser {
 
                 output.push_call(ToolCallDelta {
                     tool_index: self.emitted_tool_count,
-                    name: Some(name),
+                    name: (!announced).then_some(name),
                     arguments,
                 });
                 self.emitted_tool_count += 1;
@@ -118,7 +141,14 @@ impl GlmXmlToolParser {
         self.buffer.push_str(chunk);
 
         while let Some((event, consumed_len)) = parse_buffered_event(&self.buffer, |input| {
-            parse_next_glm_event(input, &mut self.mode, self.separator)
+            parse_next_glm_event(input, &mut self.mode, self.separator, &self.tool_parameters)
+        })
+        .map_err(|e| {
+            if matches!(self.mode, GlmMode::Arguments { .. }) {
+                ToolParserError::UnfinishedStreamedCall
+            } else {
+                e
+            }
         })? {
             self.apply_event(event, output)?;
             self.buffer.drain(..consumed_len);
@@ -129,14 +159,13 @@ impl GlmXmlToolParser {
 
     fn finish(&mut self) -> Result<ToolParserOutput> {
         let mut output = ToolParserOutput::default();
-        if !self.buffer.is_empty() {
-            match self.mode {
-                GlmMode::Text => output.push_text(&self.buffer),
-                GlmMode::ToolCall { .. } => {
-                    return Err(parsing_failed!("incomplete GLM MoE tool call"));
-                }
-                GlmMode::AfterToolCall => {}
+        match self.mode {
+            GlmMode::Text => output.push_text(&self.buffer),
+            GlmMode::ToolCall { .. } if !self.buffer.is_empty() => {
+                return Err(parsing_failed!("incomplete GLM MoE tool call"));
             }
+            GlmMode::Arguments { .. } => return Err(ToolParserError::UnfinishedStreamedCall),
+            _ => {}
         }
         let _ = self.reset();
         Ok(output)
@@ -148,14 +177,62 @@ fn parse_next_glm_event(
     input: &mut GlmInput<'_>,
     mode: &mut GlmMode,
     separator: Separator,
+    tools: &ToolSchemas,
 ) -> ModalResult<GlmEvent> {
     match mode {
         GlmMode::Text => parse_text_event(input, separator),
-        GlmMode::ToolCall { tool_call_end_scan } => {
+        GlmMode::ToolCall {
+            first_tag_scan,
+            tool_call_end_scan,
+        } => {
+            if let Some(scan) = first_tag_scan {
+                if let Some(name) = known_function_header(input, scan, tools)? {
+                    return Ok(GlmEvent::ToolName(name.to_owned()));
+                }
+                *first_tag_scan = None;
+            }
             tool_call_event(input, separator, tool_call_end_scan)
+        }
+        GlmMode::Arguments { name, end_scan } => {
+            let mut params = terminated(
+                take_until_marker(TOOL_CALL_END, end_scan),
+                literal(TOOL_CALL_END),
+            )
+            .parse_next(input)?;
+            let raw_params = terminated(parse_parameters, eof).parse_next(&mut params)?;
+            Ok(GlmEvent::ToolCall {
+                name: name.clone(),
+                raw_params,
+            })
         }
         GlmMode::AfterToolCall => after_tool_call_event(input),
     }
+}
+
+/// Parse a declared function name followed by its first argument tag. Leave
+/// unknown names and zero-argument calls to the complete-call parser.
+fn known_function_header<'i>(
+    input: &mut GlmInput<'i>,
+    scan: &mut MarkerScanState,
+    tools: &ToolSchemas,
+) -> ModalResult<Option<&'i str>> {
+    let mut cursor = *input;
+    let mut header = take_until_marker("<", scan).parse_next(&mut cursor)?;
+    let key: ModalResult<_> = literal(ARG_KEY_START).parse_next(&mut cursor.clone());
+    match key {
+        Ok(_) => {
+            if let Ok((_, name, _)) =
+                (ws0, parse_flexible_function_name, eof).parse_next(&mut header)
+                && tools.contains_tool(name)
+            {
+                *input = cursor;
+                return Ok(Some(name));
+            }
+        }
+        Err(e @ ErrMode::Incomplete(_)) => return Err(e),
+        Err(_) => {}
+    }
+    Ok(None)
 }
 
 /// Parse a text-mode GLM event.

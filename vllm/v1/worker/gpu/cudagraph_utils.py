@@ -259,6 +259,14 @@ class CudaGraphManager:
         decode_mode = self.cudagraph_mode.decode_mode()
         mixed_mode = self.cudagraph_mode.mixed_mode()
         separate_decode_routine = self.cudagraph_mode.separate_routine()
+        if (
+            mixed_mode == CUDAGraphMode.FULL
+            and self.vllm_config.cache_config.use_kda_recoverssm
+        ):
+            # A captured verification graph records tentative states; a prefill
+            # of the same shape writes final states. Only replay for decode.
+            mixed_mode = CUDAGraphMode.NONE
+            separate_decode_routine = True
         max_cg_capture_size = self.compilation_config.max_cudagraph_capture_size
 
         descs_by_mode: defaultdict[CUDAGraphMode, list[BatchExecutionDescriptor]] = (
@@ -1018,6 +1026,10 @@ def _teardown_profiling_state(runner: "GPUModelRunner") -> None:
     """Release the profiling KV cache and captured graphs while keeping model
     weights, so the real ``initialize_kv_cache`` starts from a clean slate."""
     torch.accelerator.synchronize()
+    if recover := getattr(runner.model_state, "recoverssm", None):
+        recover.clear()
+    runner._kv_block_ops = None
+    runner.kv_block_zeroer = None
     if hasattr(runner.model_state, "_mamba_ctx"):
         runner.model_state._mamba_ctx = None
     # Invalidate the align-mode Mamba group metadata cached from the

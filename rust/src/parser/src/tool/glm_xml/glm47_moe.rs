@@ -104,6 +104,25 @@ mod tests {
     }
 
     #[test]
+    fn only_announce_declared_names_after_the_full_argument_marker() {
+        let mut parser = Glm47MoeToolParser::new(&test_tools());
+        for text in ["<tool_call>get_", "weather \n<arg_ke"] {
+            assert!(parser.parse_chunk(text).unwrap().calls().is_empty());
+        }
+        let start = parser.parse_chunk("y>city</arg_key><arg_value>北").unwrap();
+        assert_eq!(start.calls()[0].name.as_deref(), Some("get_weather"));
+        assert!(start.calls()[0].arguments.is_empty());
+        let end = parser.parse_chunk("京</arg_value></tool_call>").unwrap();
+        assert_eq!(end.calls()[0].name, None);
+        assert_eq!(end.calls()[0].tool_index, start.calls()[0].tool_index);
+        assert_eq!(
+            serde_json::from_str::<Value>(&end.calls()[0].arguments).unwrap(),
+            json!({"city":"北京"})
+        );
+        assert!(parser.parse_chunk("<tool_call>unknown<arg_key>").unwrap().calls().is_empty());
+    }
+
+    #[test]
     fn glm47_parse_complete_converts_schema_types() {
         let mut parser = Glm47MoeToolParser::new(&test_tools());
         let output = parser

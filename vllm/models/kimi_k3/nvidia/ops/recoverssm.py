@@ -777,7 +777,8 @@ class KDARecoverSSMCommitContext:
         checkpoints = [layer.kv_cache[1] for layer in layers]
         correction_caches = [layer.kv_cache[2] for layer in layers]
         kg_caches = [layer.kv_cache[3] for layer in layers]
-        A_log = [layer.A_log for layer in layers]
+        # GLM checkpoints store the same per-head parameter as [1, 1, H, 1].
+        A_log = [layer.A_log.view(layer.local_num_heads) for layer in layers]
         dt_bias = [
             layer.dt_bias.view(layer.local_num_heads, layer.head_dim)
             for layer in layers

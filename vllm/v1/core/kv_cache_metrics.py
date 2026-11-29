@@ -52,24 +52,28 @@ class KVCacheMetricsCollector:
         )
         self.sample_rate = sample_rate
 
-        self.block_metrics: dict[int, BlockMetricsState] = {}
+        self.block_metrics: dict[int | tuple[int, int], BlockMetricsState] = {}
 
         self._eviction_events: list[KVCacheEvictionEvent] = []
 
     def should_sample_block(self) -> bool:
         return random.random() < self.sample_rate
 
+    @staticmethod
+    def _key(block: "KVCacheBlock") -> int | tuple[int, int]:
+        return (id(block.pool), block.block_id) if block.pool else block.block_id
+
     def on_block_allocated(self, block: "KVCacheBlock") -> None:
         if self.should_sample_block():
-            self.block_metrics[block.block_id] = BlockMetricsState()
+            self.block_metrics[self._key(block)] = BlockMetricsState()
 
     def on_block_accessed(self, block: "KVCacheBlock") -> None:
-        metrics = self.block_metrics.get(block.block_id)
+        metrics = self.block_metrics.get(self._key(block))
         if metrics:
             metrics.record_access()
 
     def on_block_evicted(self, block: "KVCacheBlock") -> None:
-        metrics = self.block_metrics.pop(block.block_id, None)
+        metrics = self.block_metrics.pop(self._key(block), None)
         if not metrics:
             return
 

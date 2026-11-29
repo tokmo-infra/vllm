@@ -21,6 +21,7 @@ pub enum ApiError {
     /// The requested model name does not match the single configured model.
     ModelNotFound { model: String },
     InvalidFunctionTool { message: String },
+    PreviousResponseIdUnsupported,
     NotFound { message: String },
     /// The request body could not be parsed as valid JSON.
     JsonParseError { message: String },
@@ -34,7 +35,9 @@ impl ApiError {
     /// Return the HTTP status code associated with this API error.
     pub fn status_code(&self) -> StatusCode {
         match self {
-            Self::InvalidRequest { .. } | Self::InvalidFunctionTool { .. } => StatusCode::BAD_REQUEST,
+            Self::InvalidRequest { .. }
+            | Self::InvalidFunctionTool { .. }
+            | Self::PreviousResponseIdUnsupported => StatusCode::BAD_REQUEST,
             Self::ModelNotFound { .. } | Self::NotFound { .. } => StatusCode::NOT_FOUND,
             Self::Conflict { .. } => StatusCode::CONFLICT,
             Self::ServerError { .. } => StatusCode::INTERNAL_SERVER_ERROR,
@@ -57,6 +60,12 @@ impl ApiError {
                 error_type: "invalid_request_error".into(),
                 param: Some("tools".into()),
                 code: Some("invalid_function_tool".into()),
+            },
+            Self::PreviousResponseIdUnsupported => ErrorDetail {
+                message: "This endpoint does not store response history. Remove previous_response_id and resend the full conversation in input.".into(),
+                error_type: "invalid_request_error".into(),
+                param: Some("previous_response_id".into()),
+                code: Some("previous_response_id_unsupported".into()),
             },
             Self::ModelNotFound { model } => ErrorDetail {
                 message: format!("The model `{model}` does not exist."),

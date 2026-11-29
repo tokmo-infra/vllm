@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+case ${GLM53_ROLE:-} in
+  p|d) role=$GLM53_ROLE;;
+  *) echo 'GLM53_ROLE must be p or d' >&2; exit 64;;
+esac
+if [[ $role == d ]]; then
+  export PYTHONPATH="/opt/glm-r6/d${PYTHONPATH:+:$PYTHONPATH}"
+fi
+export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
+if [[ ${1:-} == --verify ]]; then
+  exec bash /opt/glm53/release/verify-role "$role"
+fi
+exec /usr/local/bin/vllm "$@"

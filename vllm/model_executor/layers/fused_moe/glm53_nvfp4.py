@@ -7,6 +7,7 @@ Forward consumes existing CPU DP metadata and launches on the current CUDA strea
 """
 
 import os
+from weakref import WeakKeyDictionary
 
 import torch
 
@@ -17,6 +18,8 @@ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
 from .glm53_nvfp4_policy import (
     CAPACITY,
+    has_local_peer_clique,
+    local_peer_domain,
     supported_geometry,
     tokens_per_item,
     uniform_bound,
@@ -25,6 +28,46 @@ from .glm53_nvfp4_policy import (
 logger = init_logger(__name__)
 _WORKSPACES = {}
 _LOGGED: set[tuple[int, int, int, bool, str, int]] = set()
+_PEER_KERNEL = WeakKeyDictionary()
+
+
+def _local_peer_domain(device):
+    from vllm.platforms.cuda import pynvml, with_nvml_context
+
+    @with_nvml_context
+    def query():
+        uuid = str(torch.cuda.get_device_properties(device).uuid)
+        return local_peer_domain(pynvml, uuid)
+
+    try:
+        return query()
+    except (pynvml.NVMLError, AttributeError, ValueError, IndexError, RuntimeError):
+        return None, set()
+
+
+def configure_peer_kernel(device):
+    # Decide once, collectively, before graph capture. PCIe peer accessibility
+    # alone does not make the kernel's remote stores and polling inexpensive.
+    group = get_ep_group()
+    if group in _PEER_KERNEL:
+        return
+    enabled = os.environ.get("VLLM_GLM53_NVFP4_FUSED_MOE") == "1"
+    capable = torch.cuda.get_device_capability(device) == (12, 0)
+    own = _local_peer_domain(device) if enabled and capable else (None, set())
+    store = getattr(group, "tcp_store_group", None)
+    if store is not None:
+        domains = store.all_gather_obj(own)
+    else:
+        domains = [None] * group.world_size
+        torch.distributed.all_gather_object(domains, own, group=group.cpu_group)
+    use = has_local_peer_clique(domains)
+    if group.rank_in_group == 0:
+        logger.info(
+            "GLM NVFP4 MoE: %s (EP peer topology, %d ranks)",
+            "fused peer kernel" if use else "native collectives",
+            group.world_size,
+        )
+    _PEER_KERNEL[group] = use
 
 
 def _eligible(experts, layer):
@@ -90,6 +133,10 @@ def bind_native(experts, layer):
     """After native alpha postprocessing: alias the installed parameters exactly."""
     if not _eligible(experts, layer):
         return False
+    group = get_ep_group()
+    device = layer.w13_weight.device.index
+    if not _PEER_KERNEL.get(group, False):
+        return False
     from vllm._glm53_nvfp4.nvfp4_ep.contracts import ABI_VERSION
     from vllm._glm53_nvfp4.nvfp4_ep.weights import alias_native
     from vllm._glm53_nvfp4.nvfp4_ep.workspace import Nvfp4Workspace
@@ -121,10 +168,8 @@ def bind_native(experts, layer):
     assert pack.w13.data_ptr() == layer.w13_weight.data_ptr()
     assert pack.w2.data_ptr() == layer.w2_weight.data_ptr()
     assert pack.w13_scale.data_ptr() == qc.w1_scale.data_ptr()
-    group = get_ep_group()
     assert group.world_size == mc.moe_parallel_config.ep_size
     assert group.rank_in_group == mc.moe_parallel_config.ep_rank
-    device = layer.w13_weight.device.index
     workspace_capacity = (
         CAPACITY if os.environ.get("VLLM_GLM53_P_MTP_CONTEXT_ONLY") == "1" else 128
     )

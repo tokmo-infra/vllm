@@ -100,6 +100,10 @@ impl ToolSchemas {
         Self { tools }
     }
 
+    pub(super) fn contains_tool(&self, name: &str) -> bool {
+        self.tools.contains_key(name)
+    }
+
     /// Convert parameter values for one named tool.
     ///
     /// Unknown tool names use an empty schema, so all parameters fall back to

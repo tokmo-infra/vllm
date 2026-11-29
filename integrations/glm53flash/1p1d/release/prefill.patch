@@ -1,0 +1,1125 @@
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/glm_nvfp4.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/glm_nvfp4.py
+@@ -19,0 +20 @@
++    SparseCacheRole,
+@@ -24,0 +26,2 @@
++GLM_INDEXER_SCALE_BYTES = 4
++GLM_INDEXER_STATE_BYTES = 128 + GLM_INDEXER_SCALE_BYTES
+@@ -93,0 +97,22 @@
++def glm_pooled_store_views(
++    group: KVCacheGroupSpec, hash_block_size: int
++) -> dict[str, tuple[int, int]]:
++    """Return (tokens per pool, bytes per state) for aligned indexer views."""
++    specs = group_layer_specs(group)
++    if not any(is_glm_nvfp4_mla(spec) for spec in specs.values()):
++        return {}
++    return {
++        name: (spec.tokens_per_state, spec.state_content_size_bytes)
++        for name, spec in specs.items()
++        if isinstance(spec, MLAAttentionSpec)
++        and spec.cache_role == SparseCacheRole.INDEXER
++        and spec.num_heads == 1
++        and spec.dtype == torch.uint8
++        and spec.state_content_size_bytes == GLM_INDEXER_STATE_BYTES
++        and isinstance(spec.tokens_per_state, int)
++        and spec.tokens_per_state > 1
++        and spec.block_size % spec.tokens_per_state == 0
++        and hash_block_size % spec.tokens_per_state == 0
++    }
++
++
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/connector.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/connector.py
+@@ -173,0 +174,20 @@
++        if extra_config.get("store_intermediate_checkpoints") is True:
++            parallel = vllm_config.parallel_config
++            if (
++                self.kv_role != "kv_both"
++                or not vllm_config.cache_config.enable_mamba_shared_prefix_checkpoint
++                or not extra_config.get("store_compact_group_payloads", False)
++                or not extra_config.get("enable_lookup", True)
++                or not extra_config.get("load_async", True)
++                or vllm_config.kv_transfer_config.kv_load_failure_policy != "recompute"
++                or len(kv_cache_config.prefix_cacheable_group_ids) < 2
++                or parallel.tensor_parallel_size != 1
++                or parallel.prefill_context_parallel_size != 1
++                or parallel.decode_context_parallel_size != 1
++                or extra_config.get("store_tp_size") is not None
++                or extra_config.get("enable_store_tp_lcm") is True
++            ):
++                raise ValueError(
++                    "Store intermediate checkpoints require the P hybrid compact "
++                    "layout, TP/PCP/DCP=1, and async lookup loads with recompute"
++                )
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/coordinator.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/coordinator.py
+@@ -8,0 +9,5 @@
++from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.glm_nvfp4 import (
++    glm_pooled_store_views,
++    group_layer_specs,
++    is_glm_nvfp4_mla,
++)
+@@ -29,0 +35 @@
++    SlidingWindowSpec,
+@@ -93,0 +100 @@
++        trim_pooled_indexer: bool = False,
+@@ -123,0 +131 @@
++        self.trim_pooled_indexer = trim_pooled_indexer
+@@ -146,0 +155,3 @@
++        transfer = vllm_config.kv_transfer_config
++        extra = transfer.kv_connector_extra_config if transfer else {}
++        trim_pooled_indexer = extra.get("store_intermediate_checkpoints") is True
+@@ -152 +163,4 @@
+-                        group.kv_cache_spec, dcp_world_size
++                        (group.transfer_layer_spec or group.kv_cache_spec)
++                        if trim_pooled_indexer
++                        else group.kv_cache_spec,
++                        dcp_world_size,
+@@ -163,0 +178 @@
++            trim_pooled_indexer=trim_pooled_indexer,
+@@ -173,0 +189,46 @@
++    @property
++    def intermediate_checkpoint_limit(self) -> int:
++        """Exclusive upper bound for sub-page Mamba checkpoint positions."""
++        if not self.enable_partial_hash_hits or not self.mamba_group_ids:
++            return 0
++        return min(
++            self.kv_cache_groups[gid].kv_cache_spec.block_size
++            for gid in self.mamba_group_ids
++        )
++
++    def intermediate_checkpoint_keys(
++        self, boundary: int, block_hashes: Sequence[BlockHash]
++    ) -> dict[tuple[int, int], int] | None:
++        """Map (non-Mamba group, physical page) to its required key end.
++
++        Proof-only pages participate in lookup, not in reload. If a proof and
++        a load share a page, store just the longer value under the proof hash.
++        """
++        hbs = self.hash_block_size
++        if not 0 < boundary < self.intermediate_checkpoint_limit or boundary % hbs:
++            return None
++        keys: dict[tuple[int, int], int] = {}
++        for group in self.attention_groups:
++            spec = group.spec
++            if isinstance(spec, MambaSpec):
++                continue
++            if not isinstance(spec, (FullAttentionSpec, SlidingWindowSpec)):
++                return None
++            size = spec.block_size
++            if isinstance(spec, SlidingWindowSpec) and boundary % size:
++                return None  # The SWA finder only resumes at a physical page.
++            for gid in group.group_ids:
++                proof = boundary + self.eagle_proof_margin_by_group.get(gid, 0)
++                if proof % hbs or proof // hbs > len(block_hashes):
++                    return None
++                if isinstance(spec, SlidingWindowSpec):
++                    window_pages = cdiv(spec.sliding_window - 1, size)
++                    if window_pages < 1:
++                        return None
++                    start = max(0, boundary // size - window_pages)
++                else:
++                    start = 0
++                for page in range(start, cdiv(proof, size)):
++                    keys[gid, page] = min((page + 1) * size, proof)
++        return keys or None
++
+@@ -225,0 +287,12 @@
++        self.token_trimmed_groups = set()
++        for gid, group in enumerate(self.kv_cache_groups):
++            pooled = (
++                glm_pooled_store_views(group, self.hash_block_size)
++                if self.trim_pooled_indexer
++                else {}
++            )
++            if group.layer_names and all(
++                is_glm_nvfp4_mla(spec) or name in pooled
++                for name, spec in group_layer_specs(group).items()
++            ):
++                self.token_trimmed_groups.add(gid)
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/data.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/data.py
+@@ -20,0 +21,2 @@
++    GLM_INDEXER_SCALE_BYTES,
++    GLM_INDEXER_STATE_BYTES,
+@@ -381,0 +384,2 @@
++        # View -> (tokens per pool, bytes per pool, pools per kernel page).
++        self.glm_pooled_view_geometry: dict[int, tuple[int, int, int]] = {}
+@@ -501,0 +506,17 @@
++            if pool := self.glm_pooled_view_geometry.get(view_idx):
++                tokens_per_pool, state_bytes, kernel_pools = pool
++                states = self.block_size // tokens_per_pool
++                if (
++                    view_idx in self.glm_nvfp4_view_indices
++                    or state_bytes != GLM_INDEXER_STATE_BYTES
++                    or kernel_pools <= 0
++                    or states % kernel_pools
++                    or self.block_size % tokens_per_pool
++                    or self.hash_block_size % tokens_per_pool
++                    or element_size != 1
++                    or inner_shape != (1, states, state_bytes)
++                    or runs != [(0, states * state_bytes)]
++                ):
++                    raise ValueError(
++                        "Compact Store requires contiguous GLM index pools"
++                    )
+@@ -550 +571,3 @@
+-            "GLM NVFP4 views only"
++            "GLM NVFP4 and pooled indexer views"
++            if self.glm_pooled_view_geometry
++            else "GLM NVFP4 views only"
+@@ -599,5 +622,23 @@
+-            runs = (
+-                [(0, valid_tokens * GLM_NVFP4_ROW_BYTES)]
+-                if view_idx in self.glm_nvfp4_view_indices
+-                else self._runs_for_tokens(view, valid_tokens)
+-            )
++            runs: Sequence[tuple[int, int]]
++            if view_idx in self.glm_nvfp4_view_indices:
++                runs = [(0, valid_tokens * GLM_NVFP4_ROW_BYTES)]
++            elif pool := self.glm_pooled_view_geometry.get(view_idx):
++                tokens_per_pool, state_bytes, kernel_pools = pool
++                if valid_tokens % tokens_per_pool:
++                    raise ValueError("Cannot transfer a partial GLM index pool")
++                full, tail = divmod(valid_tokens // tokens_per_pool, kernel_pools)
++                full_bytes = full * kernel_pools * state_bytes
++                if not tail:
++                    runs = [(0, full_bytes)]
++                else:
++                    # Each kernel page has its own FP8 K and FP32 scale planes.
++                    key_bytes = state_bytes - GLM_INDEXER_SCALE_BYTES
++                    runs = [
++                        (0, full_bytes + tail * key_bytes),
++                        (
++                            full_bytes + kernel_pools * key_bytes,
++                            tail * GLM_INDEXER_SCALE_BYTES,
++                        ),
++                    ]
++            else:
++                runs = self._runs_for_tokens(view, valid_tokens)
+@@ -608,0 +650,7 @@
++    @property
++    def all_views_token_trimmed(self) -> bool:
++        return bool(self._views) and (
++            len(self.glm_nvfp4_view_indices) + len(self.glm_pooled_view_geometry)
++            == len(self._views)
++        )
++
+@@ -995,0 +1044,2 @@
++        intermediate_checkpoint: The exact Mamba state uses the intermediate
++            namespace rather than the ordinary prompt-tail key.
+@@ -1000,0 +1051 @@
++    intermediate_checkpoint: bool = False
+@@ -1011,0 +1063 @@
++    intermediate_checkpoint: bool = False
+@@ -1066,0 +1119,5 @@
++def intermediate_mamba_hash(block_hash: BlockHash) -> BlockHash:
++    """Separate intermediate state from the ordinary Mamba lookup path."""
++    return BlockHash(b"intermediate-mamba-v1:" + bytes(block_hash))
++
++
+@@ -1096,0 +1154,2 @@
++    # Offload-only cohort; its Mamba objects use a separate key namespace.
++    intermediate_checkpoint: bool = False
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/protocol.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/protocol.py
+@@ -21 +21,2 @@
+-                  (u32), then boundary_tokens (u32).
++                  (u32), then boundary_tokens (u32). The opt-in intermediate
++                  checkpoint appends reserved group 0xffffffff, boundary 0.
+@@ -50,0 +52,2 @@
++# Reserved group ID, followed by zero; emitted only for the opt-in format.
++INTERMEDIATE_CHECKPOINT_ENTRY = bytes.fromhex("ffffffff00000000")
+@@ -55 +58 @@
+-    if not result.tail_key_boundaries:
++    if not result.tail_key_boundaries and not result.intermediate_checkpoint:
+@@ -61,0 +65,2 @@
++    if result.intermediate_checkpoint:
++        payload.extend(INTERMEDIATE_CHECKPOINT_ENTRY)
+@@ -72,0 +78,3 @@
++    intermediate = payload.endswith(INTERMEDIATE_CHECKPOINT_ENTRY)
++    if intermediate:
++        payload = payload[:-TAIL_KEY_BOUNDARY_ENTRY_SIZE]
+@@ -81 +89 @@
+-    return MooncakeLookupResult(hit_length, tuple(boundaries))
++    return MooncakeLookupResult(hit_length, tuple(boundaries), intermediate)
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/scheduler.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/scheduler.py
+@@ -139,0 +140,3 @@
++    store_intermediate_checkpoints = False
++    _max_gpu_save_blocks: int | None = None
++
+@@ -152,0 +156,3 @@
++        self.store_intermediate_checkpoints = (
++            kvc_extra_config.get("store_intermediate_checkpoints") is True
++        )
+@@ -153,0 +160,11 @@
++        max_gpu_save_blocks = kvc_extra_config.get("max_gpu_save_blocks")
++        if max_gpu_save_blocks is not None and (
++            type(max_gpu_save_blocks) is not int or max_gpu_save_blocks < 1
++        ):
++            raise ValueError("max_gpu_save_blocks must be a positive integer")
++        self._max_gpu_save_blocks = max_gpu_save_blocks
++        self._gpu_save_refs_by_arena: dict[int, int] = {}
++        if max_gpu_save_blocks is not None:
++            logger.info(
++                "Mooncake Store GPU save budget: %d refs/arena", max_gpu_save_blocks
++            )
+@@ -199,0 +217,4 @@
++        self._receiving_intermediate: set[str] = set()
++        self._recompute_without_store: set[str] = set()
++        # Each pending anchor owns one reference per exact Mamba source.
++        self._intermediate_offloads: dict[str, dict[int, dict[int, int]]] = {}
+@@ -210 +231,3 @@
+-        if self._pinned_saves and pools != self._gpu_block_pools:
++        if (self._pinned_saves or self._intermediate_offloads) and (
++            pools != self._gpu_block_pools
++        ):
+@@ -215,2 +238,5 @@
+-        self, store_job_id: int, group_blocks: Iterable[tuple[int, int]]
+-    ) -> None:
++        self,
++        store_job_id: int,
++        group_blocks: Iterable[tuple[int, int]],
++        held: dict[int, int] | None = None,
++    ) -> bool:
+@@ -224 +250,18 @@
+-        for arena, ids in pinned.items():
++        # A queued checkpoint already owns its exact CoW source. Transfer one
++        # ref per physical block; the caller releases any leftover aliases.
++        owners = {}
++        if held:
++            for group, block in held.items():
++                owners.setdefault((groups[group].arena_id, block), group)
++        fresh = (
++            {a: [b for b in ids if (a, b) not in owners] for a, ids in pinned.items()}
++            if owners else pinned
++        )
++        limit = self._max_gpu_save_blocks
++        if limit is not None and any(
++            self._gpu_save_refs_by_arena.get(arena, 0) + len(ids) > limit
++            for arena, ids in fresh.items()
++        ):
++            logger.debug("Mooncake Store skipped save: GPU source budget exhausted")
++            return False
++        for arena, ids in fresh.items():
+@@ -226,0 +270,4 @@
++            if limit is not None:
++                self._gpu_save_refs_by_arena[arena] = self._gpu_save_refs_by_arena.get(
++                    arena, 0
++                ) + len(ids)
+@@ -228,0 +276,7 @@
++        if held:
++            for arena, ids in pinned.items():
++                for block in ids:
++                    owner = owners.get((arena, block))
++                    if owner is not None:
++                        del held[owner]
++        return True
+@@ -240 +294,4 @@
+-        if not self.enable_lookup:
++        if not self.enable_lookup or (
++            self.store_intermediate_checkpoints
++            and request.request_id in self._recompute_without_store
++        ):
+@@ -260,0 +318,8 @@
++        if lookup_result.intermediate_checkpoint and (
++            not self.store_intermediate_checkpoints
++            or num_computed_tokens
++            or not 0 < num_external_hit_tokens < request.num_tokens
++        ):
++            # Intermediate loads require a detached destination for every group.
++            self.load_specs.pop(request.request_id, None)
++            return 0, False
+@@ -282,0 +348 @@
++            intermediate_checkpoint=lookup_result.intermediate_checkpoint,
+@@ -331,0 +398,4 @@
++            if self.store_intermediate_checkpoints:
++                self._receiving_intermediate.discard(finished_req_id)
++                self._recompute_without_store.discard(finished_req_id)
++                self._drop_intermediate_offloads(finished_req_id)
+@@ -339,0 +410,2 @@
++            if self.store_intermediate_checkpoints:
++                self._drop_intermediate_offloads(req_id)
+@@ -524,0 +597,2 @@
++                    if load_spec.intermediate_checkpoint:
++                        self._receiving_intermediate.add(request_id)
+@@ -536,0 +611,2 @@
++        if self.store_intermediate_checkpoints and not is_consumer:
++            self._emit_intermediate_offloads(meta, scheduler_output)
+@@ -588,8 +663,0 @@
+-            mark_prompt_retirement(
+-                self,
+-                self._request_trackers.get(req_meta.req_id),
+-                req_meta,
+-                get_mamba_prefill_checkpoint_position,
+-            )
+-            req_meta.store_job_id = store_job_id = self._next_store_job_id
+-            self._next_store_job_id += 1
+@@ -615 +683,18 @@
+-            self._pin_save_blocks(store_job_id, group_blocks)
++            store_job_id = self._next_store_job_id
++            tracker = self._request_trackers.get(req_meta.req_id)
++            if not self._pin_save_blocks(store_job_id, group_blocks):
++                req_meta.can_save = False
++                req_meta.boundary_puts = None
++                # Retry on a later eligible prefill step while sources exist.
++                if tracker is not None and (
++                    req_meta.token_len_chunk or req_meta.publish_partial_tail
++                ):
++                    tracker.num_saved_tokens = req_meta.token_ids_start
++                    if req_meta.publish_partial_tail:
++                        tracker.partial_tail_sent = False
++                continue
++            self._next_store_job_id += 1
++            req_meta.store_job_id = store_job_id
++            mark_prompt_retirement(
++                self, tracker, req_meta, get_mamba_prefill_checkpoint_position
++            )
+@@ -668,3 +752,0 @@
+-        mark_prompt_retirement(
+-            self, tracker, req_meta, get_mamba_prefill_checkpoint_position
+-        )
+@@ -673,2 +755 @@
+-        self._next_store_job_id += 1
+-        self._pin_save_blocks(
++        if not self._pin_save_blocks(
+@@ -676,0 +758,5 @@
++        ):
++            return False
++        self._next_store_job_id += 1
++        mark_prompt_retirement(
++            self, tracker, req_meta, get_mamba_prefill_checkpoint_position
+@@ -719,0 +806,7 @@
++                    continue
++                if self.store_intermediate_checkpoints and self._is_intermediate(
++                    req_tuple[0], boundary_tokens
++                ):
++                    self._hold_intermediate_offload(
++                        req_id, store_group_id, block_id, boundary_tokens
++                    )
+@@ -741,0 +835,113 @@
++    def _is_intermediate(self, request: Request, boundary: int) -> bool:
++        coord = self._store_coord
++        return (
++            0 < boundary < coord.intermediate_checkpoint_limit
++            and boundary % coord.hash_block_size == 0
++            and boundary < get_mamba_prefill_checkpoint_position(
++                request.num_prompt_tokens, coord.hash_block_size, coord.use_eagle
++            )
++        )
++
++    def _hold_intermediate_offload(
++        self, req_id: str, group: int, block_id: int, boundary: int
++    ) -> None:
++        if group in self._intermediate_offloads.get(req_id, {}).get(boundary, {}):
++            return  # First exact handoff owns the reference for this group.
++        arena = self._store_coord.kv_cache_groups[group].arena_id
++        limit = self._max_gpu_save_blocks
++        if limit is not None:
++            used = self._gpu_save_refs_by_arena.get(arena, 0)
++            if used >= limit:
++                return
++            self._gpu_save_refs_by_arena[arena] = used + 1
++        pool = self._gpu_block_pools[arena]
++        pool.touch([pool.blocks[block_id]])
++        blocks = self._intermediate_offloads.setdefault(req_id, {}).setdefault(
++            boundary, {}
++        )
++        blocks[group] = block_id
++
++    def _release_intermediate_blocks(self, blocks: dict[int, int]) -> None:
++        for group, block_id in blocks.items():
++            arena = self._store_coord.kv_cache_groups[group].arena_id
++            pool = self._gpu_block_pools[arena]
++            pool.free_blocks([pool.blocks[block_id]])
++            if self._max_gpu_save_blocks is not None:
++                self._gpu_save_refs_by_arena[arena] -= 1
++
++    def _drop_intermediate_offloads(self, req_id: str) -> None:
++        for blocks in self._intermediate_offloads.pop(req_id, {}).values():
++            self._release_intermediate_blocks(blocks)
++
++    def _emit_intermediate_offloads(
++        self, meta: MooncakeStoreConnectorMetadata, output: SchedulerOutput
++    ) -> None:
++        state = output.kv_connector_block_state
++        if state is None or not self._intermediate_offloads:
++            return
++        coord = self._store_coord
++        sizes = [group.kv_cache_spec.block_size for group in coord.kv_cache_groups]
++        active = (
++            output.num_scheduled_tokens.keys() | state.boundary_state_offloads.keys()
++        )
++        loading = {m.req_id for m in meta.requests if m.load_spec is not None}
++        for req_id in sorted(active & self._intermediate_offloads.keys()):
++            request = self._unfinished_requests[req_id][0]
++            # The event fences this scheduled prefill. Never count speculative
++            # or generated tokens toward a shared prompt's proof.
++            completed = min(
++                self._request_trackers[req_id].token_len, request.num_prompt_tokens
++            )
++            current = state.get_block_ids(req_id)
++            if current is None or req_id in loading:
++                continue
++            anchors = self._intermediate_offloads[req_id]
++            for boundary, mamba in list(anchors.items()):
++                keys = coord.intermediate_checkpoint_keys(
++                    boundary, request.block_hashes
++                )
++                if keys is None:
++                    self._release_intermediate_blocks(anchors.pop(boundary))
++                    continue
++                # Only layouts with verified trimmed views can save part of a page.
++                ready = max(
++                    end if g in coord.token_trimmed_groups else (page + 1) * sizes[g]
++                    for (g, page), end in keys.items()
++                )
++                if ready > completed or mamba.keys() != self._boundary_state_group_ids:
++                    if completed == request.num_prompt_tokens:
++                        self._release_intermediate_blocks(anchors.pop(boundary))
++                    continue
++                puts = []
++                for (g, page), end in keys.items():
++                    blocks = current[self._store_group_ids[g]]
++                    if page >= len(blocks) or blocks[page] == NULL_BLOCK_ID:
++                        break
++                    puts.append(BoundaryPut(g, blocks[page], end))
++                else:
++                    puts.extend(BoundaryPut(g, b, boundary) for g, b in mamba.items())
++                    job = self._next_store_job_id
++                    sources = ((p.group_id, p.block_id) for p in puts)
++                    if not self._pin_save_blocks(job, sources, held=mamba):
++                        self._release_intermediate_blocks(anchors.pop(boundary))
++                        continue
++                    self._next_store_job_id += 1
++                    meta.add_request(
++                        ReqMeta(
++                            req_id=req_id,
++                            token_len_chunk=0,
++                            block_ids=(),
++                            block_hashes=request.block_hashes[
++                                : max(keys.values()) // coord.hash_block_size
++                            ],
++                            can_save=True,
++                            store_job_id=job,
++                            boundary_puts=puts,
++                            intermediate_checkpoint=True,
++                            completed_token_len=completed,
++                        )
++                    )
++                self._release_intermediate_blocks(anchors.pop(boundary))
++            if not anchors:
++                del self._intermediate_offloads[req_id]
++
+@@ -743 +949,13 @@
+-        """Drop the block references of store jobs every rank has finished."""
++        """Handle async restore results and release completed Store PUTs."""
++        if self.store_intermediate_checkpoints and self._receiving_intermediate:
++            # MultiConnector also reports failures from its other children.
++            failed = self._receiving_intermediate.intersection(
++                connector_output.failed_recving or ()
++            )
++            for req_id in failed:
++                self._recompute_without_store.add(req_id)
++                self.client.discard(req_id)
++                self.load_specs.pop(req_id, None)
++            self._receiving_intermediate.difference_update(
++                failed, connector_output.finished_recving or ()
++            )
+@@ -764,0 +983,2 @@
++                if self._max_gpu_save_blocks is not None:
++                    self._gpu_save_refs_by_arena[arena] -= len(ids)
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/staged_lookup.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/staged_lookup.py
+@@ -26,0 +27 @@
++    require_non_mamba_hit: bool = False,
+@@ -83,0 +85,2 @@
++    if require_non_mamba_hit and not exists:
++        return exists
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/worker.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/worker.py
+@@ -45,0 +46 @@
++    glm_pooled_store_views,
+@@ -72,0 +74 @@
++    intermediate_mamba_hash,
+@@ -144 +146,2 @@
+-) -> tuple[list[torch.Tensor], frozenset[int]]:
++    pooled_specs: dict[str, tuple[int, int, int]] | None = None,
++) -> tuple[list[torch.Tensor], frozenset[int], dict[int, tuple[int, int, int]]]:
+@@ -151,0 +155 @@
++    pooled_views: dict[int, tuple[int, int, int]] = {}
+@@ -160,0 +165,2 @@
++            elif pooled_specs is not None and layer_name in pooled_specs:
++                pooled_views[len(result)] = pooled_specs[layer_name]
+@@ -176 +182,28 @@
+-    return result, frozenset(nvfp4_views)
++    return result, frozenset(nvfp4_views), pooled_views
++
++
++def _glm_indexer_kernel_pools(manager: torch.Tensor, bound: torch.Tensor) -> int:
++    """Verify the bound kernel pages are contiguous subdivisions of the view."""
++    if (
++        manager.ndim != 4
++        or manager.shape[1] != 1
++        or bound.ndim != 3
++        or manager.dtype != bound.dtype
++        or manager.data_ptr() != bound.data_ptr()
++        or manager.shape[-1] != bound.shape[-1]
++    ):
++        raise ValueError("Unrecognized bound GLM indexer cache view")
++    pools = bound.shape[1]
++    if pools <= 0 or manager.shape[2] % pools:
++        raise ValueError("GLM indexer kernel pages do not divide the manager block")
++    page_stride = pools * manager.shape[-1]
++    if (
++        manager.stride(0) % page_stride
++        or manager.stride()[2:] != (manager.shape[-1], 1)
++        or bound.stride() != (page_stride, manager.shape[-1], 1)
++        or bound.shape[0]
++        != (manager.shape[0] - 1) * (manager.stride(0) // page_stride)
++        + manager.shape[2] // pools
++    ):
++        raise ValueError("Noncontiguous GLM indexer kernel pages")
++    return pools
+@@ -699,0 +733,6 @@
++            block_hash = req_meta.block_hashes[hash_idx]
++            if (
++                req_meta.intermediate_checkpoint
++                and group_id in self.coord.mamba_group_ids
++            ):
++                block_hash = intermediate_mamba_hash(block_hash)
+@@ -701 +740 @@
+-                (db.key_for(req_meta.block_hashes[hash_idx]), addr, size, db.metadata)
++                (db.key_for(block_hash), addr, size, db.metadata)
+@@ -717,0 +757,4 @@
++        if req_meta.intermediate_checkpoint and not self._intermediate_sources_ready(
++            req_meta
++        ):
++            return False
+@@ -819,0 +863,14 @@
++            )
++        return True
++
++    def _intermediate_sources_ready(self, req_meta: ReqMeta) -> bool:
++        completed = req_meta.completed_token_len
++        if completed is None:
++            return False
++        for g, _, end in req_meta.boundary_puts or ():
++            if g in self.coord.mamba_group_ids:
++                continue
++            db = self.token_databases[g]
++            layout = db.store_layout
++            trimmed = isinstance(layout, CompactGroupStoreLayout) and (
++                layout.all_views_token_trimmed
+@@ -820,0 +878,3 @@
++            source_end = end if trimmed else cdiv(end, db.block_size) * db.block_size
++            if source_end > completed:
++                return False
+@@ -1225,0 +1286 @@
++        intermediate = req_meta.load_spec.intermediate_checkpoint  # type: ignore[union-attr]
+@@ -1235,0 +1297,7 @@
++        if intermediate and not self._intermediate_proof_exists(
++            req_meta, token_len, load_mask_per_group
++        ):
++            self.set_failed_request(req_id)
++            self.set_finished_request(req_id)
++            self.request_queue.task_done()
++            return
+@@ -1287,0 +1356,2 @@
++                if intermediate and g_idx in self.coord.mamba_group_ids:
++                    block_hash = intermediate_mamba_hash(block_hash)
+@@ -1299,0 +1370,6 @@
++
++        if intermediate and not key_list:
++            self.set_failed_request(req_id)
++            self.set_finished_request(req_id)
++            self.request_queue.task_done()
++            return
+@@ -1395,2 +1471,2 @@
+-                    for key, value, block_id in zip(
+-                        batch_keys, res, batch_block_ids, strict=True
++                    for key, value, block_id, sizes in zip(
++                        batch_keys, res, batch_block_ids, batch_sizes, strict=True
+@@ -1398 +1474 @@
+-                    if value < 0
++                    if value < 0 or (intermediate and value != sum(sizes))
+@@ -1445,2 +1521,2 @@
+-                        for key, value, block_id in zip(
+-                            batch_keys, res, batch_block_ids, strict=True
++                        for key, value, block_id, sizes in zip(
++                            batch_keys, res, batch_block_ids, batch_sizes, strict=True
+@@ -1448 +1524 @@
+-                        if value < 0
++                        if value < 0 or (intermediate and value != sum(sizes))
+@@ -1452 +1528,4 @@
+-                        req_id, [block_id for _, _, block_id in failed]
++                        req_id,
++                        block_id_list
++                        if intermediate
++                        else [bid for _, _, bid in failed],
+@@ -1463 +1542,3 @@
+-            self._report_load_error(req_id, current_batch_block_ids)
++            self._report_load_error(
++                req_id, block_id_list if intermediate else current_batch_block_ids
++            )
+@@ -1480,0 +1562,59 @@
++
++    def _intermediate_proof_exists(
++        self, req_meta: ReqMeta, boundary: int, load_mask: tuple[list[bool], ...]
++    ) -> bool:
++        # The payload pages are checked by GET itself. Proof-only pages are
++        # never loaded, so explicitly recheck them for lookup-to-load eviction.
++        plan = self.coord.intermediate_checkpoint_keys(boundary, req_meta.block_hashes)
++        if plan is None:
++            return False
++        load = req_meta.load_spec
++        if (
++            load is None
++            or load.vllm_cached_tokens
++            or load.kvpool_cached_tokens != boundary
++            or not self._is_hma_required
++            or len(req_meta.block_ids) != len(self.token_databases)
++            or len(load_mask) != len(self.token_databases)
++            or len(load.tail_key_boundaries) != len(self.token_databases)
++            or not all(self.group_participates)
++        ):
++            return False
++        for group, db in enumerate(self.token_databases):
++            state = group in self.coord.mamba_group_ids
++            page = (boundary - 1) // db.block_size
++            expected = boundary if state else plan.get((group, page))
++            if expected is None or not db.store_layout.local_shard_ids:
++                return False
++            if load.tail_key_boundaries.count(TailKeyBoundary(group, expected)) != 1:
++                return False
++            expected_pages = (
++                {page}
++                if state
++                else {p for g, p in plan if g == group and p * db.block_size < boundary}
++            )
++            if expected_pages != {i for i, use in enumerate(load_mask[group]) if use}:
++                return False
++            blocks = req_meta.block_ids[group]
++            if any(
++                p >= len(blocks) or blocks[p] == NULL_BLOCK_ID for p in expected_pages
++            ):
++                return False
++        hbs = self.coord.hash_block_size
++        keys = []
++        for (group, page), end in plan.items():
++            db = self.token_databases[group]
++            if page * db.block_size < boundary or not self.group_participates[group]:
++                continue
++            keys.extend(
++                db.store_layout.key_for(shard, req_meta.block_hashes[end // hbs - 1])
++                for shard in db.store_layout.local_shard_ids
++            )
++        if not keys:
++            return True
++        try:
++            values = self.store.batch_is_exist(keys)
++            return len(values) == len(keys) and all(value == 1 for value in values)
++        except Exception:
++            logger.exception("Mooncake intermediate checkpoint proof check failed")
++            return False
+@@ -1561,0 +1702,3 @@
++        self._store_intermediate_checkpoints = (
++            extra_config.get("store_intermediate_checkpoints") is True
++        )
+@@ -1690 +1832,0 @@
+-        # Start lookup server on rank 0 for scheduler-side prefix queries
+@@ -1692,2 +1833,0 @@
+-        if vllm_config.parallel_config.rank == 0:
+-            self.lookup_server = LookupKeyServer(self, vllm_config)
+@@ -1713,0 +1854,2 @@
++            if vllm_config.parallel_config.rank == 0:
++                self.lookup_server = LookupKeyServer(self, vllm_config)
+@@ -1745,0 +1888,16 @@
++        self._pooled_layer_specs = (
++            {
++                name: geometry
++                for group in self._kv_cache_groups
++                for name, geometry in glm_pooled_store_views(
++                    group, self.hash_block_size
++                ).items()
++            }
++            if self.coord.trim_pooled_indexer
++            else {}
++        )
++        self._pooled_registration_config = (
++            vllm_config if self._pooled_layer_specs else None
++        )
++        if not self._pooled_layer_specs and vllm_config.parallel_config.rank == 0:
++            self.lookup_server = LookupKeyServer(self, vllm_config)
+@@ -1781,0 +1940,3 @@
++            if getattr(self, "_store_intermediate_checkpoints", False):
++                # Old partial objects omitted the separate indexer scale plane.
++                namespace += "@pooled_indexer_trim:v3"
+@@ -2042,0 +2204,25 @@
++        pooled_specs: dict[str, tuple[int, int, int]] = {}
++        registration_config = getattr(self, "_pooled_registration_config", None)
++        if getattr(self, "_pooled_layer_specs", None) and registration_config is None:
++            raise RuntimeError("GLM pooled Store views already registered")
++        if registration_config is not None:
++            layers = registration_config.compilation_config.static_forward_context
++            for name, (tokens, width) in sorted(self._pooled_layer_specs.items()):
++                value = kv_caches.get(name)
++                bound = getattr(layers.get(name), "kv_cache", None)
++                if not isinstance(value, torch.Tensor) or not isinstance(
++                    bound, torch.Tensor
++                ):
++                    raise ValueError(f"Missing bound GLM indexer cache: {name}")
++                pooled_specs[name] = (
++                    tokens, width, _glm_indexer_kernel_pools(value, bound)
++                )
++            signature = hashlib.sha256(repr(pooled_specs).encode()).hexdigest()[:32]
++            base_metadata = self.token_dbs[0].metadata
++            namespace = f"{base_metadata.store_namespace}@kernel_pages:{signature}"
++            metadata = dataclasses.replace(
++                base_metadata, store_namespace=namespace
++            )
++            self.token_dbs = self._build_token_databases(metadata, None)
++            self._init_lookup_key_prefixes()
++
+@@ -2048 +2234 @@
+-                group_tensors, nvfp4_views = _compact_group_cache_tensors(
++                group_tensors, nvfp4_views, pooled_views = _compact_group_cache_tensors(
+@@ -2053,0 +2240 @@
++                    pooled_specs=pooled_specs,
+@@ -2057,0 +2245 @@
++                    layout.glm_pooled_view_geometry = pooled_views
+@@ -2081 +2269 @@
+-                        "mla_tail_trim=%s (%s)",
++                        "all_views_token_trimmed=%s (%s)",
+@@ -2087 +2275 @@
+-                        bool(nvfp4_views) or db.store_layout.tail_trim_supported,
++                        db.store_layout.all_views_token_trimmed,
+@@ -2269,0 +2458,4 @@
++        if registration_config is not None:
++            if registration_config.parallel_config.rank == 0:
++                self.lookup_server = LookupKeyServer(self, registration_config)
++            self._pooled_registration_config = None
+@@ -2543,0 +2736,6 @@
++                    # A positive ordinary hit requires KV for every full
++                    # attention group. Tagged anchor lookup below is separate.
++                    require_non_mamba_hit=any(
++                        isinstance(group.spec, FullAttentionSpec)
++                        for group in self.coord.attention_groups
++                    ),
+@@ -2588,0 +2787,6 @@
++        if getattr(self, "_store_intermediate_checkpoints", False):
++            intermediate = self._lookup_intermediate_checkpoint(
++                num_tokens, block_hashes, hit_length
++            )
++            if intermediate is not None:
++                return intermediate
+@@ -2597,0 +2802,78 @@
++    def _lookup_intermediate_checkpoint(
++        self, num_tokens: int, block_hashes: Sequence[BlockHash], normal_hit: int
++    ) -> MooncakeLookupResult | None:
++        """Only expose an anchor when every state, partner and proof shard exists."""
++        coord = self.coord
++        hbs = self.hash_block_size
++        limit = min(
++            num_tokens - 1,
++            len(block_hashes) * hbs,
++            coord.intermediate_checkpoint_limit - 1,
++        )
++        if limit // hbs * hbs <= normal_hit:
++            return None
++        state_prefixes = tuple(
++            prefix for g in sorted(coord.mamba_group_ids)
++            for prefix in self._lookup_key_prefixes[g]
++        )
++        candidates: dict[int, tuple[str, ...]] = {}
++        for boundary in range(limit // hbs * hbs, normal_hit, -hbs):
++            key_hash = intermediate_mamba_hash(block_hashes[boundary // hbs - 1]).hex()
++            candidates[boundary] = tuple(
++                PoolKey.build_key_string(prefix, key_hash) for prefix in state_prefixes
++            )
++        if not candidates:
++            return None
++
++        def check(keys: Sequence[str]) -> set[str]:
++            statuses = self.store.batch_is_exist(list(keys))
++            return {key for key, v in zip(keys, statuses, strict=True) if v == 1}
++
++        try:
++            present = check(tuple(key for keys in candidates.values() for key in keys))
++            cohorts = []
++            proof_keys: set[str] = set()
++            for boundary, state_keys in candidates.items():
++                if not state_keys or not all(key in present for key in state_keys):
++                    continue
++                plan = coord.intermediate_checkpoint_keys(boundary, block_hashes)
++                if (
++                    plan is None
++                    or max(plan.values()) > num_tokens
++                    or not all(self._lookup_key_prefixes[g] for g, _ in plan)
++                    or not all(
++                        self._lookup_key_prefixes[g] for g in coord.mamba_group_ids
++                    )
++                ):
++                    continue
++                keys = [
++                    PoolKey.build_key_string(prefix, block_hashes[end // hbs - 1].hex())
++                    for (g, _), end in plan.items()
++                    for prefix in self._lookup_key_prefixes[g]
++                ]
++                # Recheck the states along with every partner and proof shard.
++                cohort = (*state_keys, *keys)
++                cohorts.append((boundary, plan, cohort))
++                proof_keys.update(cohort)
++            if not cohorts:
++                return None
++            verified = check(tuple(proof_keys))
++            for boundary, plan, cohort in cohorts:
++                if not all(key in verified for key in cohort):
++                    continue
++                tails = tuple(
++                    TailKeyBoundary(
++                        g,
++                        boundary if g in coord.mamba_group_ids else plan[
++                            g, (boundary - 1) // db.block_size
++                        ],
++                    )
++                    for g, db in enumerate(self.token_dbs)
++                )
++                return MooncakeLookupResult(
++                    boundary, tails, intermediate_checkpoint=True
++                )
++        except Exception:
++            logger.exception("Mooncake intermediate checkpoint lookup failed")
++        return None
++
+--- a/vllm/v1/core/kv_cache_manager.py
++++ b/vllm/v1/core/kv_cache_manager.py
+@@ -4,0 +5 @@
++from collections import OrderedDict
+@@ -17,2 +18,2 @@
+-from vllm.v1.core.kv_cache_utils import KVCacheBlock, KVCacheBlockCopy
+-from vllm.v1.core.single_type_kv_cache_manager import MambaManager
++from vllm.v1.core.kv_cache_utils import BlockHash, KVCacheBlock, KVCacheBlockCopy
++from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
+@@ -24,0 +26 @@
++    SlidingWindowSpec,
+@@ -32,0 +35 @@
++_MAX_SUBPAGE_HINTS = 4096
+@@ -33,0 +37 @@
++
+@@ -195,0 +200,16 @@
++        # A fork inside the first physical page has no full-page key, even
++        # when both requests continue beyond that page.
++        specs = [g.kv_cache_spec for g in kv_cache_config.kv_cache_groups]
++        self._subpage_limit = (
++            min(s.block_size for s in specs if isinstance(s, MambaSpec))
++            if self.mamba_shared_prefix_checkpoint
++            and any(isinstance(s, MambaSpec) for s in specs)
++            and any(isinstance(s, SlidingWindowSpec) and s.draft_context for s in specs)
++            else 0
++        )
++        self._subpage_prefixes: OrderedDict[BlockHash, None] = OrderedDict()
++        self._subpage_hash_unit = hash_block_size
++        if self._subpage_limit:
++            for manager in self.coordinator.single_type_managers:
++                if type(manager) is FullAttentionManager:
++                    manager.shared_prefix_checkpoint = True
+@@ -227,0 +248,4 @@
++    def subpage_checkpoint_limit(self) -> int:
++        return self._subpage_limit
++
++    @property
+@@ -340,0 +365,8 @@
++        if (
++            self._subpage_limit > num_new_computed_tokens
++            and shared_prefix_boundary <= num_new_computed_tokens
++            and request.num_tokens == request.num_prompt_tokens
++        ):
++            candidate = self._choose_subpage_checkpoint(request)
++            if candidate > num_new_computed_tokens:
++                shared_prefix_boundary = candidate
+@@ -343,0 +376,23 @@
++    def _choose_subpage_checkpoint(self, request: Request) -> int:
++        unit = self._subpage_hash_unit
++        count = min(
++            len(request.block_hashes), self._subpage_limit // unit, _MAX_SUBPAGE_HINTS
++        )
++        if count < 4:
++            return 0
++        # Hints guide a fresh forward; a hit still requires the actual blocks
++        # and exact state in every group. Reserve one hash unit for EAGLE.
++        shared = next(
++            (
++                i
++                for i in range(count, 0, -1)
++                if request.block_hashes[i - 1] in self._subpage_prefixes
++            ),
++            0,
++        )
++        if not shared:
++            shared = 1 << (count.bit_length() - 2)
++        boundary = (shared - 1) * unit
++        prompt_tail = (request.num_prompt_tokens // unit - 1) * unit
++        return boundary if boundary < prompt_tail else 0
++
+@@ -677,0 +733,19 @@
++        if (
++            self._subpage_limit
++            and request.num_computed_tokens
++            < request.num_prompt_tokens
++            <= num_tokens_to_cache
++            and self.prefix_cache_lookup_enabled(request)
++        ):
++            # These hashes only choose where to compute a fresh state. No
++            # bytes are pinned and no hint by itself can authorize a hit.
++            count = min(
++                self._subpage_limit // self._subpage_hash_unit,
++                request.num_prompt_tokens // self._subpage_hash_unit,
++                _MAX_SUBPAGE_HINTS,
++            )
++            for key in request.block_hashes[:count]:
++                self._subpage_prefixes[key] = None
++                self._subpage_prefixes.move_to_end(key)
++                if len(self._subpage_prefixes) > _MAX_SUBPAGE_HINTS:
++                    self._subpage_prefixes.popitem(last=False)
+@@ -747,0 +822 @@
++        self._subpage_prefixes.clear()
+--- a/vllm/v1/core/kv_cache_utils.py
++++ b/vllm/v1/core/kv_cache_utils.py
+@@ -2345 +2345 @@
+-        if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs):
++        if isinstance(spec := group.kv_cache_spec, UniformTypeKVCacheSpecs):
+@@ -2348,3 +2348,6 @@
+-            group.kv_cache_spec = next(
+-                iter(group.kv_cache_spec.kv_cache_specs.values())
+-            )
++            representative = next(iter(spec.kv_cache_specs.values()))
++            if group.enable_kv_transfer and any(
++                layer != representative for layer in spec.kv_cache_specs.values()
++            ):
++                group.transfer_layer_spec = spec
++            group.kv_cache_spec = representative
+--- a/vllm/v1/core/sched/ready_wait.py
++++ b/vllm/v1/core/sched/ready_wait.py
+@@ -6,0 +7 @@
++from dataclasses import dataclass
+@@ -8,0 +10,8 @@
++@dataclass(slots=True)
++class _Admission:
++    entered: int
++    lookup: int | None = None
++    resolved: int | None = None
++    source: str = "unknown"
++
++
+@@ -35,0 +45,3 @@
++        self.first: dict[str, _Admission] = {}
++        self.phase_ns = Counter()
++        self.admission_passes = Counter()
+@@ -41,0 +54,15 @@
++    def queued(self, rid):
++        self.first[rid] = _Admission(self.clock())
++
++    def lookup_started(self, rid):
++        rec = self.first.get(rid)
++        if rec is not None and rec.lookup is None:
++            rec.lookup = self.clock()
++
++    def lookup_resolved(self, rid, local, external):
++        rec = self.first.get(rid)
++        if rec is not None:
++            if rec.resolved is None:
++                rec.resolved = self.clock()
++            rec.source = "external" if external else "local" if local else "miss"
++
+@@ -52,0 +80 @@
++        self.first.pop(rid, None)
+@@ -67,0 +96,11 @@
++        if self.first:
++            for rid, count in tokens.items():
++                if count <= 0:
++                    continue
++                rec = self.first.pop(rid, None)
++                if rec is None or rec.lookup is None or rec.resolved is None:
++                    continue
++                self.events["first_" + rec.source] += 1
++                self.phase_ns[rec.source + "_until_lookup"] += rec.lookup - rec.entered
++                self.phase_ns[rec.source + "_lookup_seen"] += rec.resolved - rec.lookup
++                self.phase_ns[rec.source + "_until_submit"] += now - rec.resolved
+@@ -101,0 +141,2 @@
++                    admission_sum_ns=self.phase_ns,
++                    admission_passes=self.admission_passes,
+@@ -111,0 +153 @@
++        self.first.clear()
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -436,0 +437,4 @@
++        )
++
++        self.mamba_subpage_checkpoint_limit = (
++            self.kv_cache_manager.subpage_checkpoint_limit
+@@ -511 +515,7 @@
+-        block_size = self.cache_config.block_size
++        cache_block_size = self.cache_config.block_size
++        subpage_limit = getattr(self, "mamba_subpage_checkpoint_limit", 0)
++        # Compact draft pages are not the recurrent state's physical pages.
++        # Keep the legacy hash/tail grid; only the ordinary split uses KDA pages.
++        block_size = cache_block_size
++        if subpage_limit and len(self.mamba_checkpoint_layouts) == 1:
++            block_size = self.mamba_checkpoint_layouts[0][0]
+@@ -520 +530 @@
+-            block_size,
++            cache_block_size,
+@@ -573 +583,3 @@
+-        block_floored = start + (junction - start) // block_size * block_size
++        block_floored = (
++            start + (junction - start) // cache_block_size * cache_block_size
++        )
+@@ -581,0 +594,7 @@
++        )
++        # An intermediate snapshot needs the exact chunk-end state and one
++        # more hash unit of prompt for the draft proof.
++        subpage_junction_valid = (
++            self.mamba_shared_prefix_checkpoint
++            and junction % self.hash_block_size == 0
++            and junction + self.hash_block_size <= request.num_prompt_tokens
+@@ -597 +616,4 @@
+-            junction_stop if start < junction < end else 0,
++            junction_stop
++            if start < junction < end
++            and (not (0 < junction < subpage_limit) or subpage_junction_valid)
++            else 0,
+@@ -986,0 +1009,2 @@
++                    if probe is not None and request_queue and probe.first:
++                        probe.admission_passes["input_budget"] += 1
+@@ -993,0 +1018,2 @@
++                    if probe is not None and probe.first:
++                        probe.admission_passes["seq"] += 1
+@@ -1049,0 +1076,2 @@
++                        if probe is not None:
++                            probe.lookup_started(request_id)
+@@ -1141,0 +1170,6 @@
++                    if probe is not None:
++                        probe.lookup_resolved(
++                            request_id,
++                            num_new_local_computed_tokens,
++                            num_external_computed_tokens,
++                        )
+@@ -1258,0 +1293,2 @@
++                            if probe is not None and request_id in probe.first:
++                                probe.admission_passes["head_alignment"] += 1
+@@ -1364,0 +1401,2 @@
++                    if probe is not None and request_id in probe.first:
++                        probe.admission_passes["head_kv_alloc"] += 1
+@@ -1501,0 +1540,2 @@
++        if probe is not None and probe.first and token_budget == 0:
++            probe.admission_passes["token_budget_exhausted"] += 1
+@@ -2760,0 +2801,2 @@
++            if self.ready_wait_probe is not None:
++                self.ready_wait_probe.queued(request.request_id)
+--- a/vllm/v1/kv_cache_interface.py
++++ b/vllm/v1/kv_cache_interface.py
+@@ -1474,0 +1475,2 @@
++    # Connectors can inspect mixed layouts after scheduler projection.
++    transfer_layer_spec: UniformTypeKVCacheSpecs | None = None

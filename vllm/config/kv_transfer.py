@@ -146,3 +146,18 @@ class KVTransferConfig:
             child.get("kv_connector") == connector_name
             for child in self.kv_connector_extra_config.get("connectors", [])
         )
+
+    def supports_glm_kda_state_transfer(self) -> bool:
+        """Only built-in transports with the committed-state payload contract."""
+        supported = {"MooncakeConnector", "MooncakeStoreConnector"}
+        if self.kv_connector_module_path:
+            return False
+        if self.kv_connector != "MultiConnector":
+            return self.kv_connector in supported
+        children = self.kv_connector_extra_config.get("connectors", [])
+        return bool(children) and all(
+            isinstance(child, dict)
+            and not child.get("kv_connector_module_path")
+            and child.get("kv_connector") in supported
+            for child in children
+        )

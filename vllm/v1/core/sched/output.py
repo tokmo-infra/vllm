@@ -293,12 +293,12 @@ class SchedulerOutput:
     ec_connector_metadata: ECConnectorMetadata | None = None
     # EC Cache Manager metadata
     ec_manager_metadata: EncoderCacheManagerMetadata | None = None
-    # Block IDs freshly allocated from the pool during this scheduling step.
+    # Block IDs freshly allocated from arena 0 during this scheduling step.
     # The worker zeros the corresponding GPU memory before the blocks are used,
     # preventing stale NaN/data from corrupting attention or SSM computation.
     new_block_ids_to_zero: list[int] | None = None
 
-    # CoW copies to apply after zeroing new blocks and before forward.
+    # Arena 0 CoW copies to apply after zeroing new blocks and before forward.
     kv_cache_block_copies: list[KVCacheBlockCopy] | None = None
 
     # Scheduler-local; always None by the time this reaches a worker.
@@ -311,6 +311,13 @@ class SchedulerOutput:
     # Deprecated: cascade attention has been removed, so this is always empty.
     # Kept for out-of-tree schedulers and workers.
     num_common_prefix_blocks: list[int] = field(default_factory=list)
+
+    # Block IDs are pool-local. These mappings contain only nonzero arena IDs;
+    # arena 0 stays in the legacy fields above for existing connectors.
+    new_block_ids_to_zero_by_arena: dict[int, list[int]] | None = None
+    kv_cache_block_copies_by_arena: dict[int, list[KVCacheBlockCopy]] | None = None
+    # Recovery writes only the durable payload of the group that owns a CoW.
+    kv_cache_block_copies_by_group: dict[int, list[KVCacheBlockCopy]] | None = None
 
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":

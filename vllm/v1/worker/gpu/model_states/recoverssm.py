@@ -16,6 +16,9 @@ class RecoverSSMState:
     def __init__(self) -> None:
         self._step: tuple[RecoverSSMMetadata, ...] | None = None
 
+    def clear(self) -> None:
+        self._step = None
+
     def record_step(
         self,
         attn_metadata: dict[str, Any],

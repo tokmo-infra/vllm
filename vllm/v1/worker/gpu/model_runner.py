@@ -181,6 +181,7 @@ from vllm.v1.worker.gpu.ubatch_utils import (
 from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
 from vllm.v1.worker.utils import (
     KVBlockZeroer,
+    KVCacheBlockOps,
     clear_layer_kv_caches,
     copy_kv_cache_blocks_inplace,
     get_uniform_decode_token_count,
@@ -212,7 +213,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Lazily initialized in _init_kv_zero_meta() when the KV cache needs
         # zeroing (e.g. hybrid models with fp8 KV cache).
-        self.kv_block_zeroer: KVBlockZeroer | None = None
+        self.kv_block_zeroer: KVBlockZeroer | KVCacheBlockOps | None = None
+        self._kv_block_ops: KVCacheBlockOps | None = None
 
         self.vocab_size = self.model_config.get_vocab_size()
         self.max_model_len = self.model_config.max_model_len
@@ -794,6 +796,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.kv_caches = [
             cache for cache in kv_caches_dict.values() if cache.device == self.device
         ]
+        self._kv_block_ops = KVCacheBlockOps.for_config(
+            kv_cache_config,
+            kv_caches_dict,
+            self.device,
+            recover_kda=self.cache_config.use_kda_recoverssm,
+        )
         self.model_state.initialize_kv_cache(self.kv_cache_config, self.block_tables)
         if is_profiling:
             self.kv_connector = NO_OP_KV_CONNECTOR
@@ -808,6 +816,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     def _init_kv_zero_meta(self) -> None:
         """Build KV-block zeroing metadata; invoked from gpu_worker."""
+        if self._kv_block_ops is not None:
+            self._kv_block_ops.init_zeroers(
+                (
+                    g
+                    for groups in self.attn_groups
+                    + getattr(self.speculator, "attn_groups", [])
+                    for g in groups
+                ),
+                self.kernel_block_sizes,
+                self.compilation_config.static_forward_context,
+            )
+            self.kv_block_zeroer = self._kv_block_ops
+            return
         self.kv_block_zeroer = KVBlockZeroer(
             self.device,
             attn_groups_iter=(g for groups in self.attn_groups for g in groups),
@@ -1259,8 +1280,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Zero GPU memory for freshly allocated cache blocks to prevent
         # stale NaN/data from corrupting attention or SSM computation.
+        if self._kv_block_ops is not None:
+            self._kv_block_ops.apply(scheduler_output)
+            return
+        if (
+            scheduler_output.new_block_ids_to_zero_by_arena
+            or scheduler_output.kv_cache_block_copies_by_arena
+        ):
+            raise ValueError("Scoped KV mutations require split arena metadata")
         if scheduler_output.new_block_ids_to_zero:
-            assert self.kv_block_zeroer is not None
+            assert isinstance(self.kv_block_zeroer, KVBlockZeroer)
             self.kv_block_zeroer.zero_block_ids(scheduler_output.new_block_ids_to_zero)
 
         # Apply copy-on-write block copies for partial prefix-cache hits, after
@@ -1331,6 +1360,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if num_draft_tokens_np is not None:
                 num_new_tokens = num_new_tokens - num_draft_tokens_np
             one_token_ext = (num_new_tokens == 1) & (num_computed_prefill_tokens_np > 0)
+            if self.cache_config.use_kda_recoverssm:
+                # A middle prompt chunk does not sample: its recurrent state
+                # must advance in prefill, not in an accepted-token commit.
+                one_token_ext &= num_computed_prefill_tokens_np == prefill_len_np - 1
             prefill_runs_as_decode_np = is_prefilling_np & one_token_ext
             decode_graph_eligible = bool(
                 (prefill_runs_as_decode_np | ~is_prefilling_np).all()
@@ -2357,6 +2390,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.cudagraph_manager = None
         self.fast_prefill = None
         self.pooling_runner = None
+        self.kv_block_zeroer = None
+        self._kv_block_ops = None
         if hasattr(self, "kv_caches"):
             self.kv_caches.clear()
         if hasattr(self, "attn_groups"):

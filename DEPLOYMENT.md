@@ -1,6 +1,5 @@
 # GLM5.3 Flash 1103 · 部署入口
 
-- [1P2D部署](deployment1p2d.md)：1台双EP4 P、2台EP8 D，合计24GPU；D保持seq16 / graph64。
-- [4P4D部署](deployment4p4d.md)：4台双EP4 P、4台EP8 D，合计64GPU；D为seq32 / graph128。
-
-两份部署文档开头说明NVFP4融合、P侧MTP精简、Router交接和缓存字段的作用与使用示例。P/D均保留原生异步、CUDA图、默认注意力后端与Mooncake缓存；Router使用P cache_aware / D round_robin。
+- [85/86 1P1D · Rust + DFlash2](integrations/glm53flash/1p1d/DEPLOYMENT.md)：双 DEP4 P、单 DEP8 D，共用镜像。
+- [1P2D · MTP 配置](deployment1p2d.md)：一台 P、两台 D。
+- [4P4D · MTP 配置](deployment4p4d.md)：四台 P、四台 D。
