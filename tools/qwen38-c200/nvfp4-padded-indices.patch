@@ -1,0 +1,45 @@
+diff --git a/vllm/v1/attention/ops/qsa_nvfp4.py b/vllm/v1/attention/ops/qsa_nvfp4.py
+--- a/vllm/v1/attention/ops/qsa_nvfp4.py
++++ b/vllm/v1/attention/ops/qsa_nvfp4.py
+@@ -109,19 +109,20 @@
+         k_scale: float,
+         v_scale: float,
+         gate: torch.Tensor,
++        *,
++        padded_indices: bool = False,
+     ) -> None:
+         (k, v), (ks, vs), layout = nvfp4_kv_views(cache, self.num_kv_heads)
+         if layout == "HND":
+             k, v, ks, vs = (x.transpose(1, 2) for x in (k, v, ks, vs))
+-        # Pinned Cake SM120 clips the number of 64-token tiles, but does not
+-        # mask entries past the count within the final tile. Preserve the
+-        # packed count and mark that tail unmapped without modifying the
+-        # indexer's shared selection buffer (which MTP can reuse).
+-        width = indices.shape[1] - 1
+-        columns = torch.arange(width, dtype=indices.dtype, device=indices.device)
+-        counts = indices[:, -1:]
+-        logical = indices[:, :-1].masked_fill(columns >= counts, -1)
+-        indices = torch.cat((logical, counts), dim=1)
++        if not padded_indices or not indices.is_contiguous():
++            # SM120 Cake does not mask the final tile by the packed count.
++            # Sanitize untrusted tails without changing the input buffer.
++            width = indices.shape[1] - 1
++            columns = torch.arange(width, dtype=indices.dtype, device=indices.device)
++            counts = indices[:, -1:]
++            logical = indices[:, :-1].masked_fill(columns >= counts, -1)
++            indices = torch.cat((logical, counts), dim=1)
+         self._attention(
+             q,
+             k,
+diff --git a/vllm/models/qwen4_exp/nvidia/qsa.py b/vllm/models/qwen4_exp/nvidia/qsa.py
+--- a/vllm/models/qwen4_exp/nvidia/qsa.py
++++ b/vllm/models/qwen4_exp/nvidia/qsa.py
+@@ -284,6 +284,8 @@
+                 layer._k_scale_float,
+                 layer._v_scale_float,
+                 output_gate[:num_tokens],
++                # The CUDA indexer writes -1 after each row's valid entries.
++                padded_indices=True,
+             )
+             return output
+         key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)

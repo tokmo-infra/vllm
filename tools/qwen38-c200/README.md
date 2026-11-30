@@ -29,7 +29,11 @@ bash tools/qwen38-c200/build.sh --base-image "$FLASHINFER_WHEEL" qwen38-nvfp4:c2
 
 两条路线都基于 vLLM `e0d00e4b8eb0c89ec30921d0695cfdd409e9c211`，自动应用
 `common.patch`、`api-protocol.patch` 与角色补丁，并在镜像构建时校验 P/D Python 文件哈希。
-请以脚本准备的固定版本为实验基线。把同一镜像分发至三台机器，并记录
+镜像也会应用 NVFP4 QSA 索引复用和 P 侧 MTP 加载简化。专用 P 加载完整的 MTP 权重，
+仍只运行用于建立 draft KV 的注意力路径，不提议草稿 token；P 的 EPLB 须保持关闭。
+主模型 NVFP4 和 draft FP8 E4M3 的 KV 格式及交接方式不变。
+下文 C200 数字来自优化前的参考运行；用新镜像复测时请沿用同一计分规则。
+把同一镜像分发至三台机器，并记录
 `docker image inspect --format '{{.Id}}' qwen38-nvfp4:c200` 的结果。
 
 ## 2. 准备模型、网络与共享参数

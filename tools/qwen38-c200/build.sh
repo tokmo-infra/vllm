@@ -76,6 +76,8 @@ cp -- "$wheel" "$ctx/qwen38-build/wheels/$wheel_name"
     }
     git apply "$patch_dir/common.patch"
     git apply "$patch_dir/api-protocol.patch"
+    git apply "$patch_dir/nvfp4-padded-indices.patch"
+    git apply "$patch_dir/nvfp4-p-mtp-remove-weight-slimming.patch"
     git apply "$patch_dir/prefill.patch"
     manifest prefill
     sed -n 's|^+++ b/||p' "$patch_dir/api-protocol.patch" "$patch_dir/prefill.patch" |

@@ -1,0 +1,181 @@
+diff --git a/vllm/config/vllm.py b/vllm/config/vllm.py
+index 019b03a48d295465aff84104d81d407f7bdc85e4..1b4f1d1d19de4d7e36843074ab9faf973a852d05 100644
+--- a/vllm/config/vllm.py
++++ b/vllm/config/vllm.py
+@@ -783,10 +783,15 @@ class VllmConfig:
+             raise ValueError("qwen38_p_mtp_context_only requires Model Runner V2")
+         if not self.qwen38_p_mtp_context_only:
+             logger.info_once(
+-                "Qwen3.8 P-only MTP slimming is unavailable for this configuration; "
+-                "keeping the full native drafter."
++                "Qwen3.8 P-only MTP context mode is unavailable for this "
++                "configuration; keeping native draft generation."
+             )
+             return
++        if self.parallel_config.enable_eplb:
++            raise ValueError(
++                "Qwen3.8 MTP context-only P requires expert load balancing "
++                "to be disabled"
++            )
+         if self.num_hash_lookahead_tokens != 1:
+             raise ValueError(
+                 "qwen38_p_mtp_context_only requires one hash lookahead token; "
+diff --git a/vllm/models/qwen4_exp/nvidia/model.py b/vllm/models/qwen4_exp/nvidia/model.py
+index fec832d05b54a8213f2c0508a8526f062393ad92..bb9851be6e29d44752c7eafad8a44ea853b1a2e3 100644
+--- a/vllm/models/qwen4_exp/nvidia/model.py
++++ b/vllm/models/qwen4_exp/nvidia/model.py
+@@ -202,6 +202,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
+ 
+         self.config = config
+         self.layer_type = layer_type
++        self.mtp_context_only = mtp_context_only
+         # MoE SP also enables HC SP, while HC SP can be enabled independently.
+         self.use_hc_sequence_parallel = is_hc_sequence_parallel_enabled(vllm_config)
+         self.layer_idx = extract_layer_index(prefix)
+@@ -256,14 +257,10 @@ class Qwen4ExpDecoderLayer(nn.Module):
+         else:
+             raise ValueError(f"Invalid layer_type {layer_type}")
+ 
+-        self.mlp = (
+-            None
+-            if mtp_context_only
+-            else Qwen4ExpSparseMoeBlock(
+-                vllm_config=vllm_config,
+-                prefix=f"{prefix}.mlp",
+-                reduce_results=not self.use_hc_sequence_parallel,
+-            )
++        self.mlp = Qwen4ExpSparseMoeBlock(
++            vllm_config=vllm_config,
++            prefix=f"{prefix}.mlp",
++            reduce_results=not self.use_hc_sequence_parallel,
+         )
+ 
+         hc_config = HyperConnectionConfig(
+@@ -278,13 +275,9 @@ class Qwen4ExpDecoderLayer(nn.Module):
+             hc_config,
+             prefix=maybe_prefix(prefix, "attn_hyper_connection"),
+         )
+-        self.mlp_hyper_connection = (
+-            None
+-            if mtp_context_only
+-            else GatedResidual(
+-                hc_config,
+-                prefix=maybe_prefix(prefix, "mlp_hyper_connection"),
+-            )
++        self.mlp_hyper_connection = GatedResidual(
++            hc_config,
++            prefix=maybe_prefix(prefix, "mlp_hyper_connection"),
+         )
+ 
+     def forward(
+@@ -340,11 +333,10 @@ class Qwen4ExpDecoderLayer(nn.Module):
+         else:
+             raise ValueError("Invalid layer_type")
+ 
+-        mlp_hc = self.mlp_hyper_connection
+-        if mlp_hc is None:
++        if self.mtp_context_only:
+             # The native attention call above writes main KV and both QSA caches.
+             return hidden_states, attn_out, injection
+-        assert self.mlp is not None
++        mlp_hc = self.mlp_hyper_connection
+         if self.use_hc_sequence_parallel:
+             attn_out = sp_reduce_scatter(attn_out)
+         hidden_states, block_input, injection = mlp_hc.combine_and_mix(
+diff --git a/vllm/models/qwen4_exp/nvidia/mtp.py b/vllm/models/qwen4_exp/nvidia/mtp.py
+index e8b41449a33369334a62063ffbc6b4b37a955d0b..38c79641d2b8514a3c33d8614b97b4c49082f4e6 100644
+--- a/vllm/models/qwen4_exp/nvidia/mtp.py
++++ b/vllm/models/qwen4_exp/nvidia/mtp.py
+@@ -121,18 +121,6 @@ def _remap_mtp_weight_name(name: str) -> str | None:
+     return None
+ 
+ 
+-def _is_generation_only_weight(name: str) -> bool:
+-    if name.startswith(("lm_head.", "model.hyper_connection_mixer.")):
+-        return True
+-    parts = name.split(".", 4)
+-    return (
+-        len(parts) == 5
+-        and parts[:2] == ["model", "layers"]
+-        and parts[2].isdigit()
+-        and parts[3] in ("mlp", "mlp_hyper_connection")
+-    )
+-
+-
+ def _make_draft_vllm_config(
+     vllm_config: VllmConfig,
+     mtp_start_layer_idx: int,
+@@ -254,20 +242,19 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
+             self.hidden_size * self.hc_count, eps=config.rms_norm_eps
+         )
+         # HC final mixer collapses the multi stream into [T, H] for the LM head.
+-        if not self.mtp_context_only:
+-            hc_config = HyperConnectionConfig(
+-                hc_count=config.hc_count,
+-                hidden_size=config.hidden_size,
+-                params_dtype=torch.bfloat16,
+-                hc_lowrank=config.hc_lowrank,
+-                rms_norm_eps=config.rms_norm_eps,
+-                hc_per_branch_norm=True,
+-            )
+-            self.hyper_connection_mixer = GatedResidual(
+-                hc_config,
+-                use_combine=False,
+-                prefix=maybe_prefix(prefix, "hyper_connection_mixer"),
+-            )
++        hc_config = HyperConnectionConfig(
++            hc_count=config.hc_count,
++            hidden_size=config.hidden_size,
++            params_dtype=torch.bfloat16,
++            hc_lowrank=config.hc_lowrank,
++            rms_norm_eps=config.rms_norm_eps,
++            hc_per_branch_norm=True,
++        )
++        self.hyper_connection_mixer = GatedResidual(
++            hc_config,
++            use_combine=False,
++            prefix=maybe_prefix(prefix, "hyper_connection_mixer"),
++        )
+         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
+             ["hidden_states"], self.hidden_size * self.hc_count
+         )
+@@ -478,16 +465,13 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
+         self.mtp_context_only = vllm_config.qwen38_p_mtp_context_only
+         self.requires_weight_tracking = self.mtp_context_only
+         if self.mtp_context_only:
+-            self.is_unused_checkpoint_weight = self._is_unused_context_weight
++            self.is_unused_checkpoint_weight = self._is_unused_draft_weight
+         self.model = Qwen4ExpMultiTokenPredictor(
+             vllm_config=vllm_config,
+             prefix=maybe_prefix(prefix, "mtp"),
+         )
+ 
+-        if self.mtp_context_only:
+-            # Don't allocate a head or alias the target's head in load_eagle_model.
+-            self.has_own_lm_head = True
+-        elif get_pp_group().is_last_rank:
++        if get_pp_group().is_last_rank:
+             if config.tie_word_embeddings:
+                 self.lm_head = self.model.embed_tokens
+             else:
+@@ -536,17 +520,14 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
+         return self.logits_processor(self.lm_head, hidden_states)
+ 
+     @staticmethod
+-    def _is_unused_context_weight(name: str) -> bool:
+-        remapped = _remap_mtp_weight_name(name)
+-        return remapped is None or _is_generation_only_weight(remapped)
++    def _is_unused_draft_weight(name: str) -> bool:
++        return _remap_mtp_weight_name(name) is None
+ 
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+         def remap_weight_names():
+             for name, weight in weights:
+                 remapped_name = _remap_mtp_weight_name(name)
+-                if remapped_name is not None and not (
+-                    self.mtp_context_only and _is_generation_only_weight(remapped_name)
+-                ):
++                if remapped_name is not None:
+                     yield remapped_name, weight
+ 
+         mapper = WeightsMapper(
