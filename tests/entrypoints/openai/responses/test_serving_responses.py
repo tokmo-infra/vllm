@@ -998,6 +998,23 @@ class TestInitializeToolSessions:
         assert error.error.type == "invalid_request_error"
 
 
+    @pytest.mark.parametrize("enable_store", [False, True])
+    def test_previous_response_id_requires_storage(
+        self, serving_responses_instance, enable_store
+    ):
+        serving = serving_responses_instance
+        serving.enable_store = enable_store
+        request = ResponsesRequest(input="next turn", previous_response_id="resp_old")
+        error = serving._validate_create_responses_input(request)
+        if enable_store:
+            assert error is None
+        else:
+            assert error is not None
+            assert error.error.code == 400
+            assert error.error.param == "previous_response_id"
+            assert "resend the full conversation" in error.error.message
+
+
 class TestValidateGeneratorInput:
     """Test class for _validate_generator_input method."""
 

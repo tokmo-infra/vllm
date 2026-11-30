@@ -139,6 +139,12 @@ start_model() {
   local retire_checkpoints=false gpu_util=0.95 failure_policy=fail
   local store_extras='' numa_target
   local -a role_env=() graph_args=() checkpoint_flags=()
+  local -a frontend_env=(-e VLLM_USE_RUST_FRONTEND="$RUST_FRONTEND")
+  apis=3
+  if [[ $RUST_FRONTEND == 1 ]]; then
+    apis=1
+    frontend_env+=(-e VLLM_RUST_FRONTEND_PATH=/usr/local/bin/vllm-rs)
+  fi
   numa_target=/usr/local/lib/python3.12/dist-packages/vllm/utils/numa_wrapper.sh
   case "$slot" in
     p0|p1)
@@ -147,7 +153,7 @@ start_model() {
       checkpoint_flags=(--enable-mamba-shared-prefix-checkpoint)
       printf -v store_extras ',"enable_lookup":true,"store_intermediate_checkpoints":true,"max_gpu_save_blocks":%s' \
         "$R6_MAX_GPU_SAVE_BLOCKS"
-      dp=4; apis=1; seq=24; batch="$P_MAX_NUM_BATCHED_TOKENS"; shared_gib=16; cache_gib=2
+      dp=4; seq=24; batch="$P_MAX_NUM_BATCHED_TOKENS"; shared_gib=16; cache_gib=2
       gpu_util="${P_GPU_UTIL:-0.95}"; pd_role=kv_producer; store_role=kv_both; retire_checkpoints=true
       role_env=(-e VLLM_GLM53_P_MTP_CONTEXT_ONLY=0 -e VLLM_GLM53_P_READY_WAIT=1
                 -e VLLM_GLM53_NVFP4_EXTENDED_PREFETCH=1
@@ -165,7 +171,7 @@ start_model() {
     d0)
       image="$ENGINE_IMAGE"
       numa_target=/opt/glm-r6/d/vllm/utils/numa_wrapper.sh
-      dp=8; apis=1; seq=32; batch=1024; shared_gib=16; cache_gib=16
+      dp=8; seq=32; batch=1024; shared_gib=16; cache_gib=16
       role_env=(-e VLLM_GLM53_P_MTP_CONTEXT_ONLY=0
                 -e VLLM_GLM53_NVFP4_EXTENDED_PREFETCH=0
                 -e PYTHONPATH=/opt/glm-r6/d)
@@ -221,7 +227,7 @@ EOF
     --ulimit stack=67108864:67108864 \
     -v "$MODEL_DIR:/model:ro" -v "$role_work:/work" \
     -v "$DRAFT_DIR:/draft:ro" -v "$cache_dir/tilelang:/root/.tilelang" \
-    -e VLLM_USE_RUST_FRONTEND="$RUST_FRONTEND" -e VLLM_RUST_FRONTEND_PATH=/usr/local/bin/vllm-rs \
+    "${frontend_env[@]}" \
     -v "$cache_dir:/root/.cache" \
     -v "$NUMA_WRAPPER:$numa_target:ro" \
     -v "$TOKENIZER_DIR:/run/glm-tokenizer:rw" \

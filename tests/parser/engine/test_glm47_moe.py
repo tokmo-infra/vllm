@@ -8,6 +8,8 @@ terminator. These cover that path plus the multi-turn prompts where an
 earlier turn's markers must not be read as the current turn's state.
 """
 
+import json
+
 import pytest
 
 from tests.parser.engine.conftest import make_mock_tokenizer
@@ -46,6 +48,34 @@ def no_thinking_parser():
         make_mock_tokenizer(VOCAB),
         chat_template_kwargs={"thinking": False},
     )
+
+
+def test_stream_tool_arguments_before_close_with_literal_end_tag(
+    no_thinking_parser, mock_request
+):
+    value = "example </tool_call> in ordinary text"
+    chunks = [
+        (TOOL_CALL_START, [TOOL_S]),
+        ("echo<arg_key>text</arg_key><arg_value>" + value, [TEXT]),
+        ("</arg_value>", [TEXT]),
+        (TOOL_CALL_END, [TOOL_E]),
+    ]
+    names = []
+    arguments = []
+    for text, token_ids in chunks:
+        if token_ids == [TOOL_E]:
+            assert names == ["echo"]
+            assert value in "".join(arguments)
+        delta = no_thinking_parser.parse_delta(
+            text, token_ids, mock_request, finished=token_ids == [TOOL_E]
+        )
+        for call in (delta.tool_calls or []) if delta else []:
+            if call.function and call.function.name:
+                names.append(call.function.name)
+            if call.function and call.function.arguments:
+                arguments.append(call.function.arguments)
+    assert names == ["echo"]
+    assert json.loads("".join(arguments)) == {"text": value}
 
 
 class TestIsReasoningEnd:

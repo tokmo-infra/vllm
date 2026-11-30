@@ -275,6 +275,16 @@ class OpenAIServingResponses(GenerateBaseServing):
                 status_code=HTTPStatus.BAD_REQUEST,
                 param="background",
             )
+        if request.previous_response_id is not None and not self.enable_store:
+            return self.create_error_response(
+                err_type="invalid_request_error",
+                message=(
+                    "This endpoint does not store response history. Remove "
+                    "previous_response_id and resend the full conversation in input."
+                ),
+                status_code=HTTPStatus.BAD_REQUEST,
+                param="previous_response_id",
+            )
         if request.previous_input_messages and request.previous_response_id:
             return self.create_error_response(
                 err_type="invalid_request_error",
