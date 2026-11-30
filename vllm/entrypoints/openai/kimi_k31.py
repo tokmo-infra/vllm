@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Kimi K3.1 API parameters shared by the OpenAI-compatible endpoints."""
 
-from typing import TYPE_CHECKING, Literal
+from copy import deepcopy
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel
 
@@ -14,6 +15,115 @@ if TYPE_CHECKING:
 
 K31_SAMPLING = {"temperature": 1.0, "top_p": 0.95}
 K31_DEFAULT_OUTPUT_TOKENS = 131072
+
+
+def normalize_k31_chat_request(data: dict[str, Any]) -> tuple[dict[str, Any], int]:
+    """Build the parser's inventory without moving model-visible declarations."""
+    data = deepcopy(data)
+    global_tools = data.get("tools")
+    if global_tools is None:
+        global_tools = []
+    if not isinstance(global_tools, list):
+        raise VLLMValidationError("tools must be an array", parameter="tools")
+    inventory = list(global_tools)
+    known = {}
+    for tool in global_tools:
+        if isinstance(tool, dict) and isinstance(tool.get("function"), dict):
+            known[tool["function"].get("name")] = tool
+    messages = data.get("messages")
+    if not isinstance(messages, list):
+        return data, len(global_tools)
+    has_partial = False
+    for index, message in enumerate(messages):
+        if not isinstance(message, dict):
+            continue
+        field = f"messages.{index}"
+        if "partial" in message:
+            partial = message["partial"]
+            if not isinstance(partial, bool):
+                raise VLLMValidationError(
+                    "partial must be a boolean", parameter=f"{field}.partial"
+                )
+            if partial:
+                has_partial = True
+                if message.get("role") != "assistant" or index != len(messages) - 1:
+                    raise VLLMValidationError(
+                        "partial is only valid on the final assistant message",
+                        parameter=f"{field}.partial",
+                    )
+                if not isinstance(message.get("content"), str) or message.get(
+                    "tool_calls"
+                ):
+                    raise VLLMValidationError(
+                        "partial requires text content without tool calls",
+                        parameter=f"{field}.content",
+                    )
+                data["continue_final_message"] = True
+                data["add_generation_prompt"] = False
+        if "tools" not in message:
+            continue
+        definitions = message["tools"]
+        if message.get("role") != "system":
+            raise VLLMValidationError(
+                "Dynamic tools require a system message", parameter=f"{field}.tools"
+            )
+        if message.get("content") not in (None, ""):
+            raise VLLMValidationError(
+                "A dynamic tool declaration cannot also contain content",
+                parameter=f"{field}.content",
+            )
+        if not isinstance(definitions, list) or not definitions:
+            raise VLLMValidationError(
+                "Dynamic tools must be a non-empty array", parameter=f"{field}.tools"
+            )
+        for offset, tool in enumerate(definitions):
+            parameter = f"{field}.tools.{offset}"
+            function = tool.get("function") if isinstance(tool, dict) else None
+            if (
+                not isinstance(function, dict)
+                or tool.get("type") != "function"
+                or not isinstance(function.get("name"), str)
+                or not function["name"]
+                or not isinstance(function.get("description"), str)
+                or not isinstance(function.get("parameters"), dict)
+            ):
+                raise VLLMValidationError(
+                    "Dynamic tools require a complete function definition "
+                    "with name, description and parameters",
+                    parameter=parameter,
+                )
+            name = function["name"]
+            if name in known:
+                if known[name] != tool:
+                    raise VLLMValidationError(
+                        "Conflicting definitions for the same tool name",
+                        parameter=f"{parameter}.function.name",
+                    )
+            else:
+                inventory.append(tool)
+                known[name] = tool
+    if has_partial:
+        response_format = data.get("response_format") or {}
+        if (
+            not isinstance(response_format, dict)
+            or response_format.get("type", "text") != "text"
+            or data.get("structured_outputs")
+        ):
+            raise VLLMValidationError(
+                "Partial continuation with structured output constraints is not supported",
+                parameter="response_format",
+            )
+        if inventory and data.get("tool_choice", "auto") != "none":
+            raise VLLMValidationError(
+                "Partial text continuation with tools requires tool_choice='none'",
+                parameter="tool_choice",
+            )
+    data["tools"] = inventory or None
+    # Accept client libraries that always send usage options; there are no
+    # streaming chunks to configure for a non-streaming request.
+    if not data.get("stream"):
+        data.pop("stream_options", None)
+    return data, len(global_tools)
 
 
 def is_k31_model_name(name: str | None) -> bool:
@@ -44,6 +154,12 @@ def validate_k31_request(
     request: "ChatCompletionRequest | ResponsesRequest",
     effort: str | None,
 ) -> None:
+    choice = getattr(request, "tool_choice", None)
+    if choice is not None and not isinstance(choice, str):
+        raise VLLMValidationError(
+            "tool_choice 'specified' is incompatible with thinking enabled",
+            parameter="tool_choice",
+        )
     for name, expected in {
         **K31_SAMPLING,
         "presence_penalty": 0,

@@ -230,3 +230,60 @@ def test_multiple_structured_outputs_rejected():
                 },
             }
         )
+
+
+@pytest.mark.parametrize("choice", ["required", "auto", "none"])
+def test_k31_dynamic_tools_roundtrip_preserves_message_position(choice):
+    request = ChatCompletionRequest(
+        model="kimi-k3.1-pro",
+        messages=[
+            {"role": "user", "content": "weather"},
+            {"role": "system", "tools": [SAMPLE_TOOL]},
+        ],
+        tool_choice=choice,
+        stream=False,
+        stream_options={"include_usage": True},
+    )
+    assert request.tools[0].function.name == "get_weather"
+    assert request.template_tools is None
+    assert request.stream_options is None
+    for _ in range(2):
+        data = request.model_dump(exclude_none=True)
+        assert "tools" not in data
+        assert "content" not in data["messages"][1]
+        assert data["messages"][1]["tools"][0]["function"]["name"] == "get_weather"
+        request = ChatCompletionRequest(**data)
+        assert len(request.tools) == 1
+
+
+def test_k31_partial_preserves_prefix_and_reasoning_history():
+    request = ChatCompletionRequest(
+        model="kimi-k3.1-pro",
+        messages=[
+            {"role": "user", "content": "continue"},
+            {
+                "role": "assistant",
+                "content": "The answer is ",
+                "partial": True,
+                "reasoning_content": "retained",
+            },
+        ],
+    )
+    assert request.continue_final_message is True
+    assert request.add_generation_prompt is False
+    assert request.messages[-1]["partial"] is True
+    assert request.messages[-1]["reasoning"] == "retained"
+    assert request.messages[-1]["content"] == "The answer is "
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        {"role": "system", "tools": []},
+        {"role": "system", "tools": [{"type": "function", "function": {"name": "x"}}]},
+        {"role": "user", "content": "x", "partial": True},
+    ],
+)
+def test_k31_invalid_dynamic_or_partial_input_is_rejected(message):
+    with pytest.raises((ValueError, VLLMValidationError)):
+        ChatCompletionRequest(model="kimi-k3.1-pro", messages=[message])

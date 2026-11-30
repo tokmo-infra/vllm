@@ -129,6 +129,10 @@ class KimiK3ReasoningParser(ReasoningParser):
         self._response_open_ids = tokenizer.encode(
             self._response_open, add_special_tokens=False
         )
+        self._response_close_ids = tokenizer.encode(
+            self._response_close, add_special_tokens=False
+        )
+        self._continuing_response = False
         self._last_streaming_delta_token_ids: tuple[int, ...] | None = None
         self._last_streaming_content_token_ids: list[int] | None = None
 
@@ -149,6 +153,21 @@ class KimiK3ReasoningParser(ReasoningParser):
             request.spaces_between_special_tokens = False
         return request
 
+    def set_prompt_token_ids(self, prompt_token_ids: Sequence[int]) -> None:
+        # Partial mode can consume the response opener in the prompt. Only
+        # structural token IDs count; literal marker text is encoded ordinarily.
+        self._continuing_response = (
+            rfind_token_sequences(
+                prompt_token_ids,
+                (
+                    self._response_open_ids,
+                    self._response_close_ids,
+                    self._think_open_ids,
+                ),
+            )[1]
+            == 0
+        )
+
     def is_reasoning_end(self, input_ids: Sequence[int]) -> bool:
         if not self._thinking_enabled:
             return True
@@ -161,9 +180,10 @@ class KimiK3ReasoningParser(ReasoningParser):
         # marker). A missing open marker (e.g. it was consumed as the generation
         # prefix) means a close marker alone ends reasoning, which is what
         # "close is the newest marker" already encodes.
-        return (
-            _newest_marker(input_ids, self._think_close_ids, self._think_open_ids) == 0
-        )
+        return rfind_token_sequences(
+            input_ids,
+            (self._think_close_ids, self._think_open_ids, self._response_open_ids),
+        )[1] in (0, 2)
 
     def is_reasoning_end_streaming(
         self, input_ids: Sequence[int], delta_ids: Iterable[int]
@@ -179,18 +199,19 @@ class KimiK3ReasoningParser(ReasoningParser):
         which makes the scheduler O(context) per request per step and starves the
         GPU on long agentic contexts.
         """
-        if not self._thinking_enabled:
+        if not self._thinking_enabled or self._continuing_response:
             return True
         delta = list(delta_ids)
         if not delta:
             return False
-        carry = max(len(self._think_close_ids), len(self._think_open_ids)) - 1
+        markers = (self._think_close_ids, self._think_open_ids, self._response_open_ids)
+        carry = max(map(len, markers)) - 1
         head = len(input_ids) - len(delta)
         window = list(input_ids[max(0, head - carry) : head]) + delta
-        return _newest_marker(window, self._think_close_ids, self._think_open_ids) == 0
+        return rfind_token_sequences(window, markers)[1] in (0, 2)
 
     def _extract_content_ids(self, input_ids: list[int]) -> list[int]:
-        if not self._thinking_enabled:
+        if not self._thinking_enabled or self._continuing_response:
             return input_ids
         idx = _subseq_index(input_ids, self._think_close_ids)
         if idx == -1:
@@ -207,7 +228,7 @@ class KimiK3ReasoningParser(ReasoningParser):
         return self._extract_content_ids(input_ids)
 
     def count_reasoning_tokens(self, token_ids: Sequence[int]) -> int:
-        if not self._thinking_enabled:
+        if not self._thinking_enabled or self._continuing_response:
             return 0
         think_open = self._think_open_ids
         think_close = self._think_close_ids
@@ -297,7 +318,7 @@ class KimiK3ReasoningParser(ReasoningParser):
             generation prefix
         `rest` is whatever follows the close marker, fed on to the tool parser.
         """
-        if not self._thinking_enabled:
+        if not self._thinking_enabled or self._continuing_response:
             return None, self._content_after_reasoning(model_output, request)
 
         m_open = self._think_open_re.search(model_output)
@@ -415,7 +436,7 @@ class KimiK3ReasoningParser(ReasoningParser):
     ) -> DeltaMessage | None:
         self._last_streaming_delta_token_ids = None
         self._last_streaming_content_token_ids = None
-        if not self._thinking_enabled:
+        if not self._thinking_enabled or self._continuing_response:
             return DeltaMessage(content=delta_text)
 
         # reasoning already ended -> downstream content

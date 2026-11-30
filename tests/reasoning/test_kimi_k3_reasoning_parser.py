@@ -407,3 +407,53 @@ def test_reasoning_end_matches_reference_over_marker_dense_sequences(seed):
             assert parser.is_reasoning_end_streaming(
                 full, delta
             ) == _reference_is_reasoning_end(full), (head, delta)
+
+
+def test_partial_response_prefix_is_content_not_reasoning():
+    tokenizer = DummyTokenizer()
+    parser = KimiK3ReasoningParser(tokenizer)
+    prefix = OPEN_IDS + [100] + CLOSE_IDS + RESPONSE_OPEN_IDS + [101]
+    assert parser.is_reasoning_end(prefix)
+    parser.set_prompt_token_ids(prefix)
+    request = ChatCompletionRequest(model="kimi-k3.1-pro", messages=[])
+    reasoning, content = parser.extract_reasoning(
+        "42" + CLOSE + "response" + SEP + CLOSE + "message" + SEP, request
+    )
+    assert reasoning is None
+    assert content == "42"
+    assert parser.count_reasoning_tokens([42]) == 0
+    assert parser.extract_content_ids([42]) == [42]
+    # A later normal generation must still start in the thinking channel.
+    next_prefix = prefix + tokenizer.encode(CLOSE + "response" + SEP) + OPEN_IDS
+    parser.set_prompt_token_ids(next_prefix)
+    assert not parser.is_reasoning_end(next_prefix)
+    assert parser.extract_reasoning("thinking", request) == ("thinking", None)
+
+
+def test_partial_response_prefix_streams_without_control_markers():
+    parser = ReasoningOnlyParser(_dummy_tokenizer())
+    request = ChatCompletionRequest(model="kimi-k3.1-pro", messages=[])
+    prefix = RESPONSE_OPEN_IDS + [100]
+    first = parser.parse_delta(
+        delta_text="42",
+        delta_token_ids=[42],
+        request=request,
+        prompt_token_ids=prefix,
+        finished=False,
+    )
+    assert first is not None and first.content == "42" and first.reasoning is None
+    pending = parser.parse_delta(
+        delta_text=CLOSE,
+        delta_token_ids=[4],
+        request=request,
+        prompt_token_ids=prefix,
+        finished=False,
+    )
+    closed = parser.parse_delta(
+        delta_text="response" + SEP,
+        delta_token_ids=[5, 3],
+        request=request,
+        prompt_token_ids=prefix,
+        finished=False,
+    )
+    assert pending is None and closed is None

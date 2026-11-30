@@ -39,6 +39,10 @@ from vllm.entrypoints.generate.base.protocol import (
     validate_structured_outputs_structural_tag,
 )
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel, UsageInfo
+from vllm.entrypoints.openai.kimi_k31 import (
+    is_k31_model_name,
+    normalize_k31_chat_request,
+)
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.logprobs import Logprob
@@ -239,6 +243,26 @@ class ChatCompletionNamedToolChoiceParam(OpenAIBaseModel):
 
 
 class ChatCompletionRequest(OpenAIBaseModel):
+    _k31_global_tool_count: int | None = PrivateAttr(default=None)
+
+    @property
+    def template_tools(self) -> list[ChatCompletionToolsParam] | None:
+        if self._k31_global_tool_count is None:
+            return self.tools
+        return (self.tools or [])[: self._k31_global_tool_count] or None
+
+    @model_serializer(mode="wrap")
+    def _serialize_chat_request(self, handler, info):
+        data = handler(self)
+        if self._k31_global_tool_count is not None and "tools" in data:
+            data["tools"] = [
+                tool.model_dump(mode=info.mode, exclude_none=info.exclude_none)
+                for tool in self.template_tools or []
+            ] or None
+            if data["tools"] is None and info.exclude_none:
+                data.pop("tools")
+        return data
+
     # Ordered by official OpenAI API documentation
     # https://platform.openai.com/docs/api-reference/chat/create
     messages: list[ChatCompletionMessageParam]
@@ -1135,6 +1159,17 @@ class ChatCompletionRequest(OpenAIBaseModel):
                                 )
 
         return data
+
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def _k31_chat_compat(cls, data, handler):
+        if not isinstance(data, dict) or not is_k31_model_name(data.get("model")):
+            return handler(data)
+        normalized, count = normalize_k31_chat_request(data)
+        request = handler(normalized)
+        request._k31_global_tool_count = count
+        return request
 
 
 class BatchChatCompletionRequest(OpenAIBaseModel):

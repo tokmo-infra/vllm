@@ -145,6 +145,11 @@ def _normalize_k3_tool_messages(
         while i < len(conversation) and conversation[i].get("role") == "tool":
             i += 1
         if i == block_start:
+            if strict_tool_ids:
+                raise VLLMValidationError(
+                    "Every assistant tool call requires a tool result",
+                    parameter="tool_call_id",
+                )
             continue
 
         # Try to resolve every tool message in the block.
@@ -174,10 +179,53 @@ def _normalize_k3_tool_messages(
             enriched["index"] = position + 1
             resolved.append((position, order, enriched))
         else:
+            if strict_tool_ids and len(matched) != len(tool_calls):
+                raise VLLMValidationError(
+                    "Every assistant tool call requires a tool result",
+                    parameter="tool_call_id",
+                )
             resolved.sort(key=lambda item: (item[0], item[1]))
             normalized.extend(item for _, _, item in resolved)
 
     return normalized
+
+
+def _apply_k31_partial_template(tokenizer, conversation, kwargs) -> list[int]:
+    """Keep the native assistant prefix open, with user text encoded ordinarily."""
+    if not conversation or conversation[-1].get("role") != "assistant":
+        raise VLLMValidationError(
+            "Partial mode requires a final assistant message", parameter="messages"
+        )
+    final = conversation[-1]
+    if not isinstance(final.get("content"), str) or final.get("tool_calls"):
+        raise VLLMValidationError(
+            "Partial mode requires text content without tool calls",
+            parameter="messages",
+        )
+    history_kwargs = {**kwargs, "add_generation_prompt": False}
+    history_kwargs.pop("continue_final_message", None)
+    history_ids = tokenizer.apply_chat_template(conversation[:-1], **history_kwargs)
+    prefix_ids = tokenizer.apply_chat_template(
+        [final],
+        tokenize=True,
+        add_generation_prompt=False,
+        thinking=kwargs.get("thinking", True),
+        thinking_effort=None,
+    )
+    # These are native XTML control segments, not a search through user text.
+    suffix = []
+    for text, structural in (
+        ("<|close|>", True), ("response", False), ("<|sep|>", True),
+        ("<|close|>", True), ("message", False), ("<|sep|>", True),
+        ("<|end_of_msg|>", True),
+    ):
+        suffix.extend(tokenizer._encode_text_piece(text, allow_special_tokens=structural))
+    if not suffix or prefix_ids[-len(suffix):] != suffix:
+        raise VLLMValidationError(
+            "Tokenizer does not expose the expected Kimi assistant suffix",
+            parameter="messages",
+        )
+    return history_ids + prefix_ids[:-len(suffix)]
 
 
 class KimiK3Renderer(BaseRenderer[HfTokenizer]):
@@ -244,6 +292,11 @@ class KimiK3Renderer(BaseRenderer[HfTokenizer]):
         if params.response_format is not None:
             kwargs["response_format"] = _dump_k3_template_value(params.response_format)
         kwargs["tokenize"] = True
+        if (
+            self.model_config.hf_config.model_type == "kimi_k31"
+            and kwargs.get("continue_final_message")
+        ):
+            return _apply_k31_partial_template(tokenizer, conversation, kwargs)
         return tokenizer.apply_chat_template(conversation, **kwargs)
 
     def render_messages(

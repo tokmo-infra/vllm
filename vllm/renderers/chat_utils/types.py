@@ -287,6 +287,9 @@ class CustomChatCompletionMessageParam(TypedDict, total=False):
     role: Required[str]
     """The role of the message's author."""
 
+    partial: bool
+    """Continue the final assistant prefix (Kimi)."""
+
     content: str | list[ChatCompletionContentPartParam]
     """The contents of the message."""
 
@@ -324,6 +327,9 @@ ChatCompletionMessageParam: TypeAlias = (
 class ConversationMessage(TypedDict, total=False):
     role: Required[str]
     """The role of the message's author."""
+
+    partial: bool
+    """Continue the final assistant prefix (Kimi)."""
 
     content: str | None | list[dict[str, str]]
     """The contents of the message"""
