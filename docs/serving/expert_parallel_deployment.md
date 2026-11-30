@@ -153,6 +153,66 @@ Behavior:
 - Draft and MTP expert layers use the target's `--moe-backend` unless `--speculative-config` sets `moe_backend` and the speculative method applies it; DSpark does not, so its drafts always use the target's. For example, with DeepSeek-V4.1-Flash-NVFP4 and `--speculative-config '{"method": "dspark", ...}'`, both the target's NVFP4 experts and the draft's MXFP4 experts run on this backend.
 - Not supported on SM107 with this backend: EPLB, and reloading weights (`reload_weights`). The `flashinfer_moe_ep_mega_deep_gemm` backend does not support SM107.
 
+### FlashInfer Cake MegaMoE on SM120
+
+`--moe-backend flashinfer_moe_ep_cake --enable-expert-parallel
+--tensor-parallel-size 1` selects the SM120 MXFP4 x MXFP8 Cake MegaMoE for
+DeepSeek-V4 routing. It preserves the checkpoint's packed MXFP4 expert weights;
+FlashInfer quantizes activations to MXFP8 and performs dispatch, both expert
+GEMMs, and combine. Shared experts remain in vLLM. DSpark uses this backend for
+its draft experts as well.
+
+Use FlashInfer 0.7.6 or newer and NCCL 2.30.7 or newer, including the matching
+NCCL Device API headers for JIT compilation. The adapter uses the `all_gin`
+transport table, so each rank needs access to the RDMA device. Leave
+`--all2all-backend` unset: vLLM selects `passthrough` because Cake owns the
+communication. Select the NCCL GIN transport supported by the host; a successful
+ordinary NCCL all-reduce does not establish GIN support.
+
+The adapter passes the DP-wide token bound to FlashInfer's staged API, allowing
+PIECEWISE and FULL CUDA graphs without a host-side routing synchronization.
+MoE calls are split into at most 1024 tokens per rank with the same number of
+chunks on every EP rank. This bounds Cake's symmetric transport and scratch
+memory without reducing the scheduler's `max_num_batched_tokens`. The main and
+draft geometries require separate workspaces. EPLB, weight reloading, tensor parallelism
+greater than one, and dual batch overlap are rejected. Do not enable EPLB: Cake's
+packed scale storage is not compatible with vLLM's expert permutation path.
+This backend is opt-in and is never selected by `auto`.
+
+### FlashInfer nosync MegaMoE on SM120
+
+`--moe-backend flashinfer_moe_ep_nosync --enable-expert-parallel
+--tensor-parallel-size 1` selects the standalone nosync kernel from
+[FlashInfer #8806](https://github.com/flashinfer-ai/flashinfer/pull/8806).
+It uses native MXFP4 weights, MXFP8 activations, and `transport="nic"`
+(NCCL GIN for every remote rank). The main model and DSpark draft both use
+nosync. The FlashInfer/NCCL requirements and unsupported features above apply.
+
+For CUDA 13.2, apply the included FlashInfer 0.7.6 host-stub compatibility
+patch before the first GIN JIT compilation. It restores the `iter_swap`
+namespace alias omitted by nvcc's generated host code; it does not change
+the device kernel:
+
+```bash
+flashinfer_site=$(.venv/bin/python -c 'import importlib.util; from pathlib import Path; print(Path(importlib.util.find_spec("flashinfer").origin).parent.parent)')
+patch --forward -p1 -d "$flashinfer_site" < docker/patches/flashinfer-sm120-nvcc132.patch
+```
+
+Every MoE call runs nosync, including prefill. The adapter splits larger calls
+into at most 128 tokens per rank, using the same number of chunks on every EP
+rank, including ranks with no local tokens. The scheduler's batch limit is
+unchanged. This is the standalone backend, not `NosyncOptions`: it never falls
+back to Cake or CuTeDSL. Unsupported configurations raise an error. The kernel
+supports one host with at most eight EP ranks, hidden dimensions divisible by
+256 and no larger than 7936, intermediate dimensions divisible by 256, at most
+eight routes per token, and at most 256 local experts.
+
+The 128-token limit is per kernel invocation and per rank, not the server's
+request concurrency. Chunking large prefill batches can reduce throughput;
+measure the complete workload. Nosync applies routing weights after FC2,
+whereas Cake applies them before intermediate quantization, so their outputs
+can differ through rounding. Validate model output as well as serving speed.
+
 ## Multi-Node Deployment
 
 For multi-node deployment, use the DeepEP communication kernel with one of two modes (see [Backend Selection Guide](#backend-selection-guide) above).

@@ -36,7 +36,12 @@ import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from tests.distributed.eplb_utils import distributed_run, set_env_vars_and_device
 from tests.kernels.moe.utils import make_dummy_moe_config
 from vllm.config import VllmConfig, set_current_vllm_config
-from vllm.config.kernel import FLASHINFER_MOE_EP_CUTEDSL, FLASHINFER_MOE_EP_DEEP_GEMM
+from vllm.config.kernel import (
+    FLASHINFER_MOE_EP_CAKE,
+    FLASHINFER_MOE_EP_CUTEDSL,
+    FLASHINFER_MOE_EP_DEEP_GEMM,
+    FLASHINFER_MOE_EP_NOSYNC,
+)
 from vllm.distributed.parallel_state import ensure_model_parallel_initialized
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.fused_moe import flashinfer_moe_ep as fi_ep
@@ -460,6 +465,7 @@ def _moe_config(
     swiglu_limit: float | None = None,
     *,
     sm90_format: str | None = None,
+    max_num_tokens: int = MAX_TOKENS_PER_RANK,
 ) -> FusedMoEConfig:
     parallel = FusedMoEParallelConfig.make(
         tp_size_=1,
@@ -485,7 +491,7 @@ def _moe_config(
         moe_parallel_config=parallel,
         in_dtype=torch.bfloat16,
         moe_backend=backend,
-        max_num_tokens=MAX_TOKENS_PER_RANK,
+        max_num_tokens=max_num_tokens,
         swiglu_limit=swiglu_limit,
     )
 
@@ -965,6 +971,137 @@ def _sm107_mxfp4_init_warmup_forward(
         _check_sm107_forward_is_exact(
             adapter, geometry, rank, num_local_experts, device, h_signal
         )
+
+
+def _sm120_init_warmup_forward(
+    env: dict[str, str], world_size: int, geometry: Geometry, backend: str
+) -> None:
+    set_env_vars_and_device(env)
+    config = VllmConfig()
+    config.parallel_config.data_parallel_size = world_size
+    config.parallel_config.data_parallel_rank = int(env["RANK"])
+    config.parallel_config.enable_expert_parallel = True
+    config.parallel_config.all2all_backend = "passthrough"
+    config.kernel_config.moe_backend = backend
+    with set_current_vllm_config(config):
+        ensure_model_parallel_initialized(
+            tensor_model_parallel_size=1, pipeline_model_parallel_size=1
+        )
+        rank = torch.distributed.get_rank()
+        device = torch.device(f"cuda:{rank}")
+        moe = _moe_config(
+            config,
+            geometry,
+            world_size,
+            device,
+            backend,
+            RoutingMethodType.DeepseekV4,
+            SM107_MX_CLAMP,
+            max_num_tokens=2048,
+        )
+        supported, reason = FlashInferMoeEpExperts.is_supported_config(
+            FlashInferMoeEpExperts,
+            moe,
+            kMxfp4Static,
+            None,
+            mk.FusedMoEActivationFormat.Standard,
+        )
+        assert supported, reason
+        config.parallel_config.enable_eplb = True
+        supported, reason = FlashInferMoeEpExperts.is_supported_config(
+            FlashInferMoeEpExperts,
+            moe,
+            kMxfp4Static,
+            None,
+            mk.FusedMoEActivationFormat.Standard,
+        )
+        assert not supported and reason is not None and "EPLB" in reason
+        config.parallel_config.enable_eplb = False
+        weights = mxfp4_moe_ep_weights(
+            backend,
+            *_local_expert_mxfp4_weights(geometry, rank, moe.num_local_experts, device),
+        )
+        adapter = FlashInferMoeEp(
+            moe, weights, apply_topk_in_fc1=True, weight_format="mxfp4"
+        )
+        ids, routing = _routing(geometry, rank, device)
+        hidden = _hidden_states(geometry, device)
+        expected = _expected_output(
+            geometry, ids, routing, SM107_MX_CLAMP, _sm107_expert_scale
+        )
+        # Cross both workspace bounds without changing the exact
+        # arithmetic. Some ranks exhaust their inputs before the last chunk.
+        repetitions = 257
+        ids = ids.repeat(repetitions, 1)
+        routing = routing.repeat(repetitions, 1)
+        hidden = hidden.repeat(repetitions, 1)
+        expected = expected.repeat(repetitions, 1)
+
+        def forward(counts: list[int]) -> torch.Tensor:
+            count = counts[rank]
+            with (
+                torch.inference_mode(),
+                set_forward_context(
+                    None,
+                    config,
+                    num_tokens=count,
+                    num_tokens_across_dp=torch.tensor(counts, dtype=torch.int32),
+                ),
+            ):
+                return adapter(hidden[:count], ids[:count], routing[:count])
+
+        try:
+            adapter.warmup()
+            for counts in (
+                *([count] * world_size for count in (1, 8, 64, 128, 129)),
+                [NUM_TOKENS_PER_RANK] * world_size,
+                [0 if r == 1 else NUM_TOKENS_PER_RANK for r in range(world_size)],
+                [
+                    0 if r == 1 else 4 if r == 2 else hidden.shape[0]
+                    for r in range(world_size)
+                ],
+            ):
+                output = forward(counts)
+                torch.accelerator.synchronize()
+                assert torch.equal(output, expected[: counts[rank]])
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    output = forward(counts)
+                for _ in range(2):
+                    with torch.inference_mode():
+                        output.zero_()
+                    graph.replay()
+                    torch.accelerator.synchronize()
+                    assert torch.equal(output, expected[: counts[rank]])
+                del graph
+            # Weight-loading hooks rebind parameters to these live buffers.
+            # A detached copy would leave the kernel's output nonzero.
+            adapter.kernel_weights()[2].zero_()
+            torch.distributed.barrier()
+            output = forward([NUM_TOKENS_PER_RANK] * world_size)
+            torch.accelerator.synchronize()
+            assert not torch.count_nonzero(output)
+        finally:
+            adapter.destroy()
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability(120),
+    reason="SM120 MXFP4 MegaMoE requires SM120",
+)
+@pytest.mark.parametrize("backend", [FLASHINFER_MOE_EP_CAKE, FLASHINFER_MOE_EP_NOSYNC])
+@pytest.mark.parametrize(
+    "geometry",
+    [
+        Geometry("dsv4.1-flash", 5120, 2304, 384, 6),
+        Geometry("dsv4.1-flash-dspark", 5120, 2304, 128, 3),
+    ],
+    ids=lambda geometry: geometry.name,
+)
+def test_sm120_ep8_graph_replays_exact_grid_inputs(geometry: Geometry, backend: str):
+    """Check scales, gate/up order, idle ranks, and chunked CUDA graph replay."""
+    assert torch.accelerator.device_count() >= 8, "This test requires eight GPUs"
+    distributed_run(_sm120_init_warmup_forward, 8, geometry, backend)
 
 
 @pytest.mark.skipif(

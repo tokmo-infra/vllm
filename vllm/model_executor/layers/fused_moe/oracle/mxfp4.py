@@ -9,8 +9,10 @@ import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm import envs
 from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.config.kernel import (
+    FLASHINFER_MOE_EP_CAKE,
     FLASHINFER_MOE_EP_CUTEDSL,
     FLASHINFER_MOE_EP_DEEP_GEMM,
+    FLASHINFER_MOE_EP_NOSYNC,
     MoEBackend,
 )
 from vllm.config.quantization import user_activation_override
@@ -191,6 +193,8 @@ class Mxfp4MoeBackend(Enum):
     HUMMING = "HUMMING"
     # FlashInfer MoE-EP megakernels: routing outside, dispatch/GEMMs/combine fused.
     FLASHINFER_MOE_EP_CUTEDSL = "FLASHINFER_MOE_EP_CUTEDSL"
+    FLASHINFER_MOE_EP_CAKE = "FLASHINFER_MOE_EP_CAKE"
+    FLASHINFER_MOE_EP_NOSYNC = "FLASHINFER_MOE_EP_NOSYNC"
     FLASHINFER_MOE_EP_DEEP_GEMM = "FLASHINFER_MOE_EP_DEEP_GEMM"
 
 
@@ -216,6 +220,8 @@ B12X_BACKENDS = (
 # FlashInfer MoE-EP adapter; vLLM does not convert their weight layout.
 FLASHINFER_MOE_EP_MXFP4_BACKENDS = (
     Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL,
+    Mxfp4MoeBackend.FLASHINFER_MOE_EP_CAKE,
+    Mxfp4MoeBackend.FLASHINFER_MOE_EP_NOSYNC,
     Mxfp4MoeBackend.FLASHINFER_MOE_EP_DEEP_GEMM,
 )
 
@@ -395,6 +401,8 @@ def map_mxfp4_backend(runner_backend: MoEBackend) -> list[Mxfp4MoeBackend]:
         ],
         "flashinfer_cutlass_afp8": [Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8],
         "flashinfer_moe_ep_cutedsl": [Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL],
+        "flashinfer_moe_ep_cake": [Mxfp4MoeBackend.FLASHINFER_MOE_EP_CAKE],
+        "flashinfer_moe_ep_nosync": [Mxfp4MoeBackend.FLASHINFER_MOE_EP_NOSYNC],
         "flashinfer_moe_ep_mega_deep_gemm": [
             Mxfp4MoeBackend.FLASHINFER_MOE_EP_DEEP_GEMM
         ],
@@ -2072,9 +2080,14 @@ def convert_weight_to_mxfp4_moe_kernel_format(
         # DeepGEMM and the Hopper/SM107 CuTeDSL kernels consume MXFP4 as
         # stored; CuTeDSL on SM100/SM103 gets bf16 and requantizes.
         weights = mxfp4_moe_ep_weights(
-            FLASHINFER_MOE_EP_CUTEDSL
-            if mxfp4_backend == Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL
-            else FLASHINFER_MOE_EP_DEEP_GEMM,
+            {
+                Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL: FLASHINFER_MOE_EP_CUTEDSL,
+                Mxfp4MoeBackend.FLASHINFER_MOE_EP_CAKE: FLASHINFER_MOE_EP_CAKE,
+                Mxfp4MoeBackend.FLASHINFER_MOE_EP_NOSYNC: FLASHINFER_MOE_EP_NOSYNC,
+                Mxfp4MoeBackend.FLASHINFER_MOE_EP_DEEP_GEMM: (
+                    FLASHINFER_MOE_EP_DEEP_GEMM
+                ),
+            }[mxfp4_backend],
             w13_weight,
             w2_weight,
             w13_weight_scale,

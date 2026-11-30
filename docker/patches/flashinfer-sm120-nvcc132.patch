@@ -1,0 +1,13 @@
+--- a/flashinfer/data/csrc/megamoe/megamoe_sm120_mxfp4.cu
++++ b/flashinfer/data/csrc/megamoe/megamoe_sm120_mxfp4.cu
+@@ -190,2 +190,10 @@
+ TVM_FFI_DLL_EXPORT_TYPED_FUNC(megamoe_sm120_mxfp4_fused,
+                               flashinfer::megamoe::megamoe_sm120_mxfp4_fused);
++
++// nvcc 13.2 omits ranges from the iter_swap name in its generated host stub.
++#if defined(FLASHINFER_MEGAMOE_SM120_GIN) && !defined(__CUDA_ARCH__) && __CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ == 2
++#include <cuda/std/__iterator/iter_swap.h>
++_CCCL_BEGIN_NAMESPACE_CUDA_STD
++inline namespace __cpo { using ::cuda::std::ranges::iter_swap; }
++_CCCL_END_NAMESPACE_CUDA_STD
++#endif

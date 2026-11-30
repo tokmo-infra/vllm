@@ -136,6 +136,8 @@ MoEBackend = Literal[
     "flashinfer_cutlass",
     "flashinfer_cutedsl",
     "flashinfer_moe_ep_cutedsl",
+    "flashinfer_moe_ep_cake",
+    "flashinfer_moe_ep_nosync",
     "flashinfer_b12x",
     "b12x",
     "flashinfer_moe_ep_mega_deep_gemm",
@@ -155,12 +157,16 @@ MoEBackend = Literal[
 ]
 
 FLASHINFER_MOE_EP_CUTEDSL = "flashinfer_moe_ep_cutedsl"
+FLASHINFER_MOE_EP_CAKE = "flashinfer_moe_ep_cake"
+FLASHINFER_MOE_EP_NOSYNC = "flashinfer_moe_ep_nosync"
 FLASHINFER_MOE_EP_DEEP_GEMM = "flashinfer_moe_ep_mega_deep_gemm"
 
 # Backends implemented by the shared FlashInfer MoE-EP adapter.
 FLASHINFER_MOE_EP_BACKENDS = frozenset(
     {
         FLASHINFER_MOE_EP_CUTEDSL,
+        FLASHINFER_MOE_EP_CAKE,
+        FLASHINFER_MOE_EP_NOSYNC,
         FLASHINFER_MOE_EP_DEEP_GEMM,
     }
 )
@@ -360,6 +366,13 @@ class KernelConfig:
     - "flashinfer_b12x": Use FlashInfer CuteDSL fused MoE for SM12x
       (RTX Pro 6000 / DGX Spark)
     - "b12x": Use b12x FP4 MoE kernels on SM12x
+    - "flashinfer_moe_ep_cake": Use FlashInfer's SM120 Cake MegaMoE with
+      native MXFP4 weights and MXFP8 activations; requires TP1, expert
+      parallelism and NCCL 2.30.7 or newer. EPLB is not supported.
+    - "flashinfer_moe_ep_nosync": Use FlashInfer's SM120 nosync MegaMoE
+      with MXFP4 weights, MXFP8 activations, and NCCL GIN transport. Calls
+      are split into at most 128 tokens per rank with no backend fallback.
+      Requires TP1, expert parallelism, and NCCL 2.30.7. No EPLB support.
     - "flashinfer_moe_ep_mega_deep_gemm": Use the FlashInfer moe_ep
       expert-parallel mega-MoE with the DeepGEMM megakernel, which consumes an
       MXFP4 checkpoint verbatim (Blackwell, requires expert parallel;
