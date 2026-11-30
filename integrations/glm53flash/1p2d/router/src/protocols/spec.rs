@@ -291,6 +291,7 @@ pub enum ContentPart {
     #[serde(rename = "image_url")]
     ImageUrl { image_url: ImageUrl },
     // Preserve Chat video fields (including uuid) for admission before P/D.
+    // Media wire accepted from the upstream shim; the router does not transform video.
     #[serde(rename = "video_url")]
     VideoUrl {
         #[serde(flatten)]

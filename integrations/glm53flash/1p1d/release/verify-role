@@ -14,9 +14,10 @@ fi
 cd "$root"
 sha256sum --strict --quiet -c "/opt/glm53/release/$role.sha256"
 sha256sum --strict --quiet -c "/opt/glm53/release/$role.runtime.sha256"
+sha256sum --strict --quiet -c /opt/glm53/release/responses-after.sha256
 [[ -x vllm/utils/numa_wrapper.sh && -x vllm/vllm-rs ]]
 printf '%s  %s\n' "$native" vllm/_flashkda_C.abi3.so \
-  3beeb300624cbd5290a5832e4fa298067f5170a7acebe4396ddfd14333a89dd1 /usr/local/bin/vllm-rs | sha256sum -c -
+  0f4f79cfde3d57dd5319a69724a4d07622c9b1636e35b676bdf216e896f7a709 /usr/local/bin/vllm-rs | sha256sum -c -
 # PathFinder can check the native import target without importing vLLM, Torch or CUDA.
 probe=$(mktemp -d)
 trap 'rm -rf -- "$probe"' EXIT

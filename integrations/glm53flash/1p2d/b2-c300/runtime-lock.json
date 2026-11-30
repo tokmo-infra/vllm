@@ -1,0 +1,234 @@
+{
+  "profile": "legacybf1205a",
+  "run_id": "run-358558b586d5",
+  "engine_image_id": "sha256:073b4fbde0374f51926a74d21a6060f99727934cb52212fa7aa32b75eabe9c7a",
+  "engine_source_commit": "c1ba6ab3e4c7f484a373323424c798765af9d4bd",
+  "engine_source_tree": "7cdb3674a8400998c550d8d7fc10d6dad8b1640c",
+  "flashinfer_commit": "7e4fb7f359347283670380fcd6b6d01a6d33f3cf",
+  "mooncake_engine_commit": "abf78cd678cc851c1458399da094345d7f764140",
+  "router_image_id": "sha256:b697e5b0549411953f9a23f45ad68721933d0e68af2fd6fc7e2a1dc235cfbbf3",
+  "router_source_commit": "b6c712db27a8e3be391d0bfb44eba6d1a1b27f05",
+  "roles": {
+    "p": {
+      "flashinfer/experimental/b12x/attention/_shared/mla/decode_math.py": "e3db42320c880053132ab4c51c117afae1f156fd8bab2c17963315bff0de9803",
+      "flashinfer/experimental/b12x/attention/_shared/mla/io.py": "045461da8cfad829233075b518187dfcb80dd5511ced2706f21f77afa85da638",
+      "flashinfer/experimental/b12x/attention/_shared/mla/io_mg.py": "4764f7f1cd4bc9de02add6685a63e4fca8f74b85c1b606f22528e25865d28243",
+      "flashinfer/experimental/b12x/attention/_shared/mla/kernel.py": "3fc4cbd5dd26b4907d261650dc34eab1054472fd904930a9479f6ca1d4617636",
+      "flashinfer/experimental/b12x/attention/_shared/mla/prefill_mg.py": "f365f9422d4df706ddcb4f539072e923b39d134b76c7a67eb91563cab8c4391a",
+      "vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/worker.py": "36e97dcdfb39bdec36167d95d085e1fbb3d7d4f57584eb7cbf889ecef0900a7b",
+      "vllm/utils/numa_wrapper.sh": "0f256fa1a277bf0b12765b7bf09d9ec69ae8bd200db5ee129bf4dc33d9327b3f",
+      "vllm/v1/core/sched/scheduler.py": "8efda565fc9df5d92591f59c9e67a179337f7301e01d721b9bbcfd8c71b91844",
+      "vllm/v1/worker/gpu_worker.py": "d7aa3002353ab3ce654c534c5f508e98e5171ae978d463438b695d5d18087a7d"
+    },
+    "d": {
+      "flashinfer/experimental/b12x/attention/_shared/mla/decode_math.py": "e3db42320c880053132ab4c51c117afae1f156fd8bab2c17963315bff0de9803",
+      "flashinfer/experimental/b12x/attention/_shared/mla/io.py": "045461da8cfad829233075b518187dfcb80dd5511ced2706f21f77afa85da638",
+      "flashinfer/experimental/b12x/attention/_shared/mla/io_mg.py": "4764f7f1cd4bc9de02add6685a63e4fca8f74b85c1b606f22528e25865d28243",
+      "flashinfer/experimental/b12x/attention/_shared/mla/kernel.py": "3fc4cbd5dd26b4907d261650dc34eab1054472fd904930a9479f6ca1d4617636",
+      "flashinfer/experimental/b12x/attention/_shared/mla/prefill_mg.py": "f365f9422d4df706ddcb4f539072e923b39d134b76c7a67eb91563cab8c4391a",
+      "vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py": "41dc0000bae50d00b7308b55c199b87478a815043382a73e6aaf5e044cc8b488",
+      "vllm/model_executor/layers/mla.py": "13d531fd80b7544c9265700d1b31e51df7a12f2c70ece91e63c8a0626da28fcb",
+      "vllm/utils/numa_wrapper.sh": "0f256fa1a277bf0b12765b7bf09d9ec69ae8bd200db5ee129bf4dc33d9327b3f",
+      "vllm/v1/worker/gpu/cudagraph_utils.py": "55f7c655abd2ca105c18f2984d1e246f7bbb9e28427e94f857d64fdfcbcdfc65",
+      "vllm/v1/worker/gpu/glm53_sd_projection.py": "78b2943650184280fb9a7fc8cb365c1e864adf4c7aec4f831c74e556d9e5c9a0",
+      "vllm/v1/worker/gpu/glm53_sd_runtime.py": "23d4a60452fa7d955462e1b3c8120a21675bbf949b4548900a069288e826d0d5"
+    }
+  },
+  "engines": {
+    "82/p0": {
+      "--max-num-batched-tokens": "1536",
+      "--max-num-seqs": "24",
+      "--max-model-len": "auto",
+      "--long-prefill-token-threshold": "512",
+      "--gpu-memory-utilization": "0.94",
+      "--api-server-count": "2",
+      "--data-parallel-size": "4",
+      "--tensor-parallel-size": "1",
+      "--kv-cache-dtype": "nvfp4",
+      "--mamba-cache-mode": "align",
+      "--max-cudagraph-capture-size": "144",
+      "--block-size": "64",
+      "--tool-call-parser": "glm47",
+      "--reasoning-parser": "glm47",
+      "flags": [
+        "--enable-prefix-caching",
+        "--long-prefill-token-threshold-adaptive",
+        "--disable-extensible-kv-cache",
+        "--enable-expert-parallel",
+        "--enable-auto-tool-choice"
+      ],
+      "memory_bytes": 137438953472,
+      "memory_swap_bytes": 137438953472,
+      "--speculative-config": {
+        "method": "dflash",
+        "num_speculative_tokens": 5
+      },
+      "kv_connectors": [
+        {
+          "kv_connector": "MooncakeConnector",
+          "kv_role": "kv_producer"
+        },
+        {
+          "kv_connector": "MooncakeStoreConnector",
+          "kv_role": "kv_both"
+        }
+      ],
+      "frontend_env": "VLLM_USE_RUST_FRONTEND=0"
+    },
+    "82/p1": {
+      "--max-num-batched-tokens": "1536",
+      "--max-num-seqs": "24",
+      "--max-model-len": "auto",
+      "--long-prefill-token-threshold": "512",
+      "--gpu-memory-utilization": "0.94",
+      "--api-server-count": "2",
+      "--data-parallel-size": "4",
+      "--tensor-parallel-size": "1",
+      "--kv-cache-dtype": "nvfp4",
+      "--mamba-cache-mode": "align",
+      "--max-cudagraph-capture-size": "144",
+      "--block-size": "64",
+      "--tool-call-parser": "glm47",
+      "--reasoning-parser": "glm47",
+      "flags": [
+        "--enable-prefix-caching",
+        "--long-prefill-token-threshold-adaptive",
+        "--disable-extensible-kv-cache",
+        "--enable-expert-parallel",
+        "--enable-auto-tool-choice"
+      ],
+      "memory_bytes": 137438953472,
+      "memory_swap_bytes": 137438953472,
+      "--speculative-config": {
+        "method": "dflash",
+        "num_speculative_tokens": 5
+      },
+      "kv_connectors": [
+        {
+          "kv_connector": "MooncakeConnector",
+          "kv_role": "kv_producer"
+        },
+        {
+          "kv_connector": "MooncakeStoreConnector",
+          "kv_role": "kv_both"
+        }
+      ],
+      "frontend_env": "VLLM_USE_RUST_FRONTEND=0"
+    },
+    "87/d0": {
+      "--max-num-batched-tokens": "1024",
+      "--max-num-seqs": "32",
+      "--max-model-len": "auto",
+      "--gpu-memory-utilization": "0.95",
+      "--api-server-count": "1",
+      "--data-parallel-size": "8",
+      "--tensor-parallel-size": "1",
+      "--kv-cache-dtype": "nvfp4",
+      "--mamba-cache-mode": "align",
+      "--max-cudagraph-capture-size": "192",
+      "--block-size": "64",
+      "--tool-call-parser": "glm47",
+      "--reasoning-parser": "glm47",
+      "flags": [
+        "--enable-prefix-caching",
+        "--disable-extensible-kv-cache",
+        "--enable-expert-parallel",
+        "--enable-auto-tool-choice"
+      ],
+      "memory_bytes": 137438953472,
+      "memory_swap_bytes": 137438953472,
+      "--speculative-config": {
+        "method": "dflash",
+        "num_speculative_tokens": 5
+      },
+      "--compilation-config": {
+        "cudagraph_mode": "FULL_DECODE_ONLY"
+      },
+      "kv_connectors": [
+        {
+          "kv_connector": "MooncakeConnector",
+          "kv_role": "kv_consumer"
+        },
+        {
+          "kv_connector": "MooncakeStoreConnector",
+          "kv_role": "kv_consumer"
+        }
+      ],
+      "frontend_env": "VLLM_USE_RUST_FRONTEND=0"
+    },
+    "88/d0": {
+      "--max-num-batched-tokens": "1024",
+      "--max-num-seqs": "32",
+      "--max-model-len": "auto",
+      "--gpu-memory-utilization": "0.95",
+      "--api-server-count": "1",
+      "--data-parallel-size": "8",
+      "--tensor-parallel-size": "1",
+      "--kv-cache-dtype": "nvfp4",
+      "--mamba-cache-mode": "align",
+      "--max-cudagraph-capture-size": "192",
+      "--block-size": "64",
+      "--tool-call-parser": "glm47",
+      "--reasoning-parser": "glm47",
+      "flags": [
+        "--enable-prefix-caching",
+        "--disable-extensible-kv-cache",
+        "--enable-expert-parallel",
+        "--enable-auto-tool-choice"
+      ],
+      "memory_bytes": 137438953472,
+      "memory_swap_bytes": 137438953472,
+      "--speculative-config": {
+        "method": "dflash",
+        "num_speculative_tokens": 5
+      },
+      "--compilation-config": {
+        "cudagraph_mode": "FULL_DECODE_ONLY"
+      },
+      "kv_connectors": [
+        {
+          "kv_connector": "MooncakeConnector",
+          "kv_role": "kv_consumer"
+        },
+        {
+          "kv_connector": "MooncakeStoreConnector",
+          "kv_role": "kv_consumer"
+        }
+      ],
+      "frontend_env": "VLLM_USE_RUST_FRONTEND=0"
+    }
+  },
+  "mooncake": {
+    "82/store": {
+      "image_id": "sha256:5c2b06f3d23fb77c61c6ace7d5de5451325f10c0eb13d72b0dccbb7509f30aa3",
+      "memory_bytes": 700079669248,
+      "memory_swap_bytes": 753766760448
+    },
+    "87/store": {
+      "image_id": "sha256:5c2b06f3d23fb77c61c6ace7d5de5451325f10c0eb13d72b0dccbb7509f30aa3",
+      "memory_bytes": 1155346202624,
+      "memory_swap_bytes": 1155346202624
+    },
+    "88/store": {
+      "image_id": "sha256:5c2b06f3d23fb77c61c6ace7d5de5451325f10c0eb13d72b0dccbb7509f30aa3",
+      "memory_bytes": 1155346202624,
+      "memory_swap_bytes": 1155346202624
+    },
+    "88/master": {
+      "image_id": "sha256:5c2b06f3d23fb77c61c6ace7d5de5451325f10c0eb13d72b0dccbb7509f30aa3",
+      "memory_bytes": 4294967296,
+      "memory_swap_bytes": 8589934592
+    }
+  },
+  "router_options": {
+    "--prefill-policy": "cache_aware",
+    "--decode-policy": "round_robin",
+    "--balance-abs-threshold": "1",
+    "--balance-rel-threshold": "1.1",
+    "--max-tree-size": "2147483648",
+    "--eviction-interval": "120",
+    "--max-concurrent-requests": "4096",
+    "--request-timeout-secs": "3600",
+    "retries_disabled": true
+  }
+}

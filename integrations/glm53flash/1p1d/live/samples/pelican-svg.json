@@ -1,0 +1,17 @@
+{
+  "model": "glm-5.3-flash",
+  "messages": [
+    {
+      "role": "user",
+      "content": "画一个鹈鹕骑自行车的 SVG 2D 动画。请给出完整可运行的 SVG。"
+    }
+  ],
+  "temperature": 0,
+  "seed": 42,
+  "reasoning_effort": "low",
+  "max_tokens": 1536,
+  "stream": true,
+  "stream_options": {
+    "include_usage": true
+  }
+}

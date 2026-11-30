@@ -6,21 +6,9 @@ P使用 `cache_aware`，D使用 `round_robin`。同一套Router命令支持1P2D�
 
 Responses 的 `tools` 同时接受扁平函数定义和 `{"type":"function","function":{...}}` 包装。Router 转发前展开 `name`、`description`、`parameters`、`strict`；同名字段值冲突时返回 HTTP 400（`invalid_function_tool`）。续聊仍在 `input` 中携带完整历史。
 
-Chat Completions、Responses、Messages 和 Messages token 计数入口支持图片和视频。Responses、Messages 的视频块需配套支持该输入扩展的 vLLM；旧引擎不能仅靠升级 Router 获得支持。Prefill 的输入校验状态（400、413、415、422）直接保留；响应提供可识别的参数名，不带原始提示词或媒体数据。
+Chat Completions、Responses、Messages 和 Messages token 计数入口保留图片支持。视频只透传 Shim 规范化后的协议块，由后端的标准媒体处理入口接收。Prefill 的输入校验状态（400、413、415、422）直接保留；响应提供可识别的参数名，不带原始提示词或媒体数据。
 
-单张内联图片默认上限为 4 MiB（4,194,304 字节，按 Base64 解码后的图片大小计算）。超限 JPEG/PNG 在选路前压缩到上限内，P/D 使用同一份字节；无法压到上限或超限格式不受支持时返回 HTTP 400。上限可通过 `VLLM_ROUTER_GLM_INLINE_IMAGE_MAX_BYTES` 调整。纯文本、外链和上限内的图片原样转发。
-
-视频放在用户消息的 `content` 数组中；下表 `URL` 可替换成后端允许访问的外链或内联 `data:video/mp4;base64,...`。
-
-| 入口 | 单个视频块示例 |
-| --- | --- |
-| Chat Completions | `{"type":"video_url","video_url":{"url":"URL"}}` |
-| Responses | `{"type":"input_video","video_url":"URL"}`，放在 `input` 中的 user 消息。配套 vLLM 也识别 `video_url` 类型及只含 `url` 的包装。 |
-| Messages / count_tokens | `{"type":"video","source":{"type":"url","url":"URL"}}`，或 `{"type":"video","source":{"type":"base64","media_type":"video/mp4","data":"..."}}`。用户消息的 `tool_result.content` 也适用。 |
-
-每请求最多处理一段内联视频。Router 在选路、P/D 拆分和重试前检查一次：源文件 ≤200,000,000 字节（解码 Base64 后），接受 MP4、MOV、MKV、WebM；视频边长 ≤8192、单帧 ≤16,777,216 像素、时长 ≤600 秒、平均帧率 ≤240 fps。符合输出预算的 H.264 MP4 验证可解码后保留原字节和 UUID；其余支持的输入按全时长采样并转为仅含画面的 H.264 MP4，移除旧 UUID。输出 ≤32 MiB、最多 96 帧，画面适配横屏或竖屏的 1280×720 包围框，全部 RGB 帧估算合计 ≤128 MiB。P、D 使用同一份处理结果；静态 Mooncake 的 token 计数只发 P。HTTP(S) 和后端允许的 `file:///` 走原路径，Router 不打开、不下载，也不占本地媒体槽。
-
-视频与超限图片共用两个 CPU 槽，满载返回 503。视频子进程共用 45 秒时限，超时终止并回收；无效、超限或无法保留完整时间轴的视频返回协议对应的 400。临时文件随请求清理，运行容器需有可写临时目录；预留至少 500 MiB 临时空间供两个最大输入同时处理。镜像运行层需有 Debian `ffmpeg` 包（含 `ffprobe`、`libx264` 编码器）。在 CPU 构建机可执行 `cargo build --locked --bin vllm-router` 和 `python3 tests/glm_media_regression.py target/debug/vllm-router`，使用本机回环 P/D 验证真实视频、图片阈值与准入行为。
+Shim 的 GLM worker 交接格式为 MP4：Chat 用 video_url.url，Responses 用 input_video.video_url，Messages / count_tokens 用 video.source（base64、media_type=video/mp4）。Router 不压缩图片，也不探测、解码或转码视频，无需安装 FFmpeg。
 
 Chat、Responses、Messages 与 Messages token 计数均使用请求体大小和请求准入限制。模型不存在返回协议对应的 HTTP 404；上游接口不可用返回 502。Messages 响应包含 request-id 和 x-request-id；转发时另用 x-router-request-id 关联客户端请求，原 P/D 交接 ID 保持不变。
 

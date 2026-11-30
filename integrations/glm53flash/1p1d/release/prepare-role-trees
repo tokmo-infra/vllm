@@ -6,7 +6,13 @@ stage=/opt/glm53/build
 roles=/opt/glm53/roles
 (cd "$stage/source" && sha256sum --strict --quiet -c ../source-tree.sha256)
 (cd "$stage/source" && sha256sum --strict --quiet -c source.sha256)
+install -m 0644 "$stage/responses-after.sha256" "$release/responses-after.sha256"
 [[ -d $site/vllm ]]
+# Install the stock FlashKDA before enumerating wheel files so D can inherit it.
+if [[ -f $stage/flashkda-d.so ]]; then
+  rm -f "$site/vllm/_flashkda_C.abi3.so"
+  install -m 0755 "$stage/flashkda-d.so" "$site/vllm/_flashkda_C.abi3.so"
+fi
 (cd "$site" && find vllm -name __pycache__ -prune -o \( -type f -o -type l \) -print0) > "$stage/base.paths"
 for role in d p; do
   root=$roles/$role
@@ -35,11 +41,6 @@ for role in d p; do
   awk 'NR == FNR {overlay[$2]=$0; next} {print ($2 in overlay ? overlay[$2] : $0)}' \
     "$stage/$role/$role.sha256" "$stage/source/source.sha256" > "$release/$role.runtime.sha256"
 done
-# Use the same import roots as the deployed R6 image; both roles use stock FlashKDA.
-if [[ -f $stage/flashkda-d.so ]]; then
-  rm -f "$site/vllm/_flashkda_C.abi3.so"
-  install -m 0755 "$stage/flashkda-d.so" "$site/vllm/_flashkda_C.abi3.so"
-fi
 install -m 0755 "$stage/vllm-rs" /usr/local/bin/vllm-rs
 rm -f "$site/vllm/vllm-rs"
 ln -s /usr/local/bin/vllm-rs "$site/vllm/vllm-rs"

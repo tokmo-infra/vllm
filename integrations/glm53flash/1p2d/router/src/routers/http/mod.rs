@@ -4,7 +4,6 @@
 //! HTTP router implementations
 
 pub mod dp_utils;
-mod glm_media;
 pub mod logprobs_merge;
 pub mod openai_router;
 pub mod pd_router;

@@ -4,7 +4,6 @@
 // vLLM PD (Prefill-Decode) Router Implementation
 // This module extends PdRouterBase to handle vLLM-specific two-stage processing
 use super::dp_utils;
-use super::glm_media::GlmMedia;
 use super::logprobs_merge;
 use super::pd_router::PdRouterBase;
 use super::pd_types::{error_chain, PDRouterError};
@@ -48,7 +47,6 @@ struct MooncakePrefillInfo {
 pub struct VllmPDRouter {
     /// Underlying PD router for most functionality
     pd_router: PdRouterBase,
-    media: GlmMedia,
     // Shared by all direct routes; never held across an await.
     decode_admission: parking_lot::Mutex<()>,
     prefill_admission: parking_lot::Mutex<()>,
@@ -2164,7 +2162,6 @@ impl VllmPDRouter {
         discovery_address: Option<String>,
         ctx: &Arc<crate::server::AppContext>,
     ) -> Result<Self, String> {
-        let media = GlmMedia::from_env()?;
         let kv_connector = ctx.router_config.kv_connector;
         let http_client = reqwest::Client::new();
 
@@ -2194,7 +2191,6 @@ impl VllmPDRouter {
 
             Ok(Self {
                 pd_router,
-                media,
                 service_registry: Arc::new(service_registry),
                 http_client,
                 policy_registry: ctx.policy_registry.clone(),
@@ -2287,7 +2283,6 @@ impl VllmPDRouter {
 
             Ok(Self {
                 pd_router,
-                media,
                 service_registry: Arc::new(service_registry),
                 http_client,
                 policy_registry: ctx.policy_registry.clone(),
@@ -2449,10 +2444,6 @@ impl RouterTrait for VllmPDRouter {
         let request_json = match serde_json::to_value(body) {
             Ok(json) => json,
             Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("Serialization error: {e}")).into_response(),
-        };
-        let request_json = match self.media.prepare("/v1/chat/completions", request_json).await {
-            Ok(json) => json,
-            Err(response) => return response,
         };
 
         if self.use_discovery {
@@ -2798,11 +2789,6 @@ impl RouterTrait for VllmPDRouter {
                 "message": message,
             }}))).into_response();
         }
-
-        body = match self.media.prepare(path, body).await {
-            Ok(json) => json,
-            Err(response) => return response,
-        };
 
         debug!(
             "Transparent proxy: routing {} {} through P/D pipeline",

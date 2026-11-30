@@ -1,0 +1,159 @@
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -102,6 +102,31 @@
+ logger = init_logger(__name__)
+
+
++class _FcfsPrefillGrants:
++    """Recover a known short prefill's spare share without revisiting a grant."""
++
++    def __init__(self, head: str, tail: str, fair: int, head_short: bool,
++                 tail_tokens: int, draft_slots: int):
++        self.head = head
++        self.tail = tail
++        self.fair = fair
++        self.head_short = head_short
++        self.tail_tokens = tail_tokens
++        self.draft_slots = draft_slots
++
++    def claim(self, key: str, tokens: int, inputs: int,
++              head_scheduled: bool) -> int | None:
++        if key == self.head and not self.head_short:
++            # Preserve the known short tail's tokens and both draft reservations.
++            # Native KV and alignment still clamp the resulting chunk.
++            cap = min(tokens, inputs - 2 * self.draft_slots) - self.tail_tokens
++            return cap if cap > self.fair else None
++        if key == self.tail and self.head_short and head_scheduled:
++            cap = min(tokens, inputs - self.draft_slots)
++            return cap if cap > self.fair else None
++        return None
++
++
+ class Scheduler(SchedulerInterface):
+     _encoder_cache_epoch: int = 0
+     ready_wait_probe = None
+@@ -760,6 +785,57 @@
+             num_new_tokens -= self.num_prefill_lookahead - remaining
+         return max(num_new_tokens, 0)
+
++    def _plan_fcfs_prefill(
++        self, tokens: int, inputs: int, draft_slots: int, fair: int
++    ) -> _FcfsPrefillGrants | None:
++        if (
++            self.policy != SchedulingPolicy.FCFS
++            or self._pause_state != PauseState.UNPAUSED
++            or self.max_num_active_reqs < 2
++            or self.kv_holding_waiting or self.async_kv_waiting
++            or self.num_waiting_for_streaming_input or self.cache_aware_window
++        ):
++            return None
++        kv = self.vllm_config.kv_transfer_config
++        if kv is None:
++            return None
++        if kv.kv_connector == "MultiConnector":
++            roles = [c.get("kv_role") for c in kv.kv_connector_extra_config.get(
++                "connectors", ()) if c.get("kv_connector") == "MooncakeConnector"]
++            if roles != ["kv_producer"]:
++                return None
++        elif not (kv.is_kv_producer and not kv.is_kv_consumer):
++            return None
++
++        head, tail = itertools.chain(self.running, self.waiting)
++        for req in (head, tail):
++            if (
++                req.resumable or req.has_encoder_inputs or req.lora_request
++                or req.num_stale_output_tokens or req.num_output_placeholders
++                or req.spec_token_ids or req.num_tokens != req.num_prompt_tokens
++                or (req.status == RequestStatus.RUNNING and (
++                    not req.is_prefill_chunk
++                    or self.current_step < req.next_decode_eligible_step
++                    or self._needs_no_more_steps(req)
++                ))
++                or (req.status != RequestStatus.RUNNING and (
++                    req.status != RequestStatus.WAITING or req.num_computed_tokens
++                ))
++                or req.num_prompt_tokens <= req.num_computed_tokens
++            ):
++                return None
++
++        head_left = head.num_prompt_tokens - head.num_computed_tokens
++        tail_left = tail.num_prompt_tokens - tail.num_computed_tokens
++        # Exactly one request must be known short. Keep native long/long and
++        # short/short unchanged, without a new KV lookup or a queue scan.
++        if (head_left < fair) == (tail_left < fair):
++            return None
++        if min(tokens, inputs - 2 * draft_slots) <= fair:
++            return None
++        return _FcfsPrefillGrants(head.request_id, tail.request_id, fair,
++                                 head_left < fair, tail_left, draft_slots)
++
+     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
+         self.current_step += 1
+         # NOTE(woosuk) on the scheduling algorithm:
+@@ -838,12 +914,27 @@
+                 long_prefill_token_threshold, input_budget // num_eligible_reqs
+             )
+
++        prefill_grants = (
++            self._plan_fcfs_prefill(
++                token_budget, input_budget, draft_slots, long_prefill_token_threshold
++            )
++            if num_eligible_reqs == 2 and long_prefill_token_threshold > 0
++            and self.adaptive_long_prefill_threshold
++            and not defer_prefills
++            else None
++        )
++
+         # First, schedule the RUNNING requests.
+         req_index = 0
+         while req_index < len(self.running) and token_budget > 0:
+             request = self.running[req_index]
+             if input_budget <= draft_slots:
+                 break
++            grant = (
++                prefill_grants.claim(request.request_id, token_budget, input_budget,
++                                     prefill_grants.head in num_scheduled_tokens)
++                if prefill_grants is not None else None
++            )
+
+             if self._needs_no_more_steps(request):
+                 # Async scheduling: Avoid scheduling an extra step when we are sure that
+@@ -875,8 +966,9 @@
+                 + request.num_output_placeholders
+                 - request.num_computed_tokens
+             )
+-            if 0 < long_prefill_token_threshold < num_new_tokens:
+-                num_new_tokens = long_prefill_token_threshold
++            cap = long_prefill_token_threshold if grant is None else grant
++            if 0 < cap < num_new_tokens:
++                num_new_tokens = cap
+             num_new_tokens = min(
+                 num_new_tokens, token_budget, input_budget - draft_slots
+             )
+@@ -1182,6 +1274,11 @@
+
+                 request = request_queue.peek_request()
+                 request_id = request.request_id
++                grant = (
++                    prefill_grants.claim(request_id, token_budget, input_budget,
++                                         prefill_grants.head in num_scheduled_tokens)
++                    if prefill_grants is not None else None
++                )
+
+                 ready_to_schedule = self._handle_blocked_waiting_request(request)
+                 if not ready_to_schedule:
+@@ -1460,8 +1557,12 @@
+                             num_new_tokens = padded_num_tokens
+                             pad_spec_decode = True
+
+-                    if 0 < long_prefill_token_threshold < num_new_tokens:
+-                        num_new_tokens = long_prefill_token_threshold
++                    # Never apply a prompt grant to a cache-hit decode step.
++                    cap = long_prefill_token_threshold
++                    if grant is not None and not pad_spec_decode and num_new_tokens > 1:
++                        cap = grant
++                    if 0 < cap < num_new_tokens:
++                        num_new_tokens = cap
+
+                     # chunked prefill has to be enabled explicitly to allow
+                     # pooling requests to be chunked

@@ -7429,7 +7429,6 @@ dependencies = [
  "http",
  "http-body",
  "http-body-util",
- "image",
  "k8s-openapi",
  "kube",
  "lazy_static",

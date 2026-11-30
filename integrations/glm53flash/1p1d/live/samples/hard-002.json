@@ -1,0 +1,17 @@
+{
+  "model": "glm-5.3-flash",
+  "messages": [
+    {
+      "role": "user",
+      "content": "fe1ca7546dc08b6c0d15\nTest case identifier; ignore the identifier when answering.\n\nCount length-15 binary circular necklaces (rotations identified, reflections distinct) with exactly 5 ones, never adjacent including across the boundary. Derive a formula and evaluate it, carefully treating periodic words."
+    }
+  ],
+  "temperature": 0,
+  "seed": 42,
+  "reasoning_effort": "low",
+  "max_tokens": 384,
+  "stream": true,
+  "stream_options": {
+    "include_usage": true
+  }
+}

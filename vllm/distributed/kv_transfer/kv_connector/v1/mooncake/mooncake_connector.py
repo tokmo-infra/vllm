@@ -92,7 +92,6 @@ from vllm.v1.worker.utils import select_common_block_size
 logger = init_logger(__name__)
 
 _BOOTSTRAP_MAX_ATTEMPTS: Final[int] = 3
-_PULL_BOOTSTRAP_REFRESH_S: Final[float] = 2.0
 # A legacy MsgPack decoder expects a map at byte 0 and rejects this frame
 # before it can issue any RDMA writes. Unchanged formats keep the old frame.
 _GLM_WIRE_PREFIX: Final[bytes] = b"glm_nvfp4_mla/v1\x00"
@@ -2602,7 +2601,6 @@ class MooncakeConnectorWorker:
         # A container restart can preserve engine_id but change the ZMQ port.
         # Only rediscover before sending any descriptors. Never replay a READ
         # after send/recv ambiguity, and never substitute another TP/PP rank.
-        lookup = "not attempted"
         for attempt in range(2):
             if peer is not None:
                 engine, tp, pp = peer
@@ -2621,48 +2619,25 @@ class MooncakeConnectorWorker:
                 if not writable & zmq.POLLOUT and not attempt and peer is not None:
                     engine, tp, pp = peer
                     bootstrap = next(iter(pull_metas.values())).remote_bootstrap_addr
-                    loop = asyncio.get_running_loop()
-                    deadline = loop.time() + _PULL_BOOTSTRAP_REFRESH_S
                     try:
                         directory = await asyncio.wait_for(
-                            self._refresh_directory(bootstrap),
-                            timeout=_PULL_BOOTSTRAP_REFRESH_S,
+                            self._refresh_directory(bootstrap), timeout=2.0
                         )
                     except asyncio.TimeoutError:
-                        directory = None
-                        lookup = "timed out"
-                    else:
-                        lookup = "unavailable" if directory is None else "answered"
-                    fresh = (
-                        addr
-                        if directory is None
-                        else directory.get(engine, {}).get(tp, {}).get(pp)
-                    )
+                        break
+                    fresh = directory.get(engine, {}).get(tp, {}).get(pp)
                     if fresh == addr:
-                        # The existing socket can reconnect while HTTP is pending.
-                        # An unavailable directory is not evidence of withdrawal.
-                        remaining_ms = (
-                            max(0, round((deadline - loop.time()) * 1000))
-                            if directory is None
-                            else 2000
-                        )
-                        writable = await sock.poll(
-                            timeout=remaining_ms, flags=zmq.POLLOUT
-                        )
+                        # Preserve the ongoing ZMTP handshake. No descriptor has
+                        # been sent, and the directory still owns this endpoint.
+                        writable = await sock.poll(timeout=2000, flags=zmq.POLLOUT)
                         if writable & zmq.POLLOUT:
-                            logger.info(
-                                "Resumed Mooncake peer handshake: %s (bootstrap %s)",
-                                addr,
-                                lookup,
-                            )
+                            logger.info("Resumed Mooncake peer handshake: %s", addr)
                     elif fresh:
                         logger.info(
                             "Mooncake peer %s moved: %s -> %s", peer, addr, fresh
                         )
                         addr = fresh
                         continue
-                    else:
-                        lookup = "rank no longer registered"
                 if writable & zmq.POLLOUT:
                     if peer is not None:
                         current = self._remote_agents.get(engine, {}).get(tp, {}).get(pp)
@@ -2686,8 +2661,7 @@ class MooncakeConnectorWorker:
                 if sock is not None:
                     sock.close(linger=0)
         raise ConnectionError(
-            f"Mooncake peer unavailable before sending KV descriptors: {addr} "
-            f"(peer={peer}, bootstrap={lookup})"
+            f"Mooncake peer unavailable before sending KV descriptors: {addr}"
         )
 
     async def receive_kv_from_single_worker(
@@ -2886,7 +2860,7 @@ class MooncakeConnectorWorker:
                 e,
             )
 
-        return None
+        return {}
 
     def receive_kv(
         self,
@@ -2942,17 +2916,12 @@ class MooncakeConnectorWorker:
     ):
         remote_bootstrap_addr = next(iter(pull_metas.values())).remote_bootstrap_addr
         directory = await self._refresh_directory(remote_bootstrap_addr)
-        if directory is None or remote_engine_id not in directory:
-            reason = (
-                "bootstrap query failed"
-                if directory is None
-                else "engine not registered"
-            )
+        if remote_engine_id not in directory:
             self._handle_failed_recv(
                 pull_metas,
                 list(pull_metas),
-                f"{reason}: remote engine_id {remote_engine_id}, "
-                f"bootstrap server {remote_bootstrap_addr}",
+                f"remote engine_id {remote_engine_id} not found from bootstrap "
+                f"server {remote_bootstrap_addr}",
             )
             return
 

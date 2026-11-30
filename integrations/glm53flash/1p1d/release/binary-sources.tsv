@@ -1,0 +1,4 @@
+artifact	source	verification
+flashkda-stock.so	a6673f40e7a3 layer 63: opt/glm-r6/d/vllm/_flashkda_C.abi3.so; P site-packages path is a hardlink in the same layer	Raw layer member and live P0/P1/D0 hashes match binaries.tsv
+vllm-rs	a6673f40e7a3 layer 68 (identical layer at 67): usr/local/bin/vllm-rs; p6kd-85 Rust build receipt 2026-11-30T00:38:26Z	Raw layer member, build receipt and live P0/P1/D0 hashes match binaries.tsv; ELF build ID 529a7cddc9626330028aa3d47781144398ac4572
+rust/	rust-final-src.tgz SHA-256 4acb7a9415523d83afc960b92824285f390d71600c94a11fa4c67e0cb889e9fd; 596 files match rust-r12-source.sha256 at 57cddaab	Rust/Cargo 1.95.0, CMake 4.4.5, protoc 30.2, glibc 2.35; cargo build --release --frozen -j 10 -p vllm-cmd --bin vllm-rs used a private prewarmed target; clean rebuild not verified

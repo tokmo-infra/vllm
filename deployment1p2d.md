@@ -75,7 +75,7 @@ docker save local/glm53flash-nvfp4kv:compat-api-v7-20261124 \
 zstd -dc glm53flash-1p2d-images.tar.zst | sudo docker load
 ~~~
 
-单张内联图片默认上限为 4 MiB（4,194,304 字节，按 Base64 解码后的图片大小计算）。超限 JPEG/PNG 在选路前压缩到上限内，P/D 使用同一份字节；无法压到上限或超限格式不受支持时返回 HTTP 400。上限可通过 `VLLM_ROUTER_GLM_INLINE_IMAGE_MAX_BYTES` 调整。纯文本、外链和上限内的图片原样转发。外链由 vLLM 按后端网络和媒体域名配置获取。Chat 的视频块使用 `video_url`，Responses 使用 `input_video`，Messages 及其 token 计数接口使用 `video`。内联视频由 Router 在选路前处理一次；P 和 D 收到相同内容。远端 URL 由引擎按媒体访问策略读取。当前模型每个 prompt 最多一段视频；验收的是画面输入，转码输出不含音轨。
+内联图片压缩和视频预处理由上游 Shim 负责。Router 原样转发媒体块；P/D 收到相同内容。vLLM 保留输入解析、标准媒体解码与模型张量处理。
 
 ## 启动服务
 
@@ -449,7 +449,7 @@ docker run -d --pull=never --name "$SERVICE_PREFIX-router" \
   --log-driver local --log-opt max-size=128m --log-opt max-file=5 \
   -e OPENAI_API_KEY="$INTERNAL_API_KEY" -e NVIDIA_VISIBLE_DEVICES=void \
   -e NO_PROXY='*' -e no_proxy='*' \
-  -e API_KEY_VALIDATION_URLS="${ROUTER_CLIENT_VALIDATION_URLS:-}" -e VLLM_ROUTER_GLM_INLINE_IMAGE_MAX_BYTES \
+  -e API_KEY_VALIDATION_URLS="${ROUTER_CLIENT_VALIDATION_URLS:-}" \
   -e VLLM_ROUTER_PD_REUSE_PROMPT_IDS=1 \
   -e VLLM_ROUTER_PD_PREFILL_FORCE_LENGTH_CAP=1 \
   --entrypoint /usr/local/bin/vllm-router "$ROUTER_IMAGE" \

@@ -1,49 +1,57 @@
-# GLM-5.3-Flash NVFP4 · 85/86 1P1D
+# GLM-5.3-Flash NVFP4 · 85/86 现役部署（2026-11-30）
 
-85 运行两套 DEP4 Prefill 和 Router，86 运行一套 DEP8 Decode 和 Mooncake Master；两台各运行一个 Store。82/83 的 MTP3 部署保持原配置。访问入口：`http://11.1.0.85:28300/v1`，模型名 `glm-5.3-flash`。
+85 运行两组 TP1/DEP4 Prefill 和 Router，86 运行一组 TP1/DEP8 Decode 和 Mooncake Master，两台各一个 Store。三个引擎均为 Python 前端，每实例 3 个 API worker。DFlash2 固定 K5，主 KV 为 NVFP4、草稿 KV 为 FP8；P 使用默认包，D 使用 /opt/glm-r6/d。引擎镜像 a6673f40e7a3 的标签含历史名称 rust；完整固定版本见 [镜像清单](release/deployed-images.tsv)。
 
-## 镜像与配置
+| 节点 / GPU | HTTP / bootstrap / DP RPC | seq / batch tokens / Graph 上限 |
+| --- | --- | --- |
+| 85 P0 / 0–3 | 28483 / 29083 / 29550 | 24 / 2048 / 144 |
+| 85 P1 / 4–7 | 28493 / 29093 / 29650 | 24 / 2048 / 144 |
+| 86 D0 / 0–7 | 28483 / 29083 / 29550 | 32 / 1024 / 192 |
 
-85/86 当前运行 C160 对照镜像 `local/glm53-r6:kv-rust-1130-anchor2`（`a6673f40e7a3`），仅将前端切换为 Python 三 worker，DFlash2、端口和 Mooncake 配置沿用原值。下方源码发布镜像是独立制品，重建后按新镜像 ID 验收。
+Router 的 P 策略为 cache_aware，D 为 round_robin，禁用请求重试。运行实例已核对以下四项：每 2 秒检查，单次超时 1 秒，连续失败 2 次摘除，连续成功 5 次恢复。
 
-P0、P1、D0 共用 `local/glm53-r6:peer-recovery-rust-1130`，ID `sha256:1eeb92c9ef57918180a9eb3d84e77717b80d1527d9f15923cacf7cf9aca1d6f8`。P 使用默认 Python 包，D 使用镜像内 `/opt/glm-r6/d` 角色包。配套 Router 为 `router:glm53flash-api-v7-20261124`（`b697e5b05494`），Mooncake 为 `local/glm53flash-mooncake:source-71973589`（`5c2b06f3d23f`）。[导入与构建](release/README.md)。
+~~~bash
+--health-check-interval-secs 2 --health-check-timeout-secs 1 --health-failure-threshold 2 --health-success-threshold 5
+~~~
 
-| 节点 / 实例 | GPU / DEP | HTTP / KV bootstrap / DP RPC | seq / batch tokens / Graph 上限 |
-| --- | --- | --- | --- |
-| 85 / P0 | 0–3 / 4 | 28483 / 29083 / 29550 | 24 / 2048 / 144 |
-| 85 / P1 | 4–7 / 4 | 28493 / 29093 / 29650 | 24 / 2048 / 144 |
-| 86 / D0 | 0–7 / 8 | 28483 / 29083 / 29550 | 32 / 1024 / 192 |
+## 空机恢复
 
-- **Python 前端**：默认每个 vLLM 实例 3 个 API worker，共用一个监听端口。Chat Completions、Responses、Messages 经 Router 访问；Responses 续聊传完整历史。可设 `RUST_FRONTEND=1` 使用 Rust 单 worker。
-- **DFlash2**：脚本指定 `method=dflash`、步长 5、草稿 KV FP8；主模型 KV NVFP4。保留 TP1 + EP、V2 runner、异步和 CUDA Graph。P 使用引擎默认图模式，D 使用 `FULL_DECODE_ONLY`；图上限为 seq × (step + 1)。FlashInfer 使用启动自动调优结果。
-- **KV**：紧凑草稿 KV、P 侧共享前缀检查点、异步 lookup、有界 GPU 保存（默认 96 块）、失效检查点清理由脚本启用。P→D 使用 Mooncake RDMA，Router 的 P 策略是缓存亲和，D 策略是 DP 轮询。Mooncake 对端恢复在描述符发送前有界等待，发送后沿用原失败路径，不重放。
-- **业务缓存**：每台分词共享池 16 GiB，每 API 进程 L1 128 MiB。Mooncake L2：85 为 650 GiB、86 为 750 GiB；高水位 95%。两台 L3 各 2 TB，LRU，路径 `/data/l3/<SERVICE_PREFIX>`。
-- **编译缓存**：`/var/cache/glm53-c32-1126/peerfix-r6/compile/{p0,p1,d0}` 挂到 `/root/.cache`，各自的 `tilelang` 子目录另挂 `/root/.tilelang`。首次成功启动后保留，后续同配置复用；组间只清理业务缓存。
+以下从源码树 integrations/glm53flash/1p1d 执行。完整源码 ZIP 解压后在 vllm/ 下。两台的 Linux amd64、RTX 6000D ×8、驱动、Docker classic overlay2、NVIDIA Container Toolkit、RDMA、接口、GID 与端口均须匹配 [现场参数](live/infra/deploy.env)。/data 为独立挂载，L2 在 85/86 为 650/750 GiB，L3 每台 2 TB，冷部署另需预留 200 GiB。准备 tokmo-bench 组和系统工具。
 
-## 启动顺序
+1. 在两台按 [镜像恢复说明](release/README.md) 导入引擎及其基底；85 还需 Router、Mooncake，86 还需 Mooncake。源码 ZIP 不含镜像层，交付时同时复制 release-artifacts/、infra-images/ 及相邻的公共基底目录。
+2. 准备现场版本的主模型和草稿模型。由管理员在两台安全安装相同的 64 位十六进制引擎密钥（路径见 live/infra/deploy.env 的 INTERNAL_API_KEY_FILE，root:root，0600）。权重与密钥独立交付。
+3. 在空闲主机以 root 执行如下步骤。init-host 安装 NUMA 包装、tokenizer epoch、编译缓存目录以及原版引擎启动包；validate 从当前镜像生成新的 GPU 和 PD 配置回执。不应拷贝历史回执。
 
-两台导入同一引擎镜像，并各自导入所需配套镜像。把 `launch.sh`、`deploy.env`、`numa_wrapper.sh` 放在同一目录；用 `deploy.env` 覆盖地址、端口、镜像。两台准备内容相同的 `engine.key`（root:root，0600）；此 key 仅供 Router 访问引擎。检查 `/data` 独立挂载、L3 空间、GPU、网卡和端口。默认网卡 `ens86np0`、GID 3，P0 为 `mlx5_2,mlx5_3`，P1 为 `mlx5_4,mlx5_5`，D 使用四张 HCA。
+~~~bash
+# 两台分别设置：85 用 p，86 用 d1
+export NODE_ROLE=p
+p=$PWD
+(cd /data/models/GLM-5.3-Flash-NVFP4 && sha256sum --strict -c "$p/live/weights/model.sha256")
+(cd /data/models/GLM-5.3-Flash-DFlash2 && sha256sum --strict -c "$p/live/weights/draft.sha256")
+bash launch.sh dry-run
+bash launch.sh init-host
+bash launch.sh validate
+~~~
 
-```bash
-# 86：Master（RPC 61741，metadata 61742，metrics 61743）
+两侧验证通过后按顺序启动：
+
+~~~bash
+# 86
 NODE_ROLE=d1 bash launch.sh master
-# 85 / 86：启动引擎，可并行
-NODE_ROLE=p  bash launch.sh models    # 85
-NODE_ROLE=d1 bash launch.sh models    # 86
-NODE_ROLE=p  bash launch.sh wait      # 85，等待三个引擎
-# 引擎就绪后挂载 Store（RPC 61744，health 61745）
-NODE_ROLE=p  bash launch.sh store     # 85
-NODE_ROLE=d1 bash launch.sh store     # 86
-NODE_ROLE=p  bash launch.sh router    # 85，API 28300，metrics 28301
-```
+# Master 就绪后，两台各启动 Store，再启动引擎
+bash launch.sh store
+bash launch.sh models
+# 两个 Store 及三个引擎均已就绪，在 85 执行
+NODE_ROLE=p bash launch.sh router
+~~~
 
-`NODE_ROLE=p bash launch.sh dry-run` 或 `NODE_ROLE=d1 bash launch.sh dry-run` 可查看展开命令。客户端示例不带引擎 key：
+## 验收与客户端
 
-```bash
+入口 http://11.1.0.85:28300/v1，模型名 glm-5.3-flash。工作站可使用 SSH 本地转发到 127.0.0.1:28300；dsh 的协议为 openai-completions，ZCode 为 openai-chat-completions。使用客户端凭据，推理强度选 low。
+
+~~~bash
 curl -fsS http://11.1.0.85:28300/readiness
-curl -fsS http://11.1.0.85:28300/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"glm-5.3-flash","messages":[{"role":"user","content":"用一句话解释月食。"}],"max_tokens":128}'
-```
+curl -fsSN http://11.1.0.85:28300/v1/chat/completions -H "Authorization: Bearer $CLIENT_API_KEY" -H 'Content-Type: application/json' --data-binary @live/samples/pelican-svg.json
+~~~
 
-换 P/D 容器后核对业务 IP、端口和镜像 ID；若引擎 UUID 变更，排空后刷新 Router 注册，再验证真实 P→D。Store/Master 恢复后核对两侧注册、容量和前缀读写。压测前按环境流程排空并清理本任务 GPU/L2/L3 业务缓存，保留编译缓存。C160 为 240 用户、240 样本、思考 max、输出上限 4096，统计 55% 后至自然欠载的完整分钟。
+验证 P/D 均为 8/8，流式请求有内容及 [DONE]。[单并发请求](live/samples/) 中 SVG 和短推理使用 temperature=0、seed=42、reasoning_effort=low，输出上限 1536 / 384。首 token 后的速度按 (completion_tokens−1)/(最后内容事件时间−首个推理或正文事件时间) 计算。历史为 133.0 / 103.8 tok/s，同配置复测为 135.8 / 75.9；这些是观测值，不是验收阈值。新 Router 策略未做故障注入或 C160 压测。

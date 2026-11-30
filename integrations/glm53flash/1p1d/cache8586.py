@@ -18,7 +18,7 @@ ROUTER = 'http://11.1.0.85:28300'
 STORES = ('http://11.1.0.85:61745/health', 'http://11.1.0.86:61745/health')
 ZERO = ('master_key_count','master_allocated_bytes','master_allocated_file_size_bytes')
 HTTP = build_opener(ProxyHandler({}))
-KEY = (ROOT / 'engine.key').read_text().strip()
+KEY = Path('/etc/glm53-sp-pd-8586/glm53-sp-pd-8586-qs1kqc2-tesla-wide-candidate.engine.key').read_text().strip()
 
 
 def get(url, *, auth=False, reset_key=None, method='GET', body=None, timeout=8):

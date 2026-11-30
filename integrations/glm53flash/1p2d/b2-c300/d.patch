@@ -1,0 +1,19 @@
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
+@@ -4018,9 +4018,15 @@
+     )
+
+
++_PULL_MONITOR_IDS = itertools.count(1)
++
++
+ @contextlib.contextmanager
+ def _lost_peer_monitor(sock: zmq.asyncio.Socket):
+-    monitor = sock.get_monitor_socket(_PULL_LOST_EVENTS)
++    # PyZMQ's default inproc name uses the socket FD. A later monitor can
++    # collide with an endpoint whose asynchronous teardown is not finished.
++    endpoint = f"inproc://vllm-mooncake-pull-monitor-{next(_PULL_MONITOR_IDS)}"
++    monitor = sock.get_monitor_socket(_PULL_LOST_EVENTS, addr=endpoint)
+     try:
+         yield monitor
+     finally:

@@ -302,7 +302,7 @@ if [ "$NODE_IP" = "$ROUTER_IP" ]; then
     --log-driver local --log-opt max-size=128m --log-opt max-file=5 \
     -e OPENAI_API_KEY="$API_KEY" -e NVIDIA_VISIBLE_DEVICES=void \
     -e NO_PROXY='*' -e no_proxy='*' \
-    -e API_KEY_VALIDATION_URLS="${ROUTER_CLIENT_VALIDATION_URLS:-}" -e VLLM_ROUTER_GLM_INLINE_IMAGE_MAX_BYTES \
+    -e API_KEY_VALIDATION_URLS="${ROUTER_CLIENT_VALIDATION_URLS:-}" \
     -e VLLM_ROUTER_PD_REUSE_PROMPT_IDS=1 \
     -e VLLM_ROUTER_PD_PREFILL_FORCE_LENGTH_CAP=1 \
     --entrypoint /usr/local/bin/vllm-router "$ROUTER_IMAGE" \

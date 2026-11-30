@@ -2,9 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CPU video bridge tests. Set GLM_VIDEO_MODEL_DIR to use offline metadata."""
 
+import json
 import os
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from threading import Thread
 
 import cv2
@@ -94,6 +96,36 @@ def messages(protocol, part):
         else AnthropicMessagesRequest(model="glm", max_tokens=4, messages=rows)
     )
     return AnthropicServingMessages.to_chat_completion_request(req).messages
+
+
+
+def test_shim_mp4_wire_is_accepted_by_python_protocols():
+    fixture = (
+        Path(__file__).resolve().parents[3]
+        / "integrations/glm53flash/1p2d/router/tests/glm_shim_mp4_wire.json"
+    )
+    bodies = json.loads(fixture.read_text())
+    for endpoint, body in bodies.items():
+        if endpoint == "/v1/chat/completions":
+            rows = ChatCompletionRequest.model_validate(body).messages
+        elif endpoint == "/v1/responses":
+            rows = construct_input_messages(
+                request_input=ResponsesRequest.model_validate(body).input
+            )
+        else:
+            parser = (
+                AnthropicCountTokensRequest
+                if endpoint.endswith("/count_tokens")
+                else AnthropicMessagesRequest
+            )
+            parsed = parser.model_validate(body)
+            rows = AnthropicServingMessages.to_chat_completion_request(parsed).messages
+        part = rows[0]["content"][1]
+        assert part["type"] == "video_url"
+        media = part["video_url"]["url"]
+        prefix, payload = media.split(",", 1)
+        assert prefix == "data:video/mp4;base64"
+        assert base64.b64decode(payload, validate=True)[4:8] == b"ftyp"
 
 
 def block(protocol, url):

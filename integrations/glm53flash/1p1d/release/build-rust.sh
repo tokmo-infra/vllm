@@ -23,6 +23,8 @@ unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS VLLM_RS_BUILD_VERSION CARGO_BUILD_TARGET
 mkdir -p -- "$root/out"
 mkdir -- "$CARGO_TARGET_DIR"
 cd -- "$root/rust"
-cargo build --release --offline --locked --package vllm-cmd --bin vllm-rs
+# The live build used the same locked inputs with a prewarmed private target.
+# A clean build must pass the exact binary hash below before it can be used.
+cargo build --release --frozen -j 10 --package vllm-cmd --bin vllm-rs
 cd -- "$CARGO_TARGET_DIR/release"
-printf '%s  vllm-rs\n' 3beeb300624cbd5290a5832e4fa298067f5170a7acebe4396ddfd14333a89dd1 | sha256sum -c -
+printf '%s  vllm-rs\n' 0f4f79cfde3d57dd5319a69724a4d07622c9b1636e35b676bdf216e896f7a709 | sha256sum -c -
