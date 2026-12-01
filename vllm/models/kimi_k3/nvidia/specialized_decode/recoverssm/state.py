@@ -13,7 +13,7 @@ objects, without changing their classes:
   `fp32_deferred` commit context, and each step's `recoverssm_deferred`."""
 
 from types import MethodType
-from typing import Any
+from typing import Any, cast
 
 import torch
 from einops import rearrange
@@ -24,7 +24,7 @@ from vllm.models.kimi_k3.nvidia.kda_metadata import KimiK3KDAMetadataBuilder
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.worker.gpu.model_states.recoverssm import RecoverSSMState
-from vllm.v1.worker.utils import AttentionGroup
+from vllm.v1.worker.utils import AttentionGroup, groups_with_metadata_builders
 
 from .context import (
     FP32_DEFERRED,
@@ -80,7 +80,7 @@ class DeferredRecoverSSMState(RecoverSSMState):
         Only ubatch 0's builders: the hybrid state does not support DBO."""
         self._record_rows_step += 1
         for group_list in attn_groups:
-            for group in group_list:
+            for group in groups_with_metadata_builders(group_list):
                 builder = group.get_metadata_builder(0)
                 if not isinstance(builder, KimiK3KDAMetadataBuilder):
                     continue
@@ -89,7 +89,7 @@ class DeferredRecoverSSMState(RecoverSSMState):
                 if getattr(builder, "recoverssm_pending", None) is not self.pending:
                     install_builder(builder, self.pending)
                 builder.recoverssm_request_slots = idx_mapping
-                builder._record_rows_step = self._record_rows_step
+                cast(Any, builder)._record_rows_step = self._record_rows_step
 
 
 def install_model_state(state: Any) -> None:
@@ -187,7 +187,7 @@ def install_builder(builder: KimiK3KDAMetadataBuilder, pending: torch.Tensor) ->
                 None,  # (step id, slots id, live, fill end) last staged
             ]
         builder.recoverssm_record_rows = _SHARED_RECORD_ROWS[key][0]
-        builder._record_rows_shared = _SHARED_RECORD_ROWS[key]
+        cast(Any, builder)._record_rows_shared = _SHARED_RECORD_ROWS[key]
     else:
         builder.recoverssm_record_rows = torch.full(
             (max_num_reqs,), -1, dtype=torch.int32, device=builder.device
@@ -292,7 +292,12 @@ def _build_deferred(
             live,
             max(m.num_reqs, num_spec_decodes),
         )
-    if stage_key is not None and stage_key[0] is not None and shared[1] == stage_key:
+    if (
+        shared is not None
+        and stage_key is not None
+        and stage_key[0] is not None
+        and shared[1] == stage_key
+    ):
         live = stage_key[2]  # this step's earlier builder staged the same rows
     else:
         live = 0
