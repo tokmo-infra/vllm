@@ -148,6 +148,15 @@ class WorkerBase:
         """Basic health check (override for device-specific checks)."""
         return
 
+    def next_kv_transfer_poll_time(self) -> float | None:
+        """When `poll_kv_transfers()` is next due between RPCs
+        (`time.monotonic()`), or None if it isn't needed."""
+        return None
+
+    def poll_kv_transfers(self) -> None:
+        """Collect finished KV transfers for the next model output."""
+        return
+
     def synchronize_device(self) -> None:
         """Block until in-flight device work completes; backends outside
         `torch.accelerator` must override with their own wait."""
