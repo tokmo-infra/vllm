@@ -3768,7 +3768,9 @@ async def test_sender_listener_does_not_hol_block_ready_pulls(monkeypatch):
                 )
             ]
 
-            with patch.object(producer, "_send_blocks", return_value=None) as mock_send:
+            with patch.object(
+                producer.engine, "batch_transfer_sync_write", return_value=0
+            ) as mock_send:
                 # Saturate more than 2 * num_workers with unready pulls.
                 for i in range(6):
                     dealer = ctx.socket(zmq.DEALER)
