@@ -18,6 +18,8 @@ import torch
 import torch.distributed._symmetric_memory as symm_mem
 from cutlass.cute.runtime import make_fake_stream
 
+import vllm.envs as envs
+
 from ....specialized_decode.symm import multicast_rendezvous, peer_rendezvous
 from ..common.host import dynamic_fake, dynamic_view, fake, stream, to_cute
 from ..common.policy import batch_table
@@ -65,11 +67,28 @@ def twoshot_batches(tp):
     return {batch for batch, on in table.items() if on}
 
 
+# VLLM_KIMI_K3_LOW_LATENCY_DECODE=1: TP8 verify batches of 17-24 rows take the
+# tcgen05 engine, as 25-40 rows do. Not bit-identical to the grouped mma.sync engine
+# (another order of the K partial sums). Opt-in; default off.
+OPU17 = envs.VLLM_KIMI_K3_LOW_LATENCY_DECODE
+
+
+# VLLM_KIMI_K3_LOW_LATENCY_DECODE=1: TP8 consumers of 33-36 rows (seven requests at k
+# = 4) poll with four groups, summing every rank in rank order as one group does (the
+# same bits); measured faster in A/B (layer chain microbenchmark: input projection ->
+# core -> o-projection and all-reduce) at 35 rows, slower at 40. Default off.
+G4 = {8: "33-36:1"} if envs.VLLM_KIMI_K3_LOW_LATENCY_DECODE else {}
+
+
+def ordered_groups(batch, tp):
+    return bool(batch_table(G4.get(tp, "")).get(batch, 0))
+
+
 def engine(batch, tp):
     """Producer engine above B8 (GB300): grouped mma.sync for TP8 up to B24, else
     tcgen05. TP8 verify steps at k = 4, decode-step A/B at 131K context, per token:
     mma.sync -2.3% at 20 rows (four requests), +2.1% at 25-30 rows."""
-    default = "mma" if tp == 8 and batch <= 24 else "umma"
+    default = "mma" if tp == 8 and batch <= (16 if OPU17 else 24) else "umma"
     return default
 
 
@@ -120,8 +139,9 @@ def compile_oproj(
         eps,
     )
     if kind == "consumer":  # B64: one 128-thread group per CTA polls every rank
-        options = dict(has_delta=has_delta)
-        groups = 4 if batch <= 32 and not twoshot else 1
+        ordered = not twoshot and ordered_groups(batch, tp)
+        options = dict(has_delta=has_delta, ordered=ordered)
+        groups = 4 if (batch <= 32 and not twoshot) or ordered else 1
         kernel = OprojConsumer(nb, groups=groups, twoshot=twoshot, **options)
         extra = (recv, mc, slot) if twoshot else ()
         return cute.compile(kernel, box, *rows, *extra, make_fake_stream())

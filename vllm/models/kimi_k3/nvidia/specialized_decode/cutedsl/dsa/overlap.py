@@ -22,6 +22,8 @@ import cutlass.cute as cute
 import torch
 from cutlass import Float32
 
+import vllm.envs as envs
+
 from ..common.policy import batch_table
 from ..common.primitives import (
     alloc,
@@ -108,6 +110,11 @@ WIDE_MODES = ("serial", "fork")
 # DCP8 entries (TP8 + DCP8, DSpark k = 4, 1-3 requests = 5-15 rows): set by a
 # decode-step A/B there.
 QUERY_AFTER_FRONT = {16: "6-8:1", 8: "5-15:1"}
+# VLLM_KIMI_K3_LOW_LATENCY_DECODE=1: DCP8 verify batches of 16-20 rows (four
+# requests at k = 4) also fork their MlaQuery after IndexFront. Only the launch order
+# changes, not what any kernel computes. Opt-in; default off.
+if envs.VLLM_KIMI_K3_LOW_LATENCY_DECODE:
+    QUERY_AFTER_FRONT[8] = "5-20:1"
 
 
 def query_after_front(batch, dcp):
