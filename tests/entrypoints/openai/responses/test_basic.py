@@ -35,6 +35,41 @@ async def test_instructions(client: openai.AsyncOpenAI):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("typed_content", [False, True])
+async def test_developer_instruction(client: openai.AsyncOpenAI, stream, typed_content):
+    """Developer instructions work with both input formats and response modes."""
+    instruction = "Reply with exactly DEVELOPER_OK."
+    content = (
+        [{"type": "input_text", "text": instruction}] if typed_content else instruction
+    )
+    response = await client.responses.create(
+        model=(await client.models.list()).data[0].id,
+        input=[
+            {"role": "developer", "content": content},
+            {"role": "user", "content": "Hello."},
+        ],
+        stream=stream,
+        extra_body={"seed": 0},
+        max_output_tokens=512,
+    )
+    if stream:
+        events = [event async for event in response]
+        assert events[-1].type == "response.completed"
+        response = events[-1].response
+        assert (
+            "".join(
+                event.delta
+                for event in events
+                if event.type == "response.output_text.delta"
+            )
+            == response.output_text
+        )
+    assert response.status == "completed"
+    assert response.output_text.strip() == "DEVELOPER_OK"
+
+
+@pytest.mark.asyncio
 async def test_chat(client: openai.AsyncOpenAI):
     response = await client.responses.create(
         input=[

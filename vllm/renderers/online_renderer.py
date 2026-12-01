@@ -393,9 +393,20 @@ class OnlineRenderer:
             ),
         )
         chat_template_kwargs = self.effective_chat_template_kwargs(request)
+        # K31 encodes developer instructions as system messages. Keep the
+        # original roles in Responses history, where system messages are filtered.
+        render_messages = [
+            {**message, "role": "system"}
+            if (
+                message["role"] == "developer"
+                and self.model_config.hf_config.model_type == "kimi_k31"
+            )
+            else message
+            for message in messages
+        ]
         _, engine_inputs = await self.preprocess_chat(
             request,
-            messages,
+            render_messages,
             default_template=self.chat_template,
             default_template_content_format=self.chat_template_content_format,
             default_template_kwargs=chat_template_kwargs,

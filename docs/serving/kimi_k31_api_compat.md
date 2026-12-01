@@ -1,4 +1,20 @@
-# Kimi K3.1 Chat API compatibility
+# Kimi K3.1 API compatibility
+
+## Responses developer instructions (2026-12-01)
+
+Kimi K3.1's `/v1/responses` accepts `role: "developer"` with string or
+`input_text` content, for both JSON and streaming responses. Following the
+[official Responses schema](https://platform.kimi.ai/docs/openapi.json), the
+backend encodes these messages as system instructions in their original order.
+The original input and stored Responses history retain the developer role.
+This prevents subsequent turns from dropping developer instructions when
+per-request system instructions are replaced.
+
+The normalization applies only to the `kimi_k31` model type in Responses.
+Chat Completions, other model types, reasoning-effort handling and prefix-cache
+accounting retain their existing behavior.
+
+## Chat compatibility
 
 The customer's dynamic-tool request was rejected before generation: the Router
 required system content and discarded message-level tools; the backend also

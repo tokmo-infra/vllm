@@ -12,10 +12,15 @@ from transformers import LlamaConfig, TokenizersBackend
 
 from tests.utils import RemoteLaunchRenderServer
 from vllm.config import DeviceConfig, ModelConfig, VllmConfig
+from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
+from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.exceptions import VLLMValidationError
 from vllm.renderers import ChatParams
+from vllm.renderers.hf import HfRenderer
 from vllm.renderers.kimi_k3 import KimiK3Renderer, _merge_k3_media_io_kwargs
+from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.registry import RENDERER_REGISTRY, renderer_from_config
+from vllm.tokenizers.hf import CachedHfTokenizer
 from vllm.tokenizers.registry import TokenizerRegistry
 
 _K3_VIDEO_DEFAULTS = {
@@ -136,6 +141,65 @@ def test_kimi_k3_sync_render_rejects_jinja_fallback(model_with_jinja_template):
     try:
         with pytest.raises(VLLMValidationError, match="requires native chat encoding"):
             renderer.render_messages([{"role": "user", "content": "hi"}], ChatParams())
+    finally:
+        renderer.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_type", ["kimi_k31", "llama"])
+@pytest.mark.parametrize("typed_content", [False, True])
+async def test_responses_developer_normalization_is_k31_only(
+    model_with_jinja_template, model_type, typed_content
+):
+    """Normalize encoding only; preserve developer messages across history turns."""
+
+    def override_model_type(config):
+        if isinstance(config, LlamaConfig):
+            config.update({"model_type": model_type})
+        return config
+
+    model_config = ModelConfig(
+        model=model_with_jinja_template, hf_overrides=override_model_type
+    )
+    config = VllmConfig(
+        model_config=model_config, device_config=DeviceConfig(device="cpu")
+    )
+    tokenizer = CachedHfTokenizer.from_pretrained(model_with_jinja_template)
+    # A real tokenizer/template with distinct output for the two roles.
+    tokenizer.chat_template = (
+        "{% if messages[0]['role'] == 'developer' %}rendered{% else %}<s>{% endif %}"
+    )
+    renderer = HfRenderer(config, tokenizer)
+    online = OnlineRenderer(
+        model_config=model_config,
+        renderer=renderer,
+        request_logger=None,
+        chat_template=tokenizer.chat_template,
+        chat_template_content_format="string",
+    )
+    content = [{"type": "input_text", "text": "hi"}] if typed_content else "hi"
+    request = ResponsesRequest(input=[{"role": "developer", "content": content}])
+    original = request.model_dump()
+    try:
+        result = await online.render_responses(request)
+        assert not isinstance(result, ErrorResponse)
+        assert result.engine_input["type"] == "token"
+        expected = "<s>" if model_type == "kimi_k31" else "rendered"
+        assert result.engine_input["prompt_token_ids"] == tokenizer.encode(
+            expected, add_special_tokens=False
+        )
+        assert request.model_dump() == original
+        assert result.messages[0]["role"] == "developer"
+        followup = await online.render_responses(
+            ResponsesRequest(input="next"), previous_messages=result.messages
+        )
+        assert not isinstance(followup, ErrorResponse)
+        assert followup.engine_input["type"] == "token"
+        assert followup.messages[0] == result.messages[0]
+        assert (
+            followup.engine_input["prompt_token_ids"]
+            == result.engine_input["prompt_token_ids"]
+        )
     finally:
         renderer.shutdown()
 
