@@ -1,5 +1,7 @@
 # Qwen3.8 Flash NVFP4：复现 C200 PD 分离测试
 
+DFlash2 短页和 MTP3 共用镜像的两机部署见 [部署与验证](../../docs/deployment/qwen38-native-decode.md)。下文保留原 C200 三机参考配置。
+
 参考运行：`run-a3e2671a9dac`。拓扑为 **3 台各 8 卡的 SM120 主机**：
 P 主机跑四个 TP1/DP2/EP2，D1、D2 各跑一个 TP1/DP8/EP8。
 P 和 D 共用同一个镜像，通过角色选择对应的实测 Python 源码。

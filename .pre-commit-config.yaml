@@ -224,6 +224,8 @@ repos:
     verbose: true
     stages: [commit-msg]
   - id: check-spdx-header
+    # Vendored DeepGEMM wrapper retains its upstream MIT license.
+    exclude: ^tools/qwen38-c200/native-cap48/kernel/sm120_fp4\.py$
     name: Check SPDX headers
     entry: python tools/pre_commit/check_spdx_header.py
     language: python
