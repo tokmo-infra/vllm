@@ -562,6 +562,21 @@ def _gather_workspace_shapes(
     )
 
 
+def dcp_decode_logits_width(
+    max_model_len: int, dcp_world_size: int, cp_kv_cache_interleave_size: int
+) -> int:
+    """Logits columns a decode row can use on one rank.
+
+    Under DCP each rank scores only the KV it holds, so its decode context
+    lengths are local (`get_dcp_local_seq_lens`): at most
+    `cdiv(max_model_len, dcp_world_size * interleave) * interleave` tokens.
+    """
+    if dcp_world_size <= 1:
+        return max_model_len
+    interleave = cp_kv_cache_interleave_size
+    return cdiv(max_model_len, dcp_world_size * interleave) * interleave
+
+
 def kv_cache_as_quant_view(
     kv_cache: torch.Tensor,
     head_dim: int,
@@ -736,6 +751,12 @@ def sparse_attn_indexer(
                 decode_budget // (logits_dtype.itemsize * max_model_len),
             )
             fp32_decode_logits = False
+        decode_width = max_model_len
+        if not use_pcp:
+            # Decode rows score only this rank's KV shard, as below.
+            decode_width = dcp_decode_logits_width(
+                max_model_len, dcp_world_size, cp_kv_cache_interleave_size
+            )
         prefill_budget = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
         # Same gate as a decode step: the packed DCP merge reads the bf16
         # logits, so its steps hold no FP32 copy.
@@ -753,7 +774,7 @@ def sparse_attn_indexer(
             * (logits_dtype.itemsize + copy_bytes),
             _decode_logits_profile_bytes(
                 max_decode_tokens,
-                max_model_len,
+                decode_width,
                 logits_dtype,
                 row_align,
                 fp32_decode_logits,
@@ -1231,6 +1252,13 @@ def sparse_attn_indexer(
                         end,
                     )
                 return topk_indices_buffer
+        # With localized (DCP) seq_lens a row scores only this rank's KV
+        # shard: size its logits by that, not by the whole model length.
+        decode_width = max_model_len
+        if decode_metadata.global_seq_lens is not None:
+            decode_width = dcp_decode_logits_width(
+                max_model_len, dcp_world_size, cp_kv_cache_interleave_size
+            )
         if current_platform.is_xpu():
             if padded_q_scale is not None:
                 raise RuntimeError("XPU fp8_paged_mqa_logits does not support FP4 Q")
@@ -1244,7 +1272,7 @@ def sparse_attn_indexer(
                 seq_lens_xpu,
                 decode_metadata.block_table,
                 decode_metadata.schedule_metadata,
-                max_model_len,
+                decode_width,
             )
         else:
             padded_q_scale, decode_weights = mqa_logits_mx_inputs(
@@ -1260,7 +1288,7 @@ def sparse_attn_indexer(
                 seq_lens,
                 decode_metadata.block_table,
                 decode_metadata.schedule_metadata,
-                max_model_len=max_model_len,
+                max_model_len=decode_width,
                 logits_dtype=logits_dtype,
                 indices=decode_metadata.indices,
             )
