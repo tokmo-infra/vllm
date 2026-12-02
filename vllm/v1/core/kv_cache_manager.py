@@ -9,6 +9,7 @@ from typing import Literal, overload
 from vllm.distributed.kv_events import BlockStored, KVCacheEvent
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
+from vllm.v1.core.a019_short_pages.scheduler_runtime import ShortScheduler
 from vllm.v1.core.kv_cache_coordinator import (
     HybridKVCacheCoordinator,
     get_kv_cache_coordinator,
@@ -18,10 +19,12 @@ from vllm.v1.core.kv_cache_utils import KVCacheBlock, KVCacheBlockCopy, trim_nul
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    CircularBufferSpec,
     CrossAttentionSpec,
     EncoderOnlyAttentionSpec,
     KVCacheConfig,
     MambaSpec,
+    UniformTypeKVCacheSpecs,
     get_kv_cache_spec_kind,
     get_kv_cache_spec_sliding_window,
 )
@@ -197,6 +200,8 @@ class KVCacheManager:
                     manager.shared_prefix_checkpoint = True
         self.num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
         self.block_pool = self.coordinator.block_pool
+        short_rows = getattr(kv_cache_config, 'draft_short_rows', None)
+        self.draft_short = ShortScheduler(self, short_rows) if short_rows else None
         self.retained_hit_group_ids = tuple(
             manager.kv_cache_group_id
             for manager in self.coordinator.single_type_managers
@@ -250,7 +255,7 @@ class KVCacheManager:
 
     def prefix_cache_lookup_enabled(self, request: Request) -> bool:
         """Whether a local prefix cache lookup may be run for this request."""
-        return self.enable_caching and not request.skip_reading_prefix_cache
+        return self.enable_caching and request.prefix_cache_hit_limit != 0
 
     def record_prefix_cache_stats(self, request: Request, num_hits: int) -> None:
         # Don't count a request that skipped the cache lookup.
@@ -272,7 +277,8 @@ class KVCacheManager:
         Args:
             request: The request to get the computed blocks.
             max_cache_hit_length: Upper bound on the hit length. Defaults to
-                ``request.num_tokens - 1``.
+                ``request.get_max_cache_hit_length()``; explicit bounds can only
+                reduce the request's cache hit limit.
 
         Returns:
             A tuple containing:
@@ -298,8 +304,7 @@ class KVCacheManager:
         # the single last token, because allocate_slots() requires
         # num_computed_tokens to be block-size aligned. Removing this limitation
         # could slightly improve performance in the future.
-        if max_cache_hit_length is None:
-            max_cache_hit_length = request.num_tokens - 1
+        max_cache_hit_length = request.get_max_cache_hit_length(max_cache_hit_length)
         computed_blocks, num_new_computed_tokens, num_uncached = (
             self.coordinator.find_longest_cache_hit(
                 request.block_hashes, max_cache_hit_length
@@ -360,8 +365,7 @@ class KVCacheManager:
         if not self.prefix_cache_lookup_enabled(request):
             return self.empty_kv_cache_blocks, 0, 0, False
 
-        if max_cache_hit_length is None:
-            max_cache_hit_length = request.num_tokens - 1
+        max_cache_hit_length = request.get_max_cache_hit_length(max_cache_hit_length)
         fa_group_id = coordinator.full_attention_group_id
         computed, per_group_hits = coordinator.find_longest_cache_hit_per_group(
             request.block_hashes, max_cache_hit_length
@@ -587,6 +591,25 @@ class KVCacheManager:
             # Cannot allocate new blocks
             return None
 
+        short_plan = None
+        if self.draft_short is not None:
+            for gid in self.draft_short.groups:
+                m = self.coordinator.single_type_managers[gid]
+                need = m.get_num_blocks_to_allocate(
+                    request.request_id, num_tokens_need_slot,
+                    new_computed_block_list[gid], total_computed_tokens,
+                    num_local_computed_tokens, num_tokens_main_model,
+                )
+                if need > m.block_pool.get_num_free_blocks():
+                    return None
+            short_plan = self.draft_short.prepare(
+                request, new_computed_block_list, num_local_computed_tokens,
+                total_computed_tokens, num_tokens_main_model,
+                num_tokens_need_slot, num_external_computed_tokens,
+            )
+            if short_plan is None:
+                return None
+
         if (
             new_computed_block_list is not self.empty_kv_cache_blocks.blocks
             or num_external_computed_tokens > 0
@@ -608,6 +631,9 @@ class KVCacheManager:
             num_encoder_tokens,
         )
 
+        if short_plan is not None:
+            self.draft_short.commit(request.request_id, short_plan)
+
         # P/D: delay caching blocks if we have to recv from
         # remote. Update state for locally cached blocks.
         if delay_cache_blocks:
@@ -622,7 +648,7 @@ class KVCacheManager:
             total_computed_tokens + num_new_tokens,
             request.num_tokens,
         )
-        self.coordinator.cache_blocks(request, num_tokens_to_cache)
+        self.coordinator.cache_blocks(request, num_tokens_to_cache, skip_short=True)
 
         return self.create_kv_cache_blocks(new_blocks)
 
@@ -747,8 +773,11 @@ class KVCacheManager:
         clipped_block_ids: list[list[int]] = []
         for group, ids in zip(self.kv_cache_config.kv_cache_groups, block_ids):
             spec = group.kv_cache_spec
-            if not isinstance(spec, AttentionSpec) or isinstance(
-                spec, (CrossAttentionSpec, EncoderOnlyAttentionSpec)
+            layer_spec = (
+                spec.first_spec if isinstance(spec, UniformTypeKVCacheSpecs) else spec
+            )
+            if not isinstance(layer_spec, AttentionSpec) or isinstance(
+                layer_spec, (CircularBufferSpec, CrossAttentionSpec, EncoderOnlyAttentionSpec)
             ):
                 clipped_block_ids.append(ids)
                 continue

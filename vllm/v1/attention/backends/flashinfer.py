@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Attention layer with FlashInfer."""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from enum import Enum
 from functools import partial
 from typing import ClassVar
@@ -60,10 +60,7 @@ from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.torch_utils import (
     PIN_MEMORY,
     canonicalize_singleton_dim_strides,
-    get_dtype_size,
     is_strictly_contiguous,
-    nvfp4_kv_cache_full_dim,
-    nvfp4_split_data_scale,
 )
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -90,6 +87,8 @@ from vllm.v1.attention.ops.dcp import (
     mask_dcp_empty_shards_,
 )
 from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
+from vllm.v1.attention.ops.nvfp4_kv import nvfp4_kv_spec
+from vllm.v1.attention.ops.nvfp4_kv import nvfp4_kv_views as _nvfp4_kv_views
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayout,
@@ -118,32 +117,6 @@ def _nvfp4_kv_on_fa2() -> bool:
 def _use_fa2_native_decode() -> bool:
     # Below SM90, native decode runs fa2, which takes uniform multi-token queries.
     return not current_platform.has_device_capability(90)
-
-
-_KVPair = tuple[torch.Tensor, torch.Tensor]
-
-
-def _nvfp4_kv_views(
-    kv_cache: torch.Tensor, num_kv_heads: int
-) -> tuple[_KVPair, _KVPair, str]:
-    """Views of NVFP4 pages laid out as [K data | K scale | V data | V scale]."""
-    num_blocks, num_slots, block_size, full_dim = kv_cache.shape
-    hnd = kv_cache.stride()[1:] == (block_size * full_dim, full_dim, 1)
-    if not hnd and kv_cache.stride()[1:] != (full_dim, num_slots * full_dim, 1):
-        raise ValueError(f"NVFP4 KV pages must be dense, got {kv_cache.stride()}")
-    dims = (num_kv_heads, block_size) if hnd else (block_size, num_kv_heads)
-    side_size = num_kv_heads * block_size * full_dim
-    (k_data, k_scale), (v_data, v_scale) = (
-        nvfp4_split_data_scale(
-            kv_cache.as_strided(
-                (num_blocks, *dims, full_dim),
-                (kv_cache.stride(0), dims[1] * full_dim, full_dim, 1),
-                kv_cache.storage_offset() + side * side_size,
-            )
-        )
-        for side in range(2)
-    )
-    return (k_data, v_data), (k_scale, v_scale), "HND" if hnd else "NHD"
 
 
 def _get_trtllm_workspace_buffer():
@@ -558,16 +531,7 @@ class FlashInferBackend(AttentionBackend):
     def customize_spec(cls, spec: "AttentionSpec") -> "AttentionSpec":
         """NVFP4 stores K and V as separate per-head slots of packed fp4 data
         plus fp8 block scales."""
-        if spec.state_content_bytes is not None or not spec.kv_quant_mode.is_nvfp4:
-            return spec
-        hs_k = nvfp4_kv_cache_full_dim(spec.head_size)
-        hs_v = nvfp4_kv_cache_full_dim(spec.head_size_v)
-        assert hs_k == hs_v, "nvfp4 with asymmetric K/V head sizes not yet supported"
-        return replace(
-            spec,
-            num_head_slots=2 * spec.num_kv_heads,
-            state_content_bytes=hs_k * get_dtype_size(spec.dtype),
-        )
+        return nvfp4_kv_spec(spec)
 
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.float16, torch.bfloat16]
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [

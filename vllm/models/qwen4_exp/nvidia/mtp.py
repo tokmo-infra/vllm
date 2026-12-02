@@ -24,9 +24,6 @@ from vllm import envs
 from vllm.config import VllmConfig, replace, set_current_vllm_config
 from vllm.distributed import get_pp_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
-from vllm.model_executor.layers.fused_moe.utils import (
-    is_model_fused_shared_expert_compatible,
-)
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.linear import ColumnParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -42,6 +39,7 @@ from vllm.model_executor.models.utils import (
     PPMissingLayer,
     WeightsMapper,
     get_draft_quant_config,
+    get_fused_shared_expert_layers,
     make_empty_intermediate_tensors_factory,
     maybe_fuse_shared_experts,
     maybe_prefix,
@@ -121,18 +119,6 @@ def _remap_mtp_weight_name(name: str) -> str | None:
     if name.startswith("model.embed_tokens.") or name.startswith("lm_head."):
         return name
     return None
-
-
-def _is_generation_only_weight(name: str) -> bool:
-    if name.startswith(("lm_head.", "model.hyper_connection_mixer.")):
-        return True
-    parts = name.split(".", 4)
-    return (
-        len(parts) == 5
-        and parts[:2] == ["model", "layers"]
-        and parts[2].isdigit()
-        and parts[3] in ("mlp", "mlp_hyper_connection")
-    )
 
 
 def _make_draft_vllm_config(
@@ -243,10 +229,10 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
                 )
                 for idx in range(self.num_mtp_layers)
             )
-        self.is_fused_shared_expert_enabled = is_model_fused_shared_expert_compatible(
-            self.layers,
+        self.fused_shared_expert_layers = get_fused_shared_expert_layers(
+            self,
             Qwen4ExpSparseMoeBlock,
-            "mlp",
+            enable_eplb=vllm_config.parallel_config.enable_eplb,
         )
 
         self.pre_fc_norm_embedding = GemmaRMSNorm(
@@ -256,20 +242,19 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             self.hidden_size * self.hc_count, eps=config.rms_norm_eps
         )
         # HC final mixer collapses the multi stream into [T, H] for the LM head.
-        if not self.mtp_context_only:
-            hc_config = HyperConnectionConfig(
-                hc_count=config.hc_count,
-                hidden_size=config.hidden_size,
-                params_dtype=torch.bfloat16,
-                hc_lowrank=config.hc_lowrank,
-                rms_norm_eps=config.rms_norm_eps,
-                hc_per_branch_norm=True,
-            )
-            self.hyper_connection_mixer = GatedResidual(
-                hc_config,
-                use_combine=False,
-                prefix=maybe_prefix(prefix, "hyper_connection_mixer"),
-            )
+        hc_config = HyperConnectionConfig(
+            hc_count=config.hc_count,
+            hidden_size=config.hidden_size,
+            params_dtype=torch.bfloat16,
+            hc_lowrank=config.hc_lowrank,
+            rms_norm_eps=config.rms_norm_eps,
+            hc_per_branch_norm=True,
+        )
+        self.hyper_connection_mixer = GatedResidual(
+            hc_config,
+            use_combine=False,
+            prefix=maybe_prefix(prefix, "hyper_connection_mixer"),
+        )
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
             ["hidden_states"], self.hidden_size * self.hc_count
         )
@@ -313,7 +298,9 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         hidden_size = self.hidden_size
         prev_block_output: torch.Tensor | None = None
 
-        if get_pp_group().is_first_rank:
+        # Branch on the inputs, not the rank: the drafter is built entirely on
+        # the last PP stage, where `is_first_rank` is False.
+        if intermediate_tensors is None:
             assert hidden_states is not None
             if inputs_embeds is None:
                 assert input_ids is not None
@@ -398,14 +385,13 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         return sample_hidden_states, multi_hidden
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        # AutoWeightsLoader tracks the packed destination, not each source shard.
-        # A partially loaded QKV/HC projection cannot produce valid context.
+        # Destination tracking alone cannot detect a missing packed source shard.
         seen: set[str] = set()
         if self.mtp_context_only:
             weights = _track_weight_names(weights, seen)
         weights = maybe_fuse_shared_experts(
             weights,
-            enabled=self.is_fused_shared_expert_enabled,
+            fused_shared_expert_layers=self.fused_shared_expert_layers,
             n_routed_experts=getattr(self.config, "num_experts", 0) or 0,
             n_shared_experts=1,
             ckpt_prefix="mlp.shared_expert",
@@ -479,16 +465,13 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
         self.mtp_context_only = vllm_config.qwen38_p_mtp_context_only
         self.requires_weight_tracking = self.mtp_context_only
         if self.mtp_context_only:
-            self.is_unused_checkpoint_weight = self._is_unused_context_weight
+            self.is_unused_checkpoint_weight = self._is_unused_draft_weight
         self.model = Qwen4ExpMultiTokenPredictor(
             vllm_config=vllm_config,
             prefix=maybe_prefix(prefix, "mtp"),
         )
 
-        if self.mtp_context_only:
-            # Don't allocate a head or alias the target's head in load_eagle_model.
-            self.has_own_lm_head = True
-        elif get_pp_group().is_last_rank:
+        if get_pp_group().is_last_rank:
             if config.tie_word_embeddings:
                 self.lm_head = self.model.embed_tokens
             else:
@@ -537,17 +520,14 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
         return self.logits_processor(self.lm_head, hidden_states)
 
     @staticmethod
-    def _is_unused_context_weight(name: str) -> bool:
-        remapped = _remap_mtp_weight_name(name)
-        return remapped is None or _is_generation_only_weight(remapped)
+    def _is_unused_draft_weight(name: str) -> bool:
+        return _remap_mtp_weight_name(name) is None
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         def remap_weight_names():
             for name, weight in weights:
                 remapped_name = _remap_mtp_weight_name(name)
-                if remapped_name is not None and not (
-                    self.mtp_context_only and _is_generation_only_weight(remapped_name)
-                ):
+                if remapped_name is not None:
                     yield remapped_name, weight
 
         mapper = WeightsMapper(

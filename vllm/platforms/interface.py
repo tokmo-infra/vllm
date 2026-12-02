@@ -196,6 +196,11 @@ class Platform:
     def is_cuda(self) -> bool:
         return self._enum == PlatformEnum.CUDA
 
+    @classmethod
+    def get_hisparse_backend_cls(cls) -> str | None:
+        """Return the device implementation for the common HiSparse runtime."""
+        return None
+
     def is_rocm(self) -> bool:
         return self._enum == PlatformEnum.ROCM
 
@@ -1086,12 +1091,39 @@ class Platform:
                 # For hybrid MLA/Mamba models, make the manager block size a
                 # multiple of 128 so split kernel blocks keep that invariant.
                 kernel_block_alignment_size = max(kernel_block_alignment_size, 128)
+        checkpoint_alignment = 1
         if cache_config.mamba_cache_mode == "align":
             # Internal prefill checkpoints land on block boundaries.
+            checkpoint_alignment = (
+                get_mamba_prefill_checkpoint_alignment(vllm_config) or 1
+            )
             kernel_block_alignment_size = lcm(
                 kernel_block_alignment_size,
-                get_mamba_prefill_checkpoint_alignment(vllm_config) or 1,
+                checkpoint_alignment,
             )
+
+        if backend_cls.uses_independent_mamba_pages(cache_config.cache_dtype):
+            # Retain the token cadence. The block-outermost planner packs
+            # native state and attention separately, without page equalization.
+            alignment = lcm(backend_block_alignment, checkpoint_alignment)
+            block_size = cache_config.block_size
+            if block_size % alignment:
+                if cache_config.user_specified_block_size:
+                    raise ValueError(
+                        f"Block size {block_size} must be divisible by the "
+                        f"cache/checkpoint alignment {alignment}"
+                    )
+                cache_config.block_size = cdiv(block_size, alignment) * alignment
+            if cache_config.mamba_cache_mode == "align":
+                cache_config.mamba_block_size = cache_config.block_size
+            logger.info(
+                "Independent hybrid pages: %d tokens, %d B attention payload, "
+                "up to %d B per native recurrent state page",
+                cache_config.block_size,
+                cache_config.block_size * attn_page_size_1_token,
+                mamba_page_size,
+            )
+            return
 
         # Use minimum block size that satisfies both backend alignment and
         # mamba page size compatibility
@@ -1353,6 +1385,12 @@ class Platform:
     @classmethod
     def support_hybrid_kv_cache(cls) -> bool:
         """Returns if the hybrid kv cache is supported by the current platform."""
+        return False
+
+    @classmethod
+    def uses_standalone_cpu_model_runner(cls) -> bool:
+        """Returns if Model Runner V2 runs as the standalone (no-Triton) CPU
+        runner instead of the Triton-based one."""
         return False
 
     @classmethod

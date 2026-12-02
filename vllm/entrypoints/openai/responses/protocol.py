@@ -16,6 +16,7 @@ from openai.types.responses import (
     ResponseContentPartDoneEvent,
     ResponseCustomToolCallInputDeltaEvent,
     ResponseCustomToolCallInputDoneEvent,
+    ResponseError,
     ResponseFunctionToolCall,
     ResponseInputItemParam,
     ResponseMcpCallArgumentsDeltaEvent,
@@ -40,6 +41,7 @@ from openai.types.responses import (
     ResponseCompletedEvent as OpenAIResponseCompletedEvent,
 )
 from openai.types.responses import ResponseCreatedEvent as OpenAIResponseCreatedEvent
+from openai.types.responses import ResponseFailedEvent as OpenAIResponseFailedEvent
 from openai.types.responses import (
     ResponseIncompleteEvent as OpenAIResponseIncompleteEvent,
 )
@@ -86,6 +88,7 @@ from vllm.sampling_params import (
     RequestOutputKind,
     SamplingParams,
     StructuredOutputsParams,
+    ThinkingTokenBudget,
 )
 from vllm.utils import random_uuid
 
@@ -161,13 +164,25 @@ def _default_input_image_details(value: Any) -> Any:
     changed = False
     for part in content:
         new_part = part
-        if (
-            isinstance(part, dict)
-            and part.get("type") == "input_image"
-            and "detail" not in part
-        ):
-            new_part = {**part, "detail": "auto"}
-            changed = True
+        if isinstance(part, dict) and part.get("type") == "input_image":
+            ref = part.get("image_url")
+            # Accept the Chat wrapper, but leave conflicting options invalid.
+            if (
+                isinstance(ref, dict)
+                and set(ref) <= {"url", "detail"}
+                and isinstance(ref.get("url"), str)
+                and (
+                    "detail" not in part
+                    or "detail" not in ref
+                    or part["detail"] == ref["detail"]
+                )
+            ):
+                new_part = {**part, "image_url": ref["url"]}
+                if "detail" in ref:
+                    new_part["detail"] = ref["detail"]
+            if "detail" not in new_part:
+                new_part = {**new_part, "detail": "auto"}
+            changed |= new_part is not part
         new_content.append(new_part)
 
     return {**value, "content": new_content} if changed else value
@@ -448,6 +463,7 @@ class ResponsesRequest(OpenAIBaseModel):
     stop: StopParam = []
     stop_token_ids: list[int] | None = []
     ignore_eos: bool = False
+    thinking_token_budget: ThinkingTokenBudget = None
     vllm_xargs: dict[str, str | int | float | list[str | int | float]] | None = Field(
         default=None,
         description=(
@@ -625,6 +641,14 @@ class ResponsesRequest(OpenAIBaseModel):
         if self.ec_transfer_params:
             extra_args["ec_transfer_params"] = self.ec_transfer_params
 
+        # For the internal one-token PD producer leg Mooncake publishes KV on
+        # length completion. The subsequent decode leg keeps caller settings.
+        producer_leg = bool(
+            self.kv_transfer_params
+            and self.kv_transfer_params.get("do_remote_decode") is True
+            and self.kv_transfer_params.get("transfer_id")
+            and self.max_output_tokens == 1
+        )
         return SamplingParams.from_optional(
             temperature=temperature,
             watermarking=self.watermarking,
@@ -633,18 +657,19 @@ class ResponsesRequest(OpenAIBaseModel):
             min_p=min_p,
             max_tokens=max_tokens,
             logprobs=self.top_logprobs if self.is_include_output_logprobs() else None,
-            stop=stop,
-            stop_token_ids=self.stop_token_ids,
+            stop=[] if producer_leg else stop,
+            stop_token_ids=[] if producer_leg else self.stop_token_ids,
             frequency_penalty=frequency_penalty,
             presence_penalty=presence_penalty,
             repetition_penalty=repetition_penalty,
             seed=self.seed,
-            ignore_eos=self.ignore_eos,
+            ignore_eos=True if producer_leg else self.ignore_eos,
             output_kind=(
                 RequestOutputKind.DELTA if self.stream else RequestOutputKind.FINAL_ONLY
             ),
             structured_outputs=self.extract_structured_outputs(),
             logit_bias=self.logit_bias,
+            thinking_token_budget=self.thinking_token_budget,
             extra_args=extra_args,
             skip_clone=True,  # Created fresh per request, safe to skip clone
             skip_special_tokens=skip_special_tokens,
@@ -736,6 +761,23 @@ class ResponsesRequest(OpenAIBaseModel):
                 continue
 
             item_type = item.get("type")
+
+            # Explicit history from stateless clients may omit the outer
+            # message discriminator but retain assistant output_text parts.
+            # Only infer it for unambiguous output; input/tool items keep
+            # their SDK validation and explicit discriminators take precedence.
+            if "type" not in item and item.get("role") == "assistant":
+                parts = item.get("content")
+                if (
+                    isinstance(parts, list)
+                    and parts
+                    and all(
+                        isinstance(p, dict) and p.get("type") == "output_text"
+                        for p in parts
+                    )
+                ):
+                    item = {**item, "type": "message"}
+                    item_type = "message"
 
             if item_type == "function_call":
                 try:
@@ -834,6 +876,36 @@ class ResponsesRequest(OpenAIBaseModel):
             return data
 
         tools = data.get("tools")
+        if isinstance(tools, list):
+            normalized = []
+            for tool in tools:
+                if (
+                    isinstance(tool, dict)
+                    and tool.get("type") == "function"
+                    and "function" in tool
+                ):
+                    flat = dict(tool)
+                    fields = flat.pop("function")
+                    if not isinstance(fields, dict) or fields.keys() - {
+                        "name",
+                        "description",
+                        "parameters",
+                        "strict",
+                    }:
+                        raise VLLMValidationError(
+                            "Invalid nested function tool definition", parameter="tools"
+                        )
+                    for key, value in fields.items():
+                        if key in flat and flat[key] != value:
+                            raise VLLMValidationError(
+                                f"Conflicting function tool field: {key}",
+                                parameter="tools",
+                            )
+                        flat[key] = value
+                    tool = flat
+                normalized.append(tool)
+            data = {**data, "tools": normalized}
+            tools = normalized
         tool_choice = data.get("tool_choice", "auto")
         has_tools = tools is not None and len(tools) > 0
         is_named_tool_choice = isinstance(tool_choice, dict) and tool_choice.get(
@@ -870,7 +942,9 @@ class ResponsesRequest(OpenAIBaseModel):
 class ResponsesResponse(OpenAIBaseModel):
     id: str = Field(default_factory=lambda: f"resp_{random_uuid()}")
     created_at: int = Field(default_factory=lambda: int(time.time()))
-    # error: Optional[ResponseError] = None
+    error: ResponseError | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     incomplete_details: IncompleteDetails | None = None
     instructions: str | None = None
     metadata: Metadata | None = None
@@ -1041,6 +1115,10 @@ class ResponseIncompleteEvent(OpenAIResponseIncompleteEvent):
     response: ResponsesResponse  # type: ignore[override]
 
 
+class ResponseFailedEvent(OpenAIResponseFailedEvent):
+    response: ResponsesResponse  # type: ignore[override]
+
+
 class ResponseCreatedEvent(OpenAIResponseCreatedEvent):
     response: ResponsesResponse  # type: ignore[override]
 
@@ -1054,6 +1132,7 @@ StreamingResponsesResponse: TypeAlias = (
     | ResponseInProgressEvent
     | ResponseCompletedEvent
     | ResponseIncompleteEvent
+    | ResponseFailedEvent
     | ResponseOutputItemAddedEvent
     | ResponseOutputItemDoneEvent
     | ResponseContentPartAddedEvent

@@ -5,6 +5,7 @@ from collections.abc import Sequence
 from typing import NamedTuple
 
 from vllm.utils.math_utils import cdiv, round_down
+from vllm.v1.core.a019_short_pages.logical import ShortAwareBlockPool
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
@@ -117,7 +118,11 @@ class KVCacheCoordinator(ABC):
         self.scheduler_block_size = scheduler_block_size
         self.num_reprefillable_tokens = max(0, num_prefill_lookahead - 1)
 
-        self.block_pool = BlockPool(
+        short_rows = getattr(kv_cache_config, 'draft_short_rows', None)
+        pool_cls = ShortAwareBlockPool if short_rows else BlockPool
+        pool_opts = {'short_rows': short_rows} if short_rows else {}
+        self.block_pool = pool_cls(
+            **pool_opts,
             num_gpu_blocks=kv_cache_config.num_blocks,
             enable_caching=enable_caching,
             hash_block_size=hash_block_size,
@@ -163,14 +168,16 @@ class KVCacheCoordinator(ABC):
                 kv_cache_spec=kv_cache_group.kv_cache_spec,
                 max_in_flight_tokens=max_in_flight_tokens,
                 max_model_len=max_model_len,
-                block_pool=self.block_pool,
+                block_pool=(self.block_pool.short_pools.get(i, self.block_pool)
+                            if short_rows else self.block_pool),
                 role=kv_cache_group.role,
                 enable_caching=enable_caching,
                 kv_cache_group_id=i,
                 dcp_world_size=dcp_world_size,
                 pcp_world_size=pcp_world_size,
                 scheduler_block_size=self.scheduler_block_size,
-                needs_kv_cache_zeroing=self.kv_cache_config.needs_kv_cache_zeroing,
+                needs_kv_cache_zeroing=(self.kv_cache_config.needs_kv_cache_zeroing
+                                        and i not in (short_rows or {})),
             )
             for i, kv_cache_group in enumerate(self.kv_cache_config.kv_cache_groups)
         )
@@ -237,6 +244,8 @@ class KVCacheCoordinator(ABC):
         if self.retention_interval != 0:
             prefill_end = 0
         for i, manager in enumerate(self.single_type_managers):
+            if i in (getattr(self.kv_cache_config, 'draft_short_rows', None) or {}):
+                continue  # These have their own independent logical free check.
             if isinstance(manager, CrossAttentionManager):
                 # For cross-attention, we issue a single static allocation
                 # of blocks based on the number of encoder input tokens.
@@ -355,7 +364,8 @@ class KVCacheCoordinator(ABC):
         # tokens can be re-prefilled during multi-module MTP.
         return max(0, num_computed_tokens - self.num_reprefillable_tokens)
 
-    def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
+    def cache_blocks(self, request: Request, num_computed_tokens: int,
+                     *, skip_short=False, only_short=False) -> None:
         """Cache the blocks for the request.
 
         Args:
@@ -371,6 +381,9 @@ class KVCacheCoordinator(ABC):
             use_eagle=bool(self.drop_eagle_group_ids),
         )
         for group_id, manager in enumerate(self.single_type_managers):
+            is_short = group_id in (getattr(self.kv_cache_config, 'draft_short_rows', None) or {})
+            if (skip_short and is_short) or (only_short and not is_short):
+                continue
             if not manager.enable_caching:
                 continue
             manager.cache_blocks(
@@ -396,6 +409,8 @@ class KVCacheCoordinator(ABC):
 
     def reset_prefix_cache(self) -> bool:
         """Reset each manager's pool once."""
+        if isinstance(self.block_pool, ShortAwareBlockPool):
+            return self.block_pool.reset_prefix_cache()
         pools = dict.fromkeys(
             manager.block_pool for manager in self.single_type_managers
         )

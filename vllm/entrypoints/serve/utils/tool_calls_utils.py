@@ -4,7 +4,6 @@ from typing import TypeVar
 
 from vllm.entrypoints.generate.base.protocol import DeltaMessage, FunctionCall
 from vllm.entrypoints.openai.chat_completion.protocol import (
-    ChatCompletionNamedToolChoiceParam,
     ChatCompletionRequest,
     ChatCompletionResponseStreamChoice,
 )
@@ -40,20 +39,16 @@ def maybe_filter_parallel_tool_calls(
 
 def resolve_finish_reason(
     engine_finish_reason: str | None,
-    request: ChatCompletionRequest | None,
+    _request: ChatCompletionRequest | None,
     tool_calls_made: bool,
 ) -> str:
     """Map the engine finish reason to the OpenAI chat ``finish_reason``.
 
     ``tool_calls`` is reported only when the choice actually carries tool
-    calls, the engine stopped on its own (a ``length`` cut stays visible so
-    clients can tell a truncated call from a complete one) and the caller did
-    not force a single named tool, for which OpenAI reports ``stop``.
+    calls and the engine stopped on its own. A length cut stays visible even
+    when the caller forced a named tool.
     """
     finish_reason = engine_finish_reason or "stop"
-    forced_named_tool = request is not None and isinstance(
-        request.tool_choice, ChatCompletionNamedToolChoiceParam
-    )
-    if tool_calls_made and finish_reason == "stop" and not forced_named_tool:
+    if tool_calls_made and finish_reason == "stop":
         return "tool_calls"
     return finish_reason

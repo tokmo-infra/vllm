@@ -94,9 +94,7 @@ class NativeCache:
         local_bytes = int(gib * 1024**3)
         if shared_path:
             shared_gib = float(os.environ.get("VLLM_QWEN38_TOKENIZER_SHARED_GIB", "8"))
-            local_mib = float(
-                os.environ.get("VLLM_QWEN38_TOKENIZER_LOCAL_L1_MIB", "64")
-            )
+            local_mib = float(os.environ.get("VLLM_QWEN38_TOKENIZER_LOCAL_L1_MIB", "64"))
             if not math.isfinite(shared_gib) or shared_gib <= 0:
                 raise ValueError("Shared tokenizer budget must be finite and positive")
             if not math.isfinite(local_mib) or local_mib < 0:

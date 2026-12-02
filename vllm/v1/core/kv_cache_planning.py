@@ -14,6 +14,7 @@ from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.mem_utils import format_gib
 from vllm.utils.torch_utils import get_dtype_size
+from vllm.v1.core import qwen38_draft_split
 from vllm.v1.core.kv_cache_config_builder import KVCacheConfigBuilder
 from vllm.v1.core.kv_cache_utils import _kv_cache_device_name
 from vllm.v1.hisparse.layout import (
@@ -695,13 +696,9 @@ def get_kv_cache_config_from_groups(
 
     kv_cache_tensors = []
     for group in kv_cache_groups:
-        group_spec = group.kv_cache_spec
         layers_by_spec: defaultdict[KVCacheSpec, list[str]] = defaultdict(list)
-        if isinstance(group_spec, UniformTypeKVCacheSpecs):
-            for layer_name, spec in group_spec.kv_cache_specs.items():
-                layers_by_spec[spec].append(layer_name)
-        elif group.layer_names:
-            layers_by_spec[group_spec].extend(group.layer_names)
+        for layer_name in group.layer_names:
+            layers_by_spec[_get_per_layer_spec(group, layer_name)].append(layer_name)
 
         byte_offset = 0
         for spec, layer_names in layers_by_spec.items():
@@ -1162,6 +1159,18 @@ def get_kv_cache_groups(
         packed_groups += [
             KVCacheGroupSpec([name], spec) for name, spec in hidden_specs.items()
         ]
+        if qwen38_draft_split.enabled():
+            layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+            def physical_row(groups):
+                return _get_kv_cache_bytes_per_block(groups, layout)
+
+            packed_groups = qwen38_draft_split.split_groups(
+                vllm_config, packed_groups, physical_row,
+            )
+            if qwen38_draft_split.gdn_pack_enabled():
+                packed_groups = qwen38_draft_split.pack_gdn_groups(
+                    vllm_config, packed_groups, physical_row, logger,
+                )
         return packed_groups
 
     # Prefer preserving each layer's cache semantics. If physical pages cannot
@@ -1212,6 +1221,13 @@ def get_kv_cache_groups_from_builder(
     """
     groups = builder.get_kv_cache_groups(vllm_config, kv_cache_spec)
     _check_exact_partition(groups, kv_cache_spec)
+    if qwen38_draft_split.gdn_pack_enabled() and not (
+        qwen38_draft_split.enabled()
+        and not vllm_config.model_config.supports_kv_cache_grouping
+    ):
+        raise ValueError("GDN packing requires the paired A019 draft split")
+    if qwen38_draft_split.enabled() and len(qwen38_draft_split.draft_groups(groups)) < 2:
+        raise ValueError("Draft SWA split did not produce multiple draft groups")
     return groups
 
 
@@ -1499,6 +1515,13 @@ def get_kv_cache_configs(
 
     builder = get_kv_cache_config_builder(vllm_config)
 
+    if qwen38_draft_split.enabled():
+        layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+        available_memory = qwen38_draft_split.cap_profiled_memory(
+            available_memory, global_kv_cache_groups,
+            lambda groups: _get_kv_cache_bytes_per_block(groups, layout),
+        )
+
     # If original_max_model_len was -1, automatically
     # determine the maximum model length that fits in available GPU memory.
     # We use per-worker projected groups to account for PP sharding.
@@ -1593,6 +1616,19 @@ def get_kv_cache_configs(
             kv_cache_config.kv_cache_groups,
             min_num_blocks,
         )
+
+    import os
+    if os.environ.get('QWEN38_DRAFT_SHORT_STORE') == '1':
+        from vllm.v1.core.a019_short_pages.backing import quotas
+        plans = [quotas(c, vllm_config) for c in kv_cache_configs]
+        shared_count = min(n for n, _ in plans)
+        if any(r != plans[0][1] or n != shared_count for n, r in plans):
+            raise ValueError('Expected symmetric per-worker short-slab geometry')
+        for i, (_, rows) in enumerate(plans):
+            cfg = builder.get_kv_cache_config_from_groups(
+                vllm_config, kv_cache_configs[i].kv_cache_groups, shared_count)
+            cfg.draft_short_rows = rows
+            kv_cache_configs[i] = cfg
 
     for kv_cache_config in kv_cache_configs:
         kv_cache_config.kv_tp_replicas = kv_cache_groups_tp_replicas(

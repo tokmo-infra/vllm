@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Bounded, process-shared storage for exact tokenizer segment results.
 
 The database belongs on a project-private tmpfs. Tokenization and fallback stay
@@ -117,12 +116,8 @@ class SharedSegmentStore:
             return None
         stored_text, packed_ids, touched = row
         ids = packed_ids[16:]
-        if (
-            stored_text != raw
-            or len(packed_ids) < 16
-            or len(ids) % 4
-            or hashlib.blake2b(ids, digest_size=16).digest() != packed_ids[:16]
-        ):
+        if (stored_text != raw or len(packed_ids) < 16 or len(ids) % 4
+                or hashlib.blake2b(ids, digest_size=16).digest() != packed_ids[:16]):
             raise ValueError("Shared tokenizer cache entry failed integrity validation")
         now = time.monotonic_ns()
         if now - touched >= self.touch_interval_ns:

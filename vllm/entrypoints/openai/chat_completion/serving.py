@@ -567,8 +567,10 @@ class OpenAIServingChat(GenerateBaseServing):
 
         stream_options = request.stream_options
         include_usage, include_continuous_usage = should_include_usage(
-            stream_options, self.enable_force_include_usage
+            stream_options, enable_force_include_usage=False
         )
+        # Force the final billing summary, not streaming usage snapshots.
+        include_usage |= self.enable_force_include_usage
 
         last_res: RequestOutput | None = None
         try:

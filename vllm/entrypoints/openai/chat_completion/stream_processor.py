@@ -82,9 +82,7 @@ class ChatStreamProcessor:
                 finished=finish_reason is not None,
             )
             if delta is not None and delta.tool_calls:
-                if self.keep_tool_calls:
-                    self.tools_streamed = True
-                else:
+                if not self.keep_tool_calls:
                     delta.tool_calls = []
                     if not delta.content and not delta.reasoning:
                         delta = None
@@ -94,6 +92,7 @@ class ChatStreamProcessor:
 
         if delta is not None:
             delta = maybe_filter_parallel_tool_calls(delta, self.request)
+            self.tools_streamed |= bool(delta.tool_calls)
         if finish_reason is not None:
             finish_reason = resolve_finish_reason(
                 finish_reason, self.request, self.tools_streamed

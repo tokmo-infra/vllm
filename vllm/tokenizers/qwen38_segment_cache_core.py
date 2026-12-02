@@ -61,16 +61,16 @@ class SegmentCache:
         config = json.loads(raw)
         normalizer = config.get("normalizer")
         if normalizer != {"type": "NFC"}:
-            raise ValueError("Only the pinned Qwen NFC tokenizer is supported")
+            raise ValueError(
+                "Only the pinned Qwen NFC tokenizer is supported"
+            )
         if config["model"]["type"] != "BPE":
             raise ValueError("Unsupported BPE configuration")
         # Every admitted request has add_special_tokens=False, so the native
         # tokenizer post-processor is disabled for both full and segment encode.
         added = config["added_tokens"]
         if any(t.get("normalized", False) for t in added):
-            raise ValueError(
-                "Qwen segmentation requires pre-normalization added tokens"
-            )
+            raise ValueError("Qwen segmentation requires pre-normalization added tokens")
         if any(
             any(t.get(k, False) for k in ("lstrip", "rstrip", "single_word"))
             for t in added
