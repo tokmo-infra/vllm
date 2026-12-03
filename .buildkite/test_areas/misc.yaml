@@ -196,6 +196,22 @@ steps:
       depends_on:
       - image-build-amd
 
+- label: ":nvidia: (H200 MIG 35GB) NIXL Push Control"
+  device: h200_35gb
+  key: nixl-push-control
+  timeout_in_minutes: 15
+  source_file_dependencies:
+    - vllm/distributed/kv_transfer/kv_connector/v1/nixl/
+    - tests/v1/kv_connector/unit/test_nixl_push_control.py
+    - tests/v1/kv_connector/unit/test_nixl_push_connector.py
+    - tests/v1/kv_connector/unit/utils.py
+  commands:
+    - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
+    - >-
+      pytest -v -s
+      v1/kv_connector/unit/test_nixl_push_control.py
+      v1/kv_connector/unit/test_nixl_push_connector.py
+
 # The shared KV Connectors steps above exclude vllm/distributed/kv_transfer/ from
 # their triggers, and CUDA skips MoRIIO's mori/aiter-gated tests. Run the whole
 # MoRIIO suite on ROCm whenever the connector or its tests change.

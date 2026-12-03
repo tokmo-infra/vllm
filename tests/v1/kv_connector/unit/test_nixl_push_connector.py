@@ -20,6 +20,7 @@ requiring a real NIXL agent or network:
 
 from __future__ import annotations
 
+import json
 import logging
 import queue
 import threading
@@ -2294,3 +2295,76 @@ def test_push_handshake_rejects_different_block_sizes(
 
     with pytest.raises(NotImplementedError, match="identical P/D block sizes"):
         worker._validate_remote_parallel_config(metadata)
+
+
+@pytest.mark.parametrize("finish", ["abort", "timeout"])
+def test_reliable_scheduler_keeps_polling_until_cancel_is_drained(
+    tmp_path, monkeypatch, finish
+):
+    """A cancelled receive must keep worker polling alive until safe reclamation."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import push_scheduler
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.core.kv_cache_utils import KVCacheBlock
+    from vllm.v1.core.sched.output import SchedulerOutput
+    from vllm.v1.request import RequestStatus
+
+    from .utils import create_vllm_config, make_kv_cache_config
+
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["LlamaForCausalLM"],
+                "model_type": "llama",
+                "hidden_size": 64,
+                "intermediate_size": 128,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 4,
+                "num_hidden_layers": 1,
+                "vocab_size": 128,
+                "max_position_embeddings": 512,
+                "torch_dtype": "float16",
+            }
+        )
+    )
+    config = create_vllm_config(
+        model=str(tmp_path),
+        max_model_len=512,
+        kv_connector_extra_config={
+            "transfer_mode": "push",
+            "push_reliable_control": True,
+            "push_registration_timeout": 1,
+        },
+    )
+    scheduler = push_scheduler.NixlPushConnectorScheduler(
+        config, "decode-incarnation", make_kv_cache_config(block_size=16)
+    )
+    request = create_request(request_id=71, num_tokens=48, do_remote_prefill=True)
+    blocks = KVCacheBlocks(([KVCacheBlock(i) for i in range(1, 4)],))
+    clock = [10.0]
+    monkeypatch.setattr(push_scheduler.time, "perf_counter", lambda: clock[0])
+    scheduler.update_state_after_alloc(request, blocks, num_external_tokens=48)
+    if finish == "abort":
+        metadata = scheduler.build_connector_meta(SchedulerOutput.make_empty())
+        assert isinstance(metadata, NixlConnectorMetadata)
+        assert request.request_id in metadata.push_registrations
+        request.status = RequestStatus.FINISHED_ABORTED
+        scheduler.request_finished(request, blocks.get_block_ids())
+    else:
+        clock[0] += 2
+    metadata = scheduler.build_connector_meta(SchedulerOutput.make_empty())
+    assert isinstance(metadata, NixlConnectorMetadata)
+    assert scheduler.has_pending_push_work(), "Cancellation must not stop polling"
+    assert metadata.push_cancellations == {request.request_id}
+    if finish == "timeout":
+        assert request.request_id in metadata.push_registrations
+        assert (
+            metadata.push_registrations[request.request_id]["remote_request_id"]
+            == "prefill-71"
+        )
+    scheduler.update_connector_output(
+        KVConnectorOutput(
+            finished_recving={request.request_id}, failed_recving={request.request_id}
+        )
+    )
+    assert not scheduler.has_pending_push_work()
+    scheduler.shutdown()

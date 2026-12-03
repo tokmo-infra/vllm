@@ -729,6 +729,8 @@ def make_nixl_push_scheduler(
 
     # Push-specific state.
     sched._push_pending_registrations = {}
+    sched._push_cancellations = set()
+    sched._push_active_receives = set()
     sched._push_registration_deadlines = {}
     sched._finished_request_blocks = {}
     sched._newly_finished_push_blocks = {}

@@ -31,6 +31,7 @@ the writer drops any leftover `_push_finished_blocks` /
 `_pending_d_registrations` and stops self-polling.
 """
 
+import os
 import queue
 import threading
 import time
@@ -57,6 +58,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     ReqId,
     ReqMeta,
     TransferHandle,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_control import (
+    PROTOCOL,
+    PushControl,
+    PushControlError,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.tp_mapping import (
     ReadSpec,
@@ -92,6 +98,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
     _DEFAULT_NUM_THREADS: int = 0
 
     _supports_pp_hma = True
+    _reliable_push = False
 
     def __init__(
         self,
@@ -112,7 +119,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         # ``_sending_transfers_lock``.
         self._sending_transfers = defaultdict[ReqId, list[TransferHandle]](list)
         self._send_failures: set[ReqId] = set()
-        self._sending_transfers_lock = threading.Lock()
+        self._sending_transfers_lock = threading.RLock()
 
         # Writer-thread owned matching state.
         # P-side: finished request blocks received from scheduler metadata
@@ -145,11 +152,43 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
 
         self._push_writer_stop = threading.Event()
         self._push_writer_thread: threading.Thread | None = None
+        self._reliable_push = self.kv_transfer_config.get_from_extra_config(
+            "push_reliable_control", False
+        )
+        self._control: PushControl | None = None
+        self._control_ready = threading.Event()
+        self._control_error: BaseException | None = None
+        self._control_next_log = 0.0
+        self._control_endpoints: dict[str, str] = {}
+        self._control_cancels: queue.Queue[str] = queue.Queue()
+        self._control_sends: queue.Queue[tuple[str, bool]] = queue.Queue()
+        self._control_receives: queue.Queue[tuple[str, bool]] = queue.Queue()
+        if self._reliable_push and (
+            self.world_size,
+            self.pp_size,
+            self.pcp_size,
+            self.dcp_size,
+        ) != (1, 1, 1, 1):
+            raise ValueError(
+                "Reliable push currently requires attention TP/PP/PCP/DCP=1; "
+                "data/expert parallelism is supported"
+            )
 
     def _validate_remote_parallel_config(
         self, agent_metadata: NixlAgentMetadata
     ) -> None:
         super()._validate_remote_parallel_config(agent_metadata)
+        if self._reliable_push:
+            if (
+                agent_metadata.push_control_protocol != PROTOCOL
+                or not agent_metadata.push_control_endpoint
+            ):
+                raise PushControlError("Both peers must enable reliable push")
+            self._control_endpoints[agent_metadata.engine_id] = (
+                agent_metadata.push_control_endpoint
+            )
+        elif agent_metadata.push_control_protocol:
+            raise PushControlError("Peer requires reliable push control")
         local = (self.block_size, self._physical_blocks_per_logical_kv_block)
         remote = (
             agent_metadata.block_size,
@@ -178,6 +217,20 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             )
             self._push_writer_thread.start()
             logger.info("nixl-push-writer thread started (rank=%d)", self.tp_rank)
+        if self._reliable_push:
+            if not self._control_ready.wait(timeout=10):
+                raise PushControlError("Push control failed to bind")
+            self._check_control_error()
+            assert self._control is not None
+            assert self.xfer_handshake_metadata is not None
+            payload = self.xfer_handshake_metadata
+            agent = msgspec.msgpack.decode(
+                payload.agent_metadata_bytes, type=NixlAgentMetadata
+            )
+            agent.push_control_endpoint = self._control.endpoint
+            agent.push_control_protocol = PROTOCOL
+            payload.agent_metadata_bytes = msgspec.msgpack.encode(agent)
+            logger.info("Reliable push control ready: %s", self._control.endpoint)
 
     def _validate_remote_agent_handshake(
         self,
@@ -252,6 +305,11 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 self._reg_send_inbox.put((req_id, reg_data))
             self._push_writer_wake.set()
 
+        if self._reliable_push:
+            for req_id in metadata.push_cancellations:
+                self._control_cancels.put(req_id)
+            self._push_writer_wake.set()
+
         # Batch + lease tracking (same as pull).
         for req_id in metadata.reqs_in_batch:
             self._reqs_to_process.add(req_id)
@@ -285,6 +343,23 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
 
     def _push_writer_loop(self) -> None:
         sleep_s = _PUSH_WRITER_POLL_INTERVAL_MS / 1000.0
+        if self._reliable_push:
+            try:
+                extra = self.kv_transfer_config.get_from_extra_config
+                self._control = PushControl(
+                    self.engine_id,
+                    os.environ.get("VLLM_NIXL_SIDE_CHANNEL_HOST", "127.0.0.1"),
+                    self._reliable_start_write,
+                    lambda rid, ok: self._control_receives.put((rid, ok)),
+                    timeout=float(extra("push_registration_timeout", 120)),
+                    cancel_timeout=float(extra("push_cancel_timeout", 30)),
+                    retry=float(extra("push_control_retry_interval", 0.25)),
+                )
+            except Exception as error:
+                self._control_error = error
+                return
+            finally:
+                self._control_ready.set()
 
         while not self._push_writer_stop.is_set():
             try:
@@ -294,7 +369,11 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                         rid, rd = self._reg_send_inbox.get_nowait()
                     except queue.Empty:
                         break
-                    self._send_registration_to_p(rid, rd)
+                    if self._reliable_push:
+                        assert self._control is not None
+                        self._control.add_receive(rid, rd)
+                    else:
+                        self._send_registration_to_p(rid, rd)
 
                 # 2. Deferred P→D pushes whose handshake just completed; do xfer now
                 while True:
@@ -310,7 +389,11 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                         rid, blocks = self._finished_blocks_inbox.get_nowait()
                     except queue.Empty:
                         break
-                    matched = self._pop_matching_registration(rid)
+                    matched = (
+                        None
+                        if self._reliable_push
+                        else self._pop_matching_registration(rid)
+                    )
                     if matched is not None:
                         self._do_start_push_kv(rid, blocks, matched)
                     else:
@@ -328,24 +411,36 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                     self._push_finished_blocks.pop(rid, None)
                     self._pending_d_registrations.pop(rid, None)
 
+                if self._reliable_push:
+                    self._drive_reliable_control()
+
                 # 4. NIXL notifs: route PUSH_REG; forward the rest.
                 for notifs in self.nixl_wrapper.get_new_notifs().values():
                     for notif in notifs:
                         if notif.startswith(PUSH_REG_NOTIF_PREFIX):
+                            if self._reliable_push:
+                                raise PushControlError("Legacy PUSH_REG rejected")
                             self._handle_push_reg_notif(notif)
                         else:
                             self._pending_completion_notifs.put(notif)
-            except Exception:
+            except Exception as error:
+                if self._reliable_push:
+                    self._control_error = error
+                    logger.exception("Reliable push failed closed; blocks retained")
+                    break
                 logger.exception("nixl-push-writer error; continuing")
 
             # Self-poll only while there is no other wake source: P-side
             # finished blocks waiting for a D PUSH_REG match. All other
             # progress is event-driven (see module docstring).
-            if self._push_finished_blocks:
+            if self._push_finished_blocks or self._reliable_push:
                 self._push_writer_stop.wait(timeout=sleep_s)
             else:
                 self._push_writer_wake.wait()
                 self._push_writer_wake.clear()
+
+        if self._reliable_push and self._control is not None:
+            self._control.close()
 
     def _handle_push_reg_notif(self, notif: bytes) -> None:
         try:
@@ -570,6 +665,10 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             registration_data["decode_tp_size"],
         )
         if fut is not None:
+            if self._reliable_push:
+                # Admission already completed its handshake. A changed peer
+                # must not turn an empty handle list into a false completion.
+                raise PushControlError("Peer changed during WRITE admission")
 
             def _on_handshake(
                 f: Future[tuple[dict[tuple[int, int], str], float]],
@@ -850,6 +949,16 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         notifs are handled there. P learns of finished pushes from its WRITE
         handles, so this never reports finished sends.
         """
+        if self._reliable_push:
+            self._check_control_error()
+            while not self._control_receives.empty():
+                rid, success = self._control_receives.get_nowait()
+                if rid not in self._recving_metadata:
+                    raise PushControlError("Completion without receive metadata")
+                if success:
+                    self._recving_transfers.setdefault(rid, [])
+                else:
+                    self._failed_recv_reqs.put(rid)
         while True:
             try:
                 notif = self._pending_completion_notifs.get_nowait()
@@ -861,6 +970,9 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 self._handle_heartbeat(msg[len(HB_NOTIF_PREFIX) :])
                 continue
 
+            if self._reliable_push:
+                # Completion is trusted only after P releases all WRITE handles.
+                continue
             req_id, tp_size = msg.rsplit(":", 1)
 
             if (meta := self._recving_metadata.get(req_id)) is None:
@@ -909,6 +1021,11 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 for req_id in done_pushing - self._send_failures
                 if req_id in self._reqs_to_send or req_id in self._reqs_to_process
             }
+            if self._reliable_push:
+                for req_id in done_pushing:
+                    self._control_sends.put((req_id, req_id not in self._send_failures))
+                # Failed but fully drained sends can release P source blocks too.
+                successful.update(done_pushing)
             self._send_failures.difference_update(done_pushing | done_sending)
         # Expired requests were already reported, even if their WRITEs finish later.
         done_pushing = successful
@@ -926,3 +1043,71 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             self._push_writer_wake.set()
 
         return results
+
+    def _check_control_error(self) -> None:
+        if self._control_error is not None:
+            raise PushControlError(
+                "Reliable push lost quiescence proof; refusing KV block reuse"
+            ) from self._control_error
+
+    def _drive_reliable_control(self) -> None:
+        assert self._control is not None
+        while not self._control_cancels.empty():
+            self._control.cancel(self._control_cancels.get_nowait())
+        while not self._control_sends.empty():
+            rid, success = self._control_sends.get_nowait()
+            self._control.complete_send(rid, success)
+        for rid, receive in list(self._control.receives.items()):
+            if receive.endpoint:
+                continue
+            reg = receive.registration
+            if (reg["remote_tp_size"], reg.get("remote_pp_size", 1)) != (1, 1):
+                raise PushControlError("Reliable peer must have TP/PP=1")
+            future = self._ensure_handshake(
+                reg["remote_engine_id"],
+                reg["remote_host"],
+                reg["remote_port"],
+                1,
+                notif_agents_only=True,
+            )
+            if future is None:
+                endpoint = self._control_endpoints[reg["remote_engine_id"]]
+                self._control.connect_receive(rid, endpoint)
+        self._control.tick()
+        now = time.monotonic()
+        if now >= self._control_next_log:
+            logger.info(
+                "Reliable push control: counters=%s pending_recv=%d "
+                "active_write=%d terminal_records=%d",
+                dict(self._control.counters),
+                sum(not r.releasing for r in self._control.receives.values()),
+                len(self._control.owners),
+                sum(len(p.sends) for p in self._control.peers.values()),
+            )
+            self._control_next_log = now + 60
+
+    def _reliable_start_write(self, registration: dict[str, Any]) -> bool:
+        rid = registration["remote_request_id"]
+        blocks = self._push_finished_blocks.get(rid)
+        if blocks is None:
+            return False
+        if registration["decode_tp_size"] != 1:
+            raise PushControlError("Reliable peer must have TP=1")
+        future = self._ensure_handshake(
+            registration["decode_engine_id"],
+            registration["decode_host"],
+            registration["decode_port"],
+            1,
+        )
+        if future is not None:
+            return False
+        with self._sending_transfers_lock:
+            if rid not in self._reqs_to_send and rid not in self._reqs_to_process:
+                return False
+            # Pin against lease expiry before leaving the lock to submit.
+            self._inflight_pushes[rid] = registration["decode_engine_id"]
+            self._push_finished_blocks.pop(rid)
+            self._do_start_push_kv(rid, blocks, registration)
+            # Even zero-handle and submission-failure cases need an outcome.
+            self._sending_transfers.setdefault(rid, [])
+        return True
