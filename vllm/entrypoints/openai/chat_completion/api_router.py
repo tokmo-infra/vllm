@@ -84,7 +84,7 @@ async def create_chat_completion(request: ChatCompletionRequest, raw_request: Re
     elif isinstance(generator, ChatCompletionResponse):
         payload = generator.model_dump()
         if request._deepseek_chat:
-            payload = deepseek_v41.wire_fields(payload)
+            payload = deepseek_v41.wire_fields(payload, request)
         return JSONResponse(
             content=payload,
             headers=metrics_header(metrics_header_format),

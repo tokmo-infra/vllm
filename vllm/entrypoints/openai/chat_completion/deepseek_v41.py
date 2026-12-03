@@ -47,10 +47,16 @@ def prepare_request(request: ChatCompletionRequest) -> None:
     request._deepseek_chat = True
 
 
-def wire_fields(payload: dict[str, Any]) -> dict[str, Any]:
+def wire_fields(
+    payload: dict[str, Any], request: ChatCompletionRequest
+) -> dict[str, Any]:
+    thinking = (request.chat_template_kwargs or {}).get("thinking", True)
     for choice in payload["choices"]:
         part = choice["message"] if "message" in choice else choice["delta"]
-        if "reasoning" in part:
+        if not thinking:
+            part.pop("reasoning", None)
+            part.pop("reasoning_content", None)
+        elif "reasoning" in part:
             part.setdefault("reasoning_content", part["reasoning"])
     usage = payload.get("usage")
     if usage:
@@ -75,7 +81,8 @@ async def stream_chunks(
             yield chunk.model_dump()
             return
         payload = wire_fields(
-            chunk.model_dump(exclude_unset=True, exclude_none=not chunk.choices)
+            chunk.model_dump(exclude_unset=True, exclude_none=not chunk.choices),
+            request,
         )
         if not chunk.choices:
             if terminal is None or not payload.get("usage"):

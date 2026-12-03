@@ -25,7 +25,11 @@ def test_deepseek_chat_wire_contract():
         httpx.Client(timeout=60) as client,
     ):
         url = server.url_for("v1", "chat", "completions")
-        body = {"model": name, "messages": [{"role": "user", "content": "Reply OK"}]}
+        body = {
+            "model": name,
+            "messages": [{"role": "user", "content": "Reply OK"}],
+            "temperature": 0,
+        }
         invalid_options: list[dict[str, Any]] = [
             {"max_tokens": 393217},
             {"thinking": {"type": "invalid"}},
@@ -33,31 +37,54 @@ def test_deepseek_chat_wire_contract():
         ]
         for bad in invalid_options:
             assert client.post(url, json={**body, **bad}).status_code == 400
-        result = client.post(url, json={**body, "max_tokens": 2})
-        result.raise_for_status()
-        assert "reasoning_content" in result.json()["choices"][0]["message"]
         import json
 
-        for include_usage in (True, False):
-            stream = client.post(
-                url,
-                json={
-                    **body,
-                    "max_tokens": 2,
-                    "stream": True,
-                    "stream_options": {"include_usage": include_usage},
-                },
-            )
-            stream.raise_for_status()
-            events = [
-                line[6:] for line in stream.iter_lines() if line.startswith("data: ")
-            ]
-            assert events.pop() == "[DONE]"
-            chunks = list(map(json.loads, events))
-            assert all(len(chunk["choices"]) == 1 for chunk in chunks)
-            assert all(("usage" in chunk) == include_usage for chunk in chunks[:-1])
-            assert chunks[-1]["usage"]["completion_tokens"] > 0
-            assert chunks[-1]["choices"][0]["finish_reason"] in {"stop", "length"}
+        modes: list[tuple[dict[str, Any], bool]] = [
+            ({}, True),
+            ({"thinking": {"type": "enabled"}}, True),
+            ({"thinking": {"type": "disabled"}}, False),
+            ({"reasoning_effort": "none"}, False),
+            ({"chat_template_kwargs": {"enable_thinking": False}}, False),
+            ({"thinking": {"type": "disabled"}, "reasoning_effort": "high"}, False),
+            ({"thinking": {"type": "enabled"}, "reasoning_effort": "none"}, True),
+        ]
+        reasoning_fields = {"reasoning", "reasoning_content"}
+        for options, thinking in modes:
+            request_body = {**body, "max_tokens": 2, **options}
+            result = client.post(url, json=request_body)
+            result.raise_for_status()
+            message = result.json()["choices"][0]["message"]
+            if thinking:
+                assert reasoning_fields <= message.keys()
+            else:
+                assert reasoning_fields.isdisjoint(message), message
+
+            for include_usage in (True, False):
+                stream = client.post(
+                    url,
+                    json={
+                        **request_body,
+                        "stream": True,
+                        "stream_options": {"include_usage": include_usage},
+                    },
+                )
+                stream.raise_for_status()
+                events = [
+                    line[6:]
+                    for line in stream.iter_lines()
+                    if line.startswith("data: ")
+                ]
+                assert events.pop() == "[DONE]"
+                chunks = list(map(json.loads, events))
+                assert all(len(chunk["choices"]) == 1 for chunk in chunks)
+                if not thinking:
+                    assert all(
+                        reasoning_fields.isdisjoint(chunk["choices"][0]["delta"])
+                        for chunk in chunks
+                    )
+                assert all(("usage" in chunk) == include_usage for chunk in chunks[:-1])
+                assert chunks[-1]["usage"]["completion_tokens"] > 0
+                assert chunks[-1]["choices"][0]["finish_reason"] in {"stop", "length"}
 
 
 @pytest.fixture(scope="module")

@@ -38,6 +38,8 @@ We currently support the following OpenAI APIs:
 
 When serving `deepseek-v4.1-flash` or `deepseek-v4.1-flash-1017`, Chat Completions exposes reasoning under both `reasoning` and `reasoning_content`. Measured prompt cache hits and misses are available in `usage.prompt_cache_hit_tokens` and `usage.prompt_cache_miss_tokens`. Streaming returns usage alongside the final choice, including when `stream_options.include_usage` is false. The Chat output budget accepts 1 through 393216 tokens, subject to the available context window.
 
+When thinking is disabled, both `reasoning` and `reasoning_content` are omitted from response messages and streaming deltas, including when their values would otherwise be null or empty. Use `thinking: {"type": "disabled"}` or `reasoning_effort: "none"`; an explicit `thinking` setting takes precedence over `reasoning_effort`.
+
 ## Completions API
 
 In your terminal, you can [install](../../getting_started/installation/README.md) vLLM, then start the server with the [`vllm serve`](../../configuration/serve_args.md) command. (You can also use our [Docker](../../deployment/docker.md) image.)
