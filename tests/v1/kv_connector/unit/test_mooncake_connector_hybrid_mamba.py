@@ -48,7 +48,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheLayout,
     MambaSpec,
 )
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
 
 from .test_mooncake_connector import _stub_worker_shutdown, patch_worker_dependencies
 from .utils import (
@@ -99,10 +99,13 @@ def make_hybrid_gdn_kv_cache_config(
     )
 
 
-def make_hybrid_gdn_scheduler(kv_role: str) -> MooncakeConnectorScheduler:
+def make_hybrid_gdn_scheduler(
+    kv_role: str, kv_connector_extra_config: dict | None = None
+) -> MooncakeConnectorScheduler:
     vllm_config = create_vllm_config(
         kv_connector="MooncakeConnector",
         kv_role=kv_role,
+        kv_connector_extra_config=kv_connector_extra_config,
     )
     vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = False
     return MooncakeConnectorScheduler(
@@ -112,6 +115,62 @@ def make_hybrid_gdn_scheduler(kv_role: str) -> MooncakeConnectorScheduler:
             vllm_config.cache_config.block_size
         ),
     )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("handoff_enabled", [False, True])
+@pytest.mark.parametrize("transfer_id", [None, "proxy-transfer"])
+@pytest.mark.parametrize("aborted", [False, True])
+def test_hybrid_request_handoff(handoff_enabled, transfer_id, aborted):
+    """A router can hand P's result to D without owning the transfer protocol."""
+    extra = (
+        {"request_handoff_bootstrap_address": "192.0.2.1:8998"}
+        if handoff_enabled
+        else {}
+    )
+    producer = make_hybrid_gdn_scheduler("kv_producer", extra)
+    request = create_request(num_tokens=32, do_remote_decode=True)
+    assert request.kv_transfer_params is not None
+    if transfer_id:
+        request.kv_transfer_params["transfer_id"] = transfer_id
+    producer.on_new_request(request)
+    assigned_id = request.kv_transfer_params.get("transfer_id")
+    if handoff_enabled:
+        assert assigned_id
+        if transfer_id:
+            assert assigned_id == transfer_id
+        producer.on_new_request(request)
+        assert request.kv_transfer_params["transfer_id"] == assigned_id
+        assert request.num_prompt_tokens == 31
+        other = create_request(request_id=2, do_remote_decode=True)
+        producer.on_new_request(other)
+        assert other.kv_transfer_params is not None
+        assert other.kv_transfer_params["transfer_id"] != assigned_id
+
+    request.status = (
+        RequestStatus.FINISHED_ABORTED
+        if aborted
+        else RequestStatus.FINISHED_LENGTH_CAPPED
+    )
+    delayed, params = producer.request_finished(request, ([1, 2], [3]))
+    assert delayed is (not aborted and bool(assigned_id))
+    if not handoff_enabled or aborted:
+        assert params is None
+        return
+
+    assert params == {
+        "do_remote_decode": False,
+        "do_remote_prefill": True,
+        "transfer_id": assigned_id,
+        "remote_engine_id": "test-engine",
+        "remote_bootstrap_addr": "http://192.0.2.1:8998",
+    }
+    consumer = make_hybrid_gdn_scheduler("kv_consumer")
+    decode = create_request(num_tokens=32)
+    decode.kv_transfer_params = params
+    consumer.on_new_request(decode)
+    assert consumer.get_num_new_matched_tokens(decode, 0) == (31, True)
+    assert decode.num_prompt_tokens == 32
 
 
 @pytest.mark.cpu_test

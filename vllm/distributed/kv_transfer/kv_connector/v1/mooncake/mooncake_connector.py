@@ -78,7 +78,13 @@ from vllm.logger import init_logger
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
-from vllm.utils.network_utils import get_ip, make_zmq_path, make_zmq_socket
+from vllm.utils.network_utils import (
+    get_ip,
+    join_host_port,
+    make_zmq_path,
+    make_zmq_socket,
+    split_host_port,
+)
 from vllm.utils.torch_utils import is_non_overlapping_and_dense
 from vllm.utils.vmm_driver import CudaVmmDriver, get_vmm_driver
 from vllm.v1.attention.backend import AttentionMetadata
@@ -1040,6 +1046,20 @@ class MooncakeConnectorScheduler:
         self.kv_cache_config = kv_cache_config
 
         assert vllm_config.kv_transfer_config
+        self.engine_id = engine_id
+        self._request_handoff_bootstrap_addr: str | None = None
+        handoff_address = vllm_config.kv_transfer_config.get_from_extra_config(
+            "request_handoff_bootstrap_address", None
+        )
+        if handoff_address is not None:
+            host, port = split_host_port(handoff_address)
+            if not host or not 1 <= port <= 65535:
+                raise ValueError(
+                    "request_handoff_bootstrap_address must specify a host and port"
+                )
+            self._request_handoff_bootstrap_addr = (
+                f"http://{join_host_port(host, port)}"
+            )
         self.is_kv_producer: bool = (
             vllm_config.kv_transfer_config.kv_role == "kv_producer"
         )
@@ -1154,12 +1174,11 @@ class MooncakeConnectorScheduler:
 
     def on_new_request(self, request: "Request") -> None:
         params = request.kv_transfer_params
-        if (
-            params is not None
-            and params.get("do_remote_decode")
-            and (self._has_mamba or self._bounded_replay)
-        ):
-            self._truncate_mamba_request_for_prefill(request)
+        if params is not None and params.get("do_remote_decode"):
+            if self._request_handoff_bootstrap_addr and not params.get("transfer_id"):
+                params["transfer_id"] = secrets.token_hex(16)
+            if self._has_mamba or self._bounded_replay:
+                self._truncate_mamba_request_for_prefill(request)
 
         if (
             self._kv_lease_duration is not None
@@ -1377,6 +1396,14 @@ class MooncakeConnectorScheduler:
                 self.get_sw_clipped_blocks(block_ids),
             )
 
+        if self._request_handoff_bootstrap_addr is not None:
+            return delay_free_blocks, {
+                "do_remote_decode": False,
+                "do_remote_prefill": True,
+                "transfer_id": params["transfer_id"],
+                "remote_engine_id": self.engine_id,
+                "remote_bootstrap_addr": self._request_handoff_bootstrap_addr,
+            }
         return delay_free_blocks, None
 
 
