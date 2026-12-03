@@ -37,12 +37,22 @@ launch = json.loads((run / "launch-receipt.json").read_text())
 assert not args.expected_run_id or launch["run_id"] == args.expected_run_id, (
     "Run identity mismatch"
 )
-state = json.loads(
-    subprocess.check_output(
-        ["docker", "inspect", "--format", "{{json .State}}", launch["container"]],
-        text=True,
-    )
+user_stop = run / "user-stop.json"
+inspection = subprocess.run(
+    ["docker", "inspect", "--format", "{{json .State}}", launch["container"]],
+    capture_output=True,
+    text=True,
 )
+if inspection.returncode == 0:
+    state = json.loads(inspection.stdout)
+elif user_stop.is_file():
+    stopped = json.loads(user_stop.read_text())
+    assert stopped["run_id"] == launch["run_id"]
+    assert stopped["container_id"] == launch["container_id"]
+    state = stopped["state_after"]
+    assert not state["Running"], "Stop receipt must record a stopped container"
+else:
+    raise RuntimeError(inspection.stderr.strip())
 stamp = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y%m%dT%H%M%S%z")
 kind = "sample" if args.sample_minutes else "formal"
 destination = run / "reports" / f"{stamp}-{kind}"
@@ -97,9 +107,13 @@ shutil.copyfile(
     run / "server-metrics.jsonl.gz", destination / "server-metrics.jsonl.gz"
 )
 counts = json.loads((destination / "compact-status.json").read_text())["counts"]
+if user_stop.is_file():
+    shutil.copyfile(user_stop, destination / user_stop.name)
 status = (
     "running"
     if state["Running"]
+    else "cancelled"
+    if user_stop.is_file()
     else (
         "failed"
         if state["ExitCode"] or counts.get("failed")

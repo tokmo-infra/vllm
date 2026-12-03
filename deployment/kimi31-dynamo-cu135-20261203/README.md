@@ -24,10 +24,18 @@ checks and the deployment sequence. All role scripts default to dry-run.
 
 Validation: 241 related CPU tests passed, with local mock-worker teardown
 warnings recorded in [the receipt](experiment/validation/mooncake-handoff.json).
-P92 + D93 are deployed. Real native gRPC/Mooncake PD requests, SSE, tool calls,
+P92 + D93 were deployed. Real native gRPC/Mooncake PD requests, SSE, tool calls,
 and a Store reload after GPU cache reset passed. Store keeps the live DS quotas:
-L2 2,592 GiB; L3 49,160 GiB. The C160/A240 SWE768 second run is in progress;
-the first run retained 768 HTTP 400 failures caused by obsolete session_latest
-request-body fields, now removed. Dynamo session affinity headers remain stable
-within each session and match the DS benchmark adapter.
+L2 2,592 GiB; L3 49,160 GiB. The C160/A240 SWE768 second run and all 19 experiment
+service containers were stopped at the user's request on December 3. The run
+recorded 12,016 successes, one HTTP 400 and 240 cancellations; other services
+and SSD files were preserved. The first run retained 768 HTTP 400 failures
+caused by obsolete session_latest request-body fields, now removed. Dynamo
+session affinity headers remain stable within each session and match DS.
+
+[Matched-window comparison](experiment/validation/performance-comparison-20261203/performance.md)
+uses minutes 21–31 after reaching C160 in both runs: mean TTFT improved 41.22%
+and P99 improved 62.00%, while output TPM decreased 2.63% and mean TPOT increased
+5.74%. This is a temporary sample before 40% progress, with different images and
+L2 capacities; it does not establish a throughput gain or isolate Dynamo's cost.
 AI assistance was used to implement and validate these changes.

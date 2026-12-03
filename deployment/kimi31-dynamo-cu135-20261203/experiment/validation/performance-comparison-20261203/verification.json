@@ -1,0 +1,28 @@
+{
+  "passed": true,
+  "results": [
+    {
+      "label": "baseline",
+      "successes": 3519,
+      "window_verified": true,
+      "usage_totals_verified": true,
+      "request_percentiles_verified": true,
+      "target_concurrency_verified": true
+    },
+    {
+      "label": "dynamo",
+      "successes": 3359,
+      "window_verified": true,
+      "usage_totals_verified": true,
+      "request_percentiles_verified": true,
+      "target_concurrency_verified": true
+    }
+  ],
+  "client_identity_match": true,
+  "dataset_identity_match": true,
+  "pipeline_equal_except_endpoint_and_output_path": true,
+  "input_sha256": {
+    "baseline": "95e0d80a47762072abdca2e201df9516f252bed1f369c5c2d9cfb6511b12553b",
+    "dynamo": "709d07ccbbf7c691972873b2bb91dafe2fdce6514f61921458b2fe0d028f7d14"
+  }
+}

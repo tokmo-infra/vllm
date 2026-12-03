@@ -1,0 +1,14 @@
+{
+  "node": "b300-92",
+  "metrics": {
+    "master_allocated_bytes": 2612421087232.0,
+    "master_total_capacity_bytes": 2783138807808.0,
+    "master_allocated_file_size_bytes": 3176678777856.0,
+    "master_total_file_capacity_bytes": 52785148067840.0,
+    "file_cache_hit_nums_": 1032.0,
+    "file_cache_hit_bytes_total": 20366360576.0
+  },
+  "l3_gib": 49160,
+  "quotas_unchanged": true,
+  "metrics_sha256": "ed16c563bebb47079a68fa1680cab7dc88f212a15677198e92affc4a6d8b8586"
+}

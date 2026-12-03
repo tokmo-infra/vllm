@@ -1,0 +1,70 @@
+{
+  "method": "Last 10 full minutes before user stop; align elapsed time from first C160 in both runs; no peak selection.",
+  "start_minute": 21,
+  "end_minute": 31,
+  "formal": false,
+  "datasets_match": true,
+  "sources": {
+    "baseline": {
+      "directory": "/Users/librua/PycharmProjects/ai-infra/notes/vllm-pd/kimi3.1/experiment-b300-1p1d-p0p1-20261201/performance/c160-a240-swe768-20261201/result/run-002/reports/20261201T192636+0800-formal-live",
+      "command": [
+        "/Users/librua/PycharmProjects/ai-infra/repos/vllm/.venv/bin/python",
+        "/Users/librua/PycharmProjects/ai-infra/notes/vllm-pd/kimi3.1/experiment-b300-1p1d-p0p1-20261201/performance/c160-a240-swe768-20261201/analyze_1p1d.py",
+        "/Users/librua/PycharmProjects/ai-infra/notes/vllm-pd/kimi3.1/experiment-b300-1p1d-dynamo-20261203/performance/c160-a240-swe768-20261203/result/run-002/comparison-20261203/baseline",
+        "--status",
+        "running",
+        "--selected-start-ns",
+        "2744965523191747",
+        "--selected-end-ns",
+        "2745565523191747"
+      ],
+      "sha256": {
+        "turns.bin": "95e0d80a47762072abdca2e201df9516f252bed1f369c5c2d9cfb6511b12553b",
+        "in-flight.bin": "9b9ceb4549536d1a32c73b2f7d2c90bd5ec03670c1fbf7aebc0e96caf297e704",
+        "active-sessions.bin": "a98bd208fd79af281c53b6e3a90be6b7c93de7473be8f12483eb92b817e163f3",
+        "server-metrics.jsonl.gz": "1613a82f5b9404a351855748b0bde5a62d4f2329d78b159d43532bd4a55f28c5",
+        "compact-status.json": "c93e3fcaa2448fb6623d0a8720beed6d469d3a92007eaac767b13159bad31eb9",
+        "compact-format.json": "4169e5f3bf93b88b60d85b7410dc495be70dea508e61d27f32251a7e0de7894d",
+        "measurement-start.json": "cebe75b71aa54d5e133627a120b004b67bff18516a5d5e66943819eff00cdfa1",
+        "benchmark-config.json": "d628f8da4811611504252d91c53667c33d34bb36c5fa8f9e3fa7a139b9c24e61",
+        "prepared-cache.json": "be30976c4cec55d0fd430e0b647371767b044093f1a8dd5b035df73557350eec",
+        "launch-receipt.json": "b02ac7e316bacde6e5f91cd86446bf7d0f3bf55c93a246ddde5919315c729f53"
+      },
+      "run_id": "run-d26d3507b270"
+    },
+    "dynamo": {
+      "directory": "/Users/librua/PycharmProjects/ai-infra/notes/vllm-pd/kimi3.1/experiment-b300-1p1d-dynamo-20261203/performance/c160-a240-swe768-20261203/result/run-002",
+      "command": [
+        "/Users/librua/PycharmProjects/ai-infra/repos/vllm/.venv/bin/python",
+        "/Users/librua/PycharmProjects/ai-infra/notes/vllm-pd/kimi3.1/experiment-b300-1p1d-dynamo-20261203/performance/c160-a240-swe768-20261203/analyze_1p1d.py",
+        "/Users/librua/PycharmProjects/ai-infra/notes/vllm-pd/kimi3.1/experiment-b300-1p1d-dynamo-20261203/performance/c160-a240-swe768-20261203/result/run-002/comparison-20261203/dynamo",
+        "--status",
+        "cancelled",
+        "--selected-start-ns",
+        "2919013926373995",
+        "--selected-end-ns",
+        "2919613926373995"
+      ],
+      "sha256": {
+        "turns.bin": "709d07ccbbf7c691972873b2bb91dafe2fdce6514f61921458b2fe0d028f7d14",
+        "in-flight.bin": "94a7be356bfe2c8da5e705d346f6f8c4637ccd05369a6dc857aa8b85b289be70",
+        "active-sessions.bin": "e5a688d43d684fb23066fd89e9c38afb0e6788e22583c36234260eb2560d11f2",
+        "server-metrics.jsonl.gz": "8b73ca010ce2a67a569d426cc375db967bc77e470739187d03d3e5765a6b36d7",
+        "compact-status.json": "f0c2058b53223d4bec6d8addfa294835f92127b1f878de4621b3bab24a6e79f0",
+        "compact-format.json": "4169e5f3bf93b88b60d85b7410dc495be70dea508e61d27f32251a7e0de7894d",
+        "measurement-start.json": "aada701a137f9e9a22be18680a8efb3fec3cb757b57b2d382a630b33d360d4fc",
+        "benchmark-config.json": "84bc7a5e9ff21aa371def41b4939f1f7e73dbb453898b1ce0d57588bc6fb6051",
+        "prepared-cache.json": "3a3df551df8f46a656dcbeedc2494573e265907937902b7b1d01a4bda615b931",
+        "launch-receipt.json": "8cd52ed4bfa9d81b32429f6a12e849a46aebab353f507554dace7b2fd0843bcd"
+      },
+      "run_id": "run-fc6fd4e021a7"
+    }
+  },
+  "formal_threshold_reached_in_current_run": false,
+  "comparison_limits": [
+    "Different engine images and serving stacks; not an isolated Dynamo or Mooncake transport A/B.",
+    "Old L2 3936 GiB versus new L2 2592 GiB; both L3 49160 GiB.",
+    "Same source data and scheduler do not guarantee identical completed-request cohorts or natural output lengths.",
+    "Only 31 complete loaded minutes before cancellation; no formal 40%-onward comparison."
+  ]
+}

@@ -1,6 +1,8 @@
 # Kimi K3.1 Pro · B300 1P1D Dynamo + vLLM 实验
 
-配置基于 `../production-b300-2p2d-20261120` R9.1，Dynamo 参考 DS 的 2026-12-02 实验。**本目录启动 P92 + D93，共 16 张 B300；已部署并替换原 DS 实验，普通/流式/工具调用及 Mooncake Store 回载验收通过。C160/A240 SWE768 正在进行，最终结果以本轮回执为准。**
+配置基于 `../production-b300-2p2d-20261120` R9.1，Dynamo 参考 DS 的 2026-12-02 实验。**本目录部署 P92 + D93，共 16 张 B300；已替换原 DS 实验并通过普通/流式/工具调用及 Mooncake Store 回载验收。C160/A240 SWE768 于 2026-12-03 17:42:11 按用户要求停止，模型与本轮配套组件随后全部停止。**
+
+[同负载对比](validation/performance-comparison-20261203/performance.md)：对齐旧 1P1D 达到 C160 后第 21–31 分钟，平均 TTFT 降低 41.22%，P99 降低 62.00%；输出 TPM 下降 2.63%，平均 TPOT 增加 5.74%。本轮尚未达到 40% 正式统计起点，属于临时抽样，不能据此认定整体吞吐提升。
 
 链路：客户端 → Dynamo frontend → Dynamo native sidecar → vllm-rs gRPC → vLLM engine。P→D 用 MooncakeConnector RDMA，P 的外部 KV offload 继续用 MooncakeStore。视频暂不实现。
 
@@ -43,7 +45,7 @@ P 保留 `lookup_async=true`、`load_async=true`、`lookup_timeout_s=30.0`、sel
 
 Dynamo 固定官方 `1.8.0.dev20261202` wheel；fastokens、8,000,000,000-byte tokenizer cache 沿用 DS；路由亲和 TTL 为 14,400 秒。Dynamo 使用 kimi_k3 reasoning/tool parser，vllm-rs parser 为 none。
 
-本地校验包括 19 条命令 dry-run、29 份基线快照、镜像来源摘要、P/D 源码 CLI 解析。无需重编 Rust/CUDA 或构建新镜像；engine-entrypoint 会先校验并安装 Python 覆盖文件。两台容器 CLI 与 TP8/DCP8 初始化通过，16 张 GPU 已就绪，真实请求已验证 Mooncake P→D。清空 GPU 缓存后，28,771-token 请求从 Store 复用 28,672 token，客户端 cached_tokens 与 P 侧外部计数一致。旧生产三协议、图片、usage 等结果不能直接沿用；视频不在本轮范围。
+本地校验包括 19 条命令 dry-run、29 份基线快照、镜像来源摘要、P/D 源码 CLI 解析。无需重编 Rust/CUDA 或构建新镜像；engine-entrypoint 会先校验并安装 Python 覆盖文件。两台容器 CLI 与 TP8/DCP8 初始化通过，部署期间 16 张 GPU 完成真实 Mooncake P→D 请求。清空 GPU 缓存后，28,771-token 请求从 Store 复用 28,672 token，客户端 cached_tokens 与 P 侧外部计数一致。旧生产三协议、图片、usage 等结果不能直接沿用；视频不在本轮范围。
 
 `topology.json` 和 `launch-templates.json` 生成启动脚本，默认 dry-run。后续部署步骤见 COMMANDS；不会自动停生产服务。包内 wheels 为本轮固定版本，bin 为 DS 的 etcd 固定资产副本，reference 为历史证据，SHA256SUMS 为本次文件摘要。
 
@@ -62,5 +64,6 @@ D 通过 bootstrap 查询 P 的 8 个 TP worker；实际 KV 由 P 通过 Mooncak
 - DS 的 10 月 10 日 Dynamo wheel 拒绝 Kimi 工具使用的 visible stop token IDs。12 月 2 日官方 wheel 已通过真实工具调用；前端监控在 `39620/metrics`，Store 监控仍限定 92 的 `127.0.0.1:21503`。
 - 首轮 `run-f45047a724bf` 因压测入口遗留的 session_latest 请求字段失败：0 成功、768 个 HTTP 400，无有效性能窗口。已移除这些字段，保留 Dynamo 会话路由头，三个真实 SWE 请求通过后冷重置并启动第 2 轮。
 - 语料固定前 768 个会话、67,716 轮；C160/A240 为一组负载，正式统计从 40% 且并发达标后开始。性能报告按 `notes/vllm-pd/PERFORMANCE_OUTPUT.md` 的两表口径。
+- 第 2 轮 `run-fc6fd4e021a7` 按用户要求停止：成功 12,016、HTTP 400 失败 1、取消 240。错误请求已定位，根因尚未确认；未在停止后重启或重放。停止时所有 19 个本轮服务容器均退出，16 张 GPU 释放，其他保留服务未动，SSD 文件未删除。
 
-证据：[功能验收](validation/service-acceptance.json)、[真实语料请求验收](validation/corpus-requests.json)、[冷重置](validation/cold-reset-run002.json)。运行数据在 `performance/c160-a240-swe768-20261203/result/`，不提交原始语料或大体积结果。
+证据：[功能验收](validation/service-acceptance.json)、[真实语料请求验收](validation/corpus-requests.json)、[冷重置](validation/cold-reset-run002.json)、[压测停止](validation/benchmark-stopped-run002.json)、[92 停服](validation/service-stopped-92.json)、[93 停服](validation/service-stopped-93.json)。运行数据在 `performance/c160-a240-swe768-20261203/result/`，不提交原始语料或大体积结果。

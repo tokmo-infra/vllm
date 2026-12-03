@@ -2,7 +2,7 @@
   "status": "passed",
   "scope": "local static validation only; no remote or GPU execution",
   "counts": {
-    "json_files": 42,
+    "json_files": 51,
     "python_files": 23,
     "shell_files": 22,
     "dry_run_commands": 19,

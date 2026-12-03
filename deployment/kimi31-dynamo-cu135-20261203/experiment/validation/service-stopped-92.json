@@ -1,0 +1,493 @@
+{
+  "reason": "user_requested_stop",
+  "node": 92,
+  "started_at_unix": 1796291014.5127585,
+  "before": [
+    {
+      "name": "kimi31-b300-1p1d-dyn-20261203-frontend",
+      "id": "f1d2f8d79b80b4e3fb5ee07b911b08f669539c01273de9eeebc5a48544d74ebb",
+      "state": {
+        "Status": "running",
+        "Running": true,
+        "Paused": false,
+        "Restarting": false,
+        "OOMKilled": false,
+        "Dead": false,
+        "Pid": 2176944,
+        "ExitCode": 0,
+        "Error": "",
+        "StartedAt": "2026-12-03T09:10:46.869369725Z",
+        "FinishedAt": "2026-12-03T09:10:46.832753148Z"
+      },
+      "image_id": "sha256:a86b02fd42b62d1ebc1804f96e276b3b46999addba44b615ec083548cd7ee2d9"
+    },
+    {
+      "name": "kimi31-b300-1p1d-dyn-20261203-sidecar-prefill-92",
+      "id": "22ecab93783990f29f93e51ecd5eb5e7c8116d55df2af02b6ce346c7b19ef3c6",
+      "state": {
+        "Status": "running",
+        "Running": true,
+        "Paused": false,
+        "Restarting": false,
+        "OOMKilled": false,
+        "Dead": false,
+        "Pid": 2171354,
+        "ExitCode": 0,
+        "Error": "",
+        "StartedAt": "2026-12-03T08:56:10.825068379Z",
+        "FinishedAt": "2026-12-03T08:56:10.793737254Z"
+      },
+      "image_id": "sha256:a86b02fd42b62d1ebc1804f96e276b3b46999addba44b615ec083548cd7ee2d9"
+    },
+    {
+      "name": "kimi31-b300-1p1d-dyn-20261203-prefill-92",
+      "id": "ee5ac9b8260373c74d569d289ad646f5ffe14623364c3a01b0c937443406b267",
+      "state": {
+        "Status": "running",
+        "Running": true,
+        "Paused": false,
+        "Restarting": false,
+        "OOMKilled": false,
+        "Dead": false,
+        "Pid": 2140934,
+        "ExitCode": 0,
+        "Error": "",
+        "StartedAt": "2026-12-03T08:18:59.219763883Z",
+        "FinishedAt": "0001-01-01T00:00:00Z"
+      },
+      "image_id": "sha256:a86b02fd42b62d1ebc1804f96e276b3b46999addba44b615ec083548cd7ee2d9"
+    },
+    {
+      "name": "kimi31-b300-1p1d-dyn-20261203-owner-92-5",
+      "id": "34f651b6e4189c3de9fb058bf1593c454aefa3d6d53b9ed4eda81e2c12d9ab01",
+      "state": {
+        "Status": "running",
+        "Running": true,
+        "Paused": false,
+        "Restarting": false,
+        "OOMKilled": false,
+        "Dead": false,
+        "Pid": 2135927,
+        "ExitCode": 0,
+        "Error": "",
+        "StartedAt": "2026-12-03T08:12:47.454221243Z",
+        "FinishedAt": "0001-01-01T00:00:00Z"
+      },
+      "image_id": "sha256:a2071779007d3e9d17c59afc4555eb0afa471f437858cd849026122e81add9fa"
+    },
+    {
+      "name": "kimi31-b300-1p1d-dyn-20261203-owner-92-4",
+      "id": "5d87413e4c12632effb53db8d78858490fa1d3e93b8affa4cae1ab67f2435b31",
+      "state": {
+        "Status": "running",
+        "Running": true,
+        "Paused": false,
+        "Restarting": false,
+        "OOMKilled": false,
+        "Dead": false,
+        "Pid": 2135179,
+        "ExitCode": 0,
+        "Error": "",
+        "StartedAt": "2026-12-03T08:12:40.986975446Z",
+        "FinishedAt": "0001-01-01T00:00:00Z"
+      },
+      "image_id": "sha256:a2071779007d3e9d17c59afc4555eb0afa471f437858cd849026122e81add9fa"
+    },
+    {
+      "name": "kimi31-b300-1p1d-dyn-20261203-owner-92-3",
+      "id": "c26ff1501fdc41a40686f79e7a12da70a3824aecc475adaedceb9ab6b3623534",
+      "state": {
+        "Status": "running",
+        "Running": true,
+        "Paused": false,
+        "Restarting": false,
+        "OOMKilled": false,
+        "Dead": false,
+        "Pid": 2131971,
+        "ExitCode": 0,
+        "Error": "",
+        "StartedAt": "2026-12-03T08:11:57.93039417Z",
+        "FinishedAt": "0001-01-01T00:00:00Z"
+      },
+      "image_id": "sha256:a2071779007d3e9d17c59afc4555eb0afa471f437858cd849026122e81add9fa"
+    },
+    {
+      "name": "kimi31-b300-1p1d-dyn-20261203-owner-92-2",
+      "id": "9f7e69a0aa40aac919802e8df7760e630370b2a8b3242d4815bc0dc5e6af93f1",
+      "state": {
+        "Status": "running",
+        "Running": true,
+        "Paused": false,
+        "Restarting": false,
+        "OOMKilled": false,
+        "Dead": false,
+        "Pid": 2125554,
+        "ExitCode": 0,
+        "Error": "",
+        "StartedAt": "2026-12-03T08:10:54.545255414Z",
+        "FinishedAt": "0001-01-01T00:00:00Z"
+      },
+      "image_id": "sha256:a2071779007d3e9d17c59afc4555eb0afa471f437858cd849026122e81add9fa"
+    },
+    {
+      "name": "kimi31-b300-1p1d-dyn-20261203-owner-92-1",
+      "id": "6e405fb475bb3814bcc2319e9fbe227aee6c69f785cb6cec7d268fc7e523e770",
+      "state": {
+        "Status": "running",
+        "Running": true,
+        "Paused": false,
+        "Restarting": false,
+        "OOMKilled": false,
+        "Dead": false,
+        "Pid": 2121839,
+        "ExitCode": 0,
+        "Error": "",
+        "StartedAt": "2026-12-03T08:09:57.202076815Z",
+        "FinishedAt": "0001-01-01T00:00:00Z"
+      },
+      "image_id": "sha256:a2071779007d3e9d17c59afc4555eb0afa471f437858cd849026122e81add9fa"
+    },
+    {
+      "name": "kimi31-b300-1p1d-dyn-20261203-owner-92-0",
+      "id": "7c6762101bedcfb8388e14e516c50a43825352c8d4ea26eb923a731e3caa998a",
+      "state": {
+        "Status": "running",
+        "Running": true,
+        "Paused": false,
+        "Restarting": false,
+        "OOMKilled": false,
+        "Dead": false,
+        "Pid": 2117093,
+        "ExitCode": 0,
+        "Error": "",
+        "StartedAt": "2026-12-03T08:08:28.500183303Z",
+        "FinishedAt": "0001-01-01T00:00:00Z"
+      },
+      "image_id": "sha256:a2071779007d3e9d17c59afc4555eb0afa471f437858cd849026122e81add9fa"
+    },
+    {
+      "name": "kimi31-b300-1p1d-dyn-20261203-etcd",
+      "id": "74c0d97ae56afa426b8f8e7d0a05c81f4dea3e0347fa72f7c42f0cf61c70022d",
+      "state": {
+        "Status": "running",
+        "Running": true,
+        "Paused": false,
+        "Restarting": false,
+        "OOMKilled": false,
+        "Dead": false,
+        "Pid": 2116658,
+        "ExitCode": 0,
+        "Error": "",
+        "StartedAt": "2026-12-03T08:08:00.249600949Z",
+        "FinishedAt": "0001-01-01T00:00:00Z"
+      },
+      "image_id": "sha256:a86b02fd42b62d1ebc1804f96e276b3b46999addba44b615ec083548cd7ee2d9"
+    },
+    {
+      "name": "kimi31-b300-1p1d-dyn-20261203-master-92",
+      "id": "13bacb3fb02e7d7b7482d17c857c684d94736830d61f8fb099cafe54c5f8641e",
+      "state": {
+        "Status": "running",
+        "Running": true,
+        "Paused": false,
+        "Restarting": false,
+        "OOMKilled": false,
+        "Dead": false,
+        "Pid": 2116295,
+        "ExitCode": 0,
+        "Error": "",
+        "StartedAt": "2026-12-03T08:07:50.720646188Z",
+        "FinishedAt": "0001-01-01T00:00:00Z"
+      },
+      "image_id": "sha256:5a259407d16d003765361f98e9178c83915dc615287f37d525efdb4012642f21"
+    }
+  ],
+  "protected_before": [
+    {
+      "name": "kimi31-r7-capacity-full",
+      "id": "54ba03b014db4e609dce6423328d2cf0755b8df3b5d93cf958a31c3dab56bb48",
+      "state": {
+        "Status": "running",
+        "Running": true,
+        "Paused": false,
+        "Restarting": false,
+        "OOMKilled": false,
+        "Dead": false,
+        "Pid": 932592,
+        "ExitCode": 0,
+        "Error": "",
+        "StartedAt": "2026-12-02T09:53:51.554764657Z",
+        "FinishedAt": "0001-01-01T00:00:00Z"
+      },
+      "image_id": "sha256:c9e1e1fa5c0add7fbec4428f12af6db1d5335ea5a7e67a1486b3b6a1ff66a662"
+    },
+    {
+      "name": "kimi31-1p1d-pure-pd-master-92",
+      "id": "fc25407ff427ef9e089bc2b9d6f8b990e609f947acf6548cdd6b1fb1fbb9315e",
+      "state": {
+        "Status": "running",
+        "Running": true,
+        "Paused": false,
+        "Restarting": false,
+        "OOMKilled": false,
+        "Dead": false,
+        "Pid": 235982,
+        "ExitCode": 0,
+        "Error": "",
+        "StartedAt": "2026-11-19T04:17:15.168127488Z",
+        "FinishedAt": "0001-01-01T00:00:00Z"
+      },
+      "image_id": "sha256:5a259407d16d003765361f98e9178c83915dc615287f37d525efdb4012642f21"
+    }
+  ],
+  "model_stop": {
+    "returncode": 0,
+    "stdout": "kimi31-b300-1p1d-dyn-20261203-frontend\nkimi31-b300-1p1d-dyn-20261203-sidecar-prefill-92\nkimi31-b300-1p1d-dyn-20261203-prefill-92\n",
+    "stderr": ""
+  },
+  "support_stop": {
+    "returncode": 0,
+    "stdout": "kimi31-b300-1p1d-dyn-20261203-owner-92-5\nkimi31-b300-1p1d-dyn-20261203-owner-92-4\nkimi31-b300-1p1d-dyn-20261203-owner-92-3\nkimi31-b300-1p1d-dyn-20261203-owner-92-2\nkimi31-b300-1p1d-dyn-20261203-owner-92-1\nkimi31-b300-1p1d-dyn-20261203-owner-92-0\nkimi31-b300-1p1d-dyn-20261203-etcd\nkimi31-b300-1p1d-dyn-20261203-master-92\n",
+    "stderr": ""
+  },
+  "after": [
+    {
+      "name": "kimi31-b300-1p1d-dyn-20261203-frontend",
+      "id": "f1d2f8d79b80b4e3fb5ee07b911b08f669539c01273de9eeebc5a48544d74ebb",
+      "state": {
+        "Status": "exited",
+        "Running": false,
+        "Paused": false,
+        "Restarting": false,
+        "OOMKilled": false,
+        "Dead": false,
+        "Pid": 0,
+        "ExitCode": 0,
+        "Error": "",
+        "StartedAt": "2026-12-03T09:10:46.869369725Z",
+        "FinishedAt": "2026-12-03T09:43:35.325257916Z"
+      },
+      "image_id": "sha256:a86b02fd42b62d1ebc1804f96e276b3b46999addba44b615ec083548cd7ee2d9"
+    },
+    {
+      "name": "kimi31-b300-1p1d-dyn-20261203-sidecar-prefill-92",
+      "id": "22ecab93783990f29f93e51ecd5eb5e7c8116d55df2af02b6ce346c7b19ef3c6",
+      "state": {
+        "Status": "exited",
+        "Running": false,
+        "Paused": false,
+        "Restarting": false,
+        "OOMKilled": false,
+        "Dead": false,
+        "Pid": 0,
+        "ExitCode": 137,
+        "Error": "",
+        "StartedAt": "2026-12-03T08:56:10.825068379Z",
+        "FinishedAt": "2026-12-03T09:43:54.955865268Z"
+      },
+      "image_id": "sha256:a86b02fd42b62d1ebc1804f96e276b3b46999addba44b615ec083548cd7ee2d9"
+    },
+    {
+      "name": "kimi31-b300-1p1d-dyn-20261203-prefill-92",
+      "id": "ee5ac9b8260373c74d569d289ad646f5ffe14623364c3a01b0c937443406b267",
+      "state": {
+        "Status": "exited",
+        "Running": false,
+        "Paused": false,
+        "Restarting": false,
+        "OOMKilled": false,
+        "Dead": false,
+        "Pid": 0,
+        "ExitCode": 0,
+        "Error": "",
+        "StartedAt": "2026-12-03T08:18:59.219763883Z",
+        "FinishedAt": "2026-12-03T09:43:45.912324212Z"
+      },
+      "image_id": "sha256:a86b02fd42b62d1ebc1804f96e276b3b46999addba44b615ec083548cd7ee2d9"
+    },
+    {
+      "name": "kimi31-b300-1p1d-dyn-20261203-owner-92-5",
+      "id": "34f651b6e4189c3de9fb058bf1593c454aefa3d6d53b9ed4eda81e2c12d9ab01",
+      "state": {
+        "Status": "exited",
+        "Running": false,
+        "Paused": false,
+        "Restarting": false,
+        "OOMKilled": false,
+        "Dead": false,
+        "Pid": 0,
+        "ExitCode": 143,
+        "Error": "",
+        "StartedAt": "2026-12-03T08:12:47.454221243Z",
+        "FinishedAt": "2026-12-03T09:43:57.973245098Z"
+      },
+      "image_id": "sha256:a2071779007d3e9d17c59afc4555eb0afa471f437858cd849026122e81add9fa"
+    },
+    {
+      "name": "kimi31-b300-1p1d-dyn-20261203-owner-92-4",
+      "id": "5d87413e4c12632effb53db8d78858490fa1d3e93b8affa4cae1ab67f2435b31",
+      "state": {
+        "Status": "exited",
+        "Running": false,
+        "Paused": false,
+        "Restarting": false,
+        "OOMKilled": false,
+        "Dead": false,
+        "Pid": 0,
+        "ExitCode": 143,
+        "Error": "",
+        "StartedAt": "2026-12-03T08:12:40.986975446Z",
+        "FinishedAt": "2026-12-03T09:43:58.612272957Z"
+      },
+      "image_id": "sha256:a2071779007d3e9d17c59afc4555eb0afa471f437858cd849026122e81add9fa"
+    },
+    {
+      "name": "kimi31-b300-1p1d-dyn-20261203-owner-92-3",
+      "id": "c26ff1501fdc41a40686f79e7a12da70a3824aecc475adaedceb9ab6b3623534",
+      "state": {
+        "Status": "exited",
+        "Running": false,
+        "Paused": false,
+        "Restarting": false,
+        "OOMKilled": false,
+        "Dead": false,
+        "Pid": 0,
+        "ExitCode": 0,
+        "Error": "",
+        "StartedAt": "2026-12-03T08:11:57.93039417Z",
+        "FinishedAt": "2026-12-03T09:44:22.783011722Z"
+      },
+      "image_id": "sha256:a2071779007d3e9d17c59afc4555eb0afa471f437858cd849026122e81add9fa"
+    },
+    {
+      "name": "kimi31-b300-1p1d-dyn-20261203-owner-92-2",
+      "id": "9f7e69a0aa40aac919802e8df7760e630370b2a8b3242d4815bc0dc5e6af93f1",
+      "state": {
+        "Status": "exited",
+        "Running": false,
+        "Paused": false,
+        "Restarting": false,
+        "OOMKilled": false,
+        "Dead": false,
+        "Pid": 0,
+        "ExitCode": 0,
+        "Error": "",
+        "StartedAt": "2026-12-03T08:10:54.545255414Z",
+        "FinishedAt": "2026-12-03T09:44:22.458776008Z"
+      },
+      "image_id": "sha256:a2071779007d3e9d17c59afc4555eb0afa471f437858cd849026122e81add9fa"
+    },
+    {
+      "name": "kimi31-b300-1p1d-dyn-20261203-owner-92-1",
+      "id": "6e405fb475bb3814bcc2319e9fbe227aee6c69f785cb6cec7d268fc7e523e770",
+      "state": {
+        "Status": "exited",
+        "Running": false,
+        "Paused": false,
+        "Restarting": false,
+        "OOMKilled": false,
+        "Dead": false,
+        "Pid": 0,
+        "ExitCode": 0,
+        "Error": "",
+        "StartedAt": "2026-12-03T08:09:57.202076815Z",
+        "FinishedAt": "2026-12-03T09:44:22.921262785Z"
+      },
+      "image_id": "sha256:a2071779007d3e9d17c59afc4555eb0afa471f437858cd849026122e81add9fa"
+    },
+    {
+      "name": "kimi31-b300-1p1d-dyn-20261203-owner-92-0",
+      "id": "7c6762101bedcfb8388e14e516c50a43825352c8d4ea26eb923a731e3caa998a",
+      "state": {
+        "Status": "exited",
+        "Running": false,
+        "Paused": false,
+        "Restarting": false,
+        "OOMKilled": false,
+        "Dead": false,
+        "Pid": 0,
+        "ExitCode": 0,
+        "Error": "",
+        "StartedAt": "2026-12-03T08:08:28.500183303Z",
+        "FinishedAt": "2026-12-03T09:44:22.921219721Z"
+      },
+      "image_id": "sha256:a2071779007d3e9d17c59afc4555eb0afa471f437858cd849026122e81add9fa"
+    },
+    {
+      "name": "kimi31-b300-1p1d-dyn-20261203-etcd",
+      "id": "74c0d97ae56afa426b8f8e7d0a05c81f4dea3e0347fa72f7c42f0cf61c70022d",
+      "state": {
+        "Status": "exited",
+        "Running": false,
+        "Paused": false,
+        "Restarting": false,
+        "OOMKilled": false,
+        "Dead": false,
+        "Pid": 0,
+        "ExitCode": 0,
+        "Error": "",
+        "StartedAt": "2026-12-03T08:08:00.249600949Z",
+        "FinishedAt": "2026-12-03T09:43:55.076265369Z"
+      },
+      "image_id": "sha256:a86b02fd42b62d1ebc1804f96e276b3b46999addba44b615ec083548cd7ee2d9"
+    },
+    {
+      "name": "kimi31-b300-1p1d-dyn-20261203-master-92",
+      "id": "13bacb3fb02e7d7b7482d17c857c684d94736830d61f8fb099cafe54c5f8641e",
+      "state": {
+        "Status": "exited",
+        "Running": false,
+        "Paused": false,
+        "Restarting": false,
+        "OOMKilled": false,
+        "Dead": false,
+        "Pid": 0,
+        "ExitCode": 0,
+        "Error": "",
+        "StartedAt": "2026-12-03T08:07:50.720646188Z",
+        "FinishedAt": "2026-12-03T09:43:55.821859744Z"
+      },
+      "image_id": "sha256:5a259407d16d003765361f98e9178c83915dc615287f37d525efdb4012642f21"
+    }
+  ],
+  "finished_at_unix": 1796291063.3085432,
+  "all_stopped": true,
+  "protected_after": [
+    {
+      "name": "kimi31-r7-capacity-full",
+      "id": "54ba03b014db4e609dce6423328d2cf0755b8df3b5d93cf958a31c3dab56bb48",
+      "state": {
+        "Status": "running",
+        "Running": true,
+        "Paused": false,
+        "Restarting": false,
+        "OOMKilled": false,
+        "Dead": false,
+        "Pid": 932592,
+        "ExitCode": 0,
+        "Error": "",
+        "StartedAt": "2026-12-02T09:53:51.554764657Z",
+        "FinishedAt": "0001-01-01T00:00:00Z"
+      },
+      "image_id": "sha256:c9e1e1fa5c0add7fbec4428f12af6db1d5335ea5a7e67a1486b3b6a1ff66a662"
+    },
+    {
+      "name": "kimi31-1p1d-pure-pd-master-92",
+      "id": "fc25407ff427ef9e089bc2b9d6f8b990e609f947acf6548cdd6b1fb1fbb9315e",
+      "state": {
+        "Status": "running",
+        "Running": true,
+        "Paused": false,
+        "Restarting": false,
+        "OOMKilled": false,
+        "Dead": false,
+        "Pid": 235982,
+        "ExitCode": 0,
+        "Error": "",
+        "StartedAt": "2026-11-19T04:17:15.168127488Z",
+        "FinishedAt": "0001-01-01T00:00:00Z"
+      },
+      "image_id": "sha256:5a259407d16d003765361f98e9178c83915dc615287f37d525efdb4012642f21"
+    }
+  ]
+}

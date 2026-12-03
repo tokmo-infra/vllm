@@ -1,0 +1,141 @@
+{
+  "status": "running",
+  "target_concurrency": 160,
+  "reference_turns": 67716,
+  "threshold_turn": 27087,
+  "terminal_turns": 61351,
+  "progress_percent": 90.60044893378226,
+  "full_status_counts": {
+    "succeeded": 61351
+  },
+  "full_error_counts": {},
+  "formal_boundary": {
+    "threshold_turn": 27087,
+    "forty_percent_ns": 2747812507210461,
+    "start_ns": 2747812507210461,
+    "end_boundary_ns": 2753055572399413,
+    "confirmation_ns": null,
+    "complete_end_ns": 2753032507210461,
+    "reason": "capture_horizon",
+    "minutes": 87
+  },
+  "report_type": "temporary_sample",
+  "window": {
+    "start_ns": 2744965523191747,
+    "end_ns": 2745565523191747,
+    "start_wall_ns": 1796116282452027067,
+    "end_wall_ns": 1796116882452027067,
+    "minutes": 10.0
+  },
+  "successes": 3519,
+  "window_failures": 0,
+  "usage_missing": {
+    "prompt_tokens": 0,
+    "completion_tokens": 0,
+    "cached_tokens": 0
+  },
+  "usage_totals": {
+    "prompt_tokens": 329073923,
+    "completion_tokens": 3099725,
+    "cached_tokens": 315340800
+  },
+  "input_tpm": 32907392.3,
+  "output_tpm": 309972.5,
+  "total_tpm": 33217364.8,
+  "tps_per_rank": 34601.42166666667,
+  "average_input": 93513.47627166809,
+  "average_output": 880.8539357772095,
+  "cached_usage_ratio": 0.958267361707661,
+  "revenue_discounted": 15.985098780000001,
+  "latencies": {
+    "ttft": {
+      "samples": 3519,
+      "mean": 2.5071227011369706,
+      "min": 0.464537116,
+      "max": 46.56506364,
+      "p50": 2.0640783729999996,
+      "p90": 4.272090282,
+      "p95": 5.35258533,
+      "p99": 9.532546358
+    },
+    "tpot": {
+      "samples": 3397,
+      "mean": 28.44268755026239,
+      "min": 0.26287295163654123,
+      "max": 42.58738664356436,
+      "p50": 28.656655172447483,
+      "p90": 32.66524333333333,
+      "p95": 34.01462218004866,
+      "p99": 37.43378704587156
+    },
+    "decode_throughput": {
+      "samples": 3397,
+      "mean": 39.79111739542731,
+      "min": 23.48113088904731,
+      "max": 3804.1190383963135,
+      "p50": 34.89590791326791,
+      "p90": 41.19105537174112,
+      "p95": 44.50071674690745,
+      "p99": 75.42365330792379
+    }
+  },
+  "actual_concurrency": {
+    "min": 159,
+    "max": 160,
+    "time_weighted_mean": 159.999772924455,
+    "time_at_target_percent": 99.9772924455,
+    "under_duration_s": 0.136245327,
+    "max_under_spell_s": 0.000161753,
+    "definition": "Native transition events; stop at first60s sustained underfill; transient turnover dips retained."
+  },
+  "monitoring": {
+    "waiting_requests": {
+      "P92": 5.737143244867532,
+      "D93": 1.9247520875135677
+    },
+    "preemptions": {
+      "P92": 0.0,
+      "D93": 0.0
+    }
+  },
+  "gpu_ranks": {
+    "prefill": 8,
+    "decode": 8
+  },
+  "tokenizer_full_run": null,
+  "hbm": {
+    "P92": {
+      "current": 0.11463939720129168,
+      "current_wall_ns": 1796124372478661247,
+      "mean": 0.05914947989567093,
+      "peak": 0.1603875134553283,
+      "samples": 120,
+      "covered_seconds": 595.492141818
+    },
+    "D93": {
+      "current": 0.8541588959343529,
+      "current_wall_ns": 1796124372478661247,
+      "mean": 0.6506077867680554,
+      "peak": 0.7351734427452443,
+      "samples": 120,
+      "covered_seconds": 595.492141818
+    }
+  },
+  "run_id": "run-d26d3507b270",
+  "window_end_hbm": {
+    "P92": {
+      "ratio": 0.032831001076426225,
+      "wall_ns": 1796116880910866601
+    },
+    "D93": {
+      "ratio": 0.7030958597538233,
+      "wall_ns": 1796116880910866601
+    }
+  },
+  "progress_at_window_end": {
+    "terminal_turns": 12433,
+    "reference_turns": 67716,
+    "percent": 18.360505641207396
+  },
+  "selection_method": "Matched elapsed minutes 21 through 31 after first C160; last 10 complete minutes before Dynamo user-stop, not peak selection."
+}

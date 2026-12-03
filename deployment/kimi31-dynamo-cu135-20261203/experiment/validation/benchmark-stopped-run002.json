@@ -1,0 +1,73 @@
+{
+  "reason": "user_requested_stop",
+  "requested_at_unix": 1796290930.937382,
+  "run_id": "run-fc6fd4e021a7",
+  "container": "kimi31-dynamo-20261203-c160-a240-swe768-r002",
+  "container_id": "dbcd9ab6b2bf81d4172f8b34563afd39dbf3e8f0811b8ab21d08e1fd499b1b0d",
+  "state_before": {
+    "Status": "running",
+    "Running": true,
+    "Paused": false,
+    "Restarting": false,
+    "OOMKilled": false,
+    "Dead": false,
+    "Pid": 2096216,
+    "ExitCode": 0,
+    "Error": "",
+    "StartedAt": "2026-12-03T09:10:52.594551004Z",
+    "FinishedAt": "0001-01-01T00:00:00Z"
+  },
+  "compact_status_before": {
+    "wall_ns": 1796290926018541934,
+    "counts": {
+      "offered": 11999,
+      "admitted": 11999,
+      "succeeded": 11998,
+      "failed": 1,
+      "sessions_failed": 1,
+      "sessions_succeeded": 43
+    },
+    "errors": {
+      "HTTP 400: HTTP 400: upstream request rejected": 1
+    },
+    "in_flight": 160,
+    "active_sessions": 240
+  },
+  "stop_returncode": 0,
+  "stop_stdout": "Flag --time has been deprecated, use --timeout instead\ndbcd9ab6b2bf81d4172f8b34563afd39dbf3e8f0811b8ab21d08e1fd499b1b0d",
+  "stop_stderr": "",
+  "stopped_at_unix": 1796290931.9521155,
+  "state_after": {
+    "Status": "exited",
+    "Running": false,
+    "Paused": false,
+    "Restarting": false,
+    "OOMKilled": false,
+    "Dead": false,
+    "Pid": 0,
+    "ExitCode": 1,
+    "Error": "",
+    "StartedAt": "2026-12-03T09:10:52.594551004Z",
+    "FinishedAt": "2026-12-03T09:42:11.893181926Z"
+  },
+  "compact_status_after": {
+    "wall_ns": 1796290931180054792,
+    "counts": {
+      "offered": 12257,
+      "admitted": 12177,
+      "succeeded": 12016,
+      "failed": 1,
+      "sessions_failed": 1,
+      "sessions_succeeded": 43,
+      "cancelled": 240,
+      "sessions_cancelled": 240
+    },
+    "errors": {
+      "HTTP 400: HTTP 400: upstream request rejected": 1,
+      "HTTP None: user_cancelled": 82,
+      "HTTP 200: user_cancelled": 158
+    },
+    "in_flight": 0,
+    "active_sessions": 0
+  }
+}

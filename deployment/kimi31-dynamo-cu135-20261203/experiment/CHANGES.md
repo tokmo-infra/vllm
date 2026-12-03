@@ -22,6 +22,6 @@
 | CUDA / Triton | 原镜像运行环境 | 启用 CUDA compatibility；先加载 compat 库，再定位并校验 Blackwell ptxas |
 | KV 事件 | 未接入 Dynamo 路由链路 | P 的 ZMQ 41580 / replay 42580 使用 tcp://* 绑定监听 |
 | 路由亲和 | 生产 cache_aware / round_robin | Dynamo KV + 14400 秒 affinity；不依赖会话 ID 开启 offload |
-| 运行状态 | 生产历史验收 | 92/93 已部署；普通/流式/工具/Store 回载已验收；C160/A240 第 2 轮进行中 |
+| 运行状态 | 生产历史验收 | 92/93 已部署并验收；C160/A240 第 2 轮与模型服务已按用户要求停止，同负载抽样对比已归档 |
 
 命令差异见 [production-to-experiment.patch](reference/production-to-experiment.patch)，保留参数的自动核对见 [static.json](validation/static.json)。

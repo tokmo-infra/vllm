@@ -1,0 +1,13 @@
+{
+  "run_id": "run-fc6fd4e021a7",
+  "http_status": 400,
+  "failed_requests": 1,
+  "session_ordinal": 49,
+  "turn_ordinal": 15,
+  "request_id": "run-fc6fd4e021a7:trial-1:turn-49-15:a1",
+  "sealed_body_sha256": "8df288a8db270a2ce99cafd87eb3fad778727499034c9dc2e58ce303af11f75e",
+  "observed_detail": "Dynamo frontend validation rejection; upstream request rejected. All 15 historical tool arguments parse as JSON objects. The newest tool-result content contains U+0000.",
+  "root_cause_confirmed": false,
+  "inference_replay_performed": false,
+  "note": "Stop requested before isolated replay; no service restart or corpus mutation performed."
+}

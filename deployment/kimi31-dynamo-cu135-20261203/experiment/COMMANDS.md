@@ -101,6 +101,8 @@ curl --noproxy '*' -fsS http://192.168.17.92:39620/v1/chat/completions \
 
 ## 当前压测操作
 
+本轮 `run-fc6fd4e021a7` 与模型服务已于 2026-12-03 按用户要求停止。下面保留复现命令；停止回执与性能对比见 README。
+
 先完成 `python3 ops/accept_service.py`（92）和容器内 `performance/c160-a240-swe768-20261203/check_corpus_requests.py`（93），再在 92 执行 `python3 ops/clear_benchmark_cache.py --run-number N`。将两份验收及新冷重置回执同步到 93 后，执行 `sudo python3 ops/start_benchmark.py --run-number N`。必须使用新 run number，不覆盖旧轮次；启动器核对语料/客户端/请求 builder 摘要及 10 分钟内的冷重置。
 
 在 93 执行 `python3 ops/report_minute.py --run-number 2 --minutes 10` 生成互不重叠的临时两表报告；正式统计用 `--formal`。第 1 轮失败证据保留，第 2 轮为修正请求字段后的负载。前端 metrics 为 `http://11.5.0.92:39620/metrics`，P/D 与前端由客户端每 5 秒采集；Store Master 只监听 92 loopback，按实机快照核对配额。

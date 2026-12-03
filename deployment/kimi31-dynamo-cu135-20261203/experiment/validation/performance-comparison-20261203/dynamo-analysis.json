@@ -1,0 +1,168 @@
+{
+  "status": "cancelled",
+  "target_concurrency": 160,
+  "reference_turns": 67716,
+  "threshold_turn": 27087,
+  "terminal_turns": 12257,
+  "progress_percent": 18.100596609368537,
+  "full_status_counts": {
+    "succeeded": 12016,
+    "failed": 1,
+    "cancelled": 240
+  },
+  "full_error_counts": {
+    "HTTP 400: HTTP 400: upstream request rejected": 1,
+    "HTTP None: user_cancelled": 82,
+    "HTTP 200: user_cancelled": 158
+  },
+  "formal_boundary": {
+    "reason": "first_pass_below_40_percent"
+  },
+  "report_type": "temporary_sample",
+  "window": {
+    "start_ns": 2919013926373995,
+    "end_ns": 2919613926373995,
+    "start_wall_ns": 1796290330855209808,
+    "end_wall_ns": 1796290930855209808,
+    "minutes": 10.0
+  },
+  "successes": 3359,
+  "window_failures": 0,
+  "usage_missing": {
+    "prompt_tokens": 0,
+    "completion_tokens": 0,
+    "cached_tokens": 0
+  },
+  "usage_totals": {
+    "prompt_tokens": 306426883,
+    "completion_tokens": 3018260,
+    "cached_tokens": 294027264
+  },
+  "input_tpm": 30642688.3,
+  "output_tpm": 301826.0,
+  "total_tpm": 30944514.3,
+  "tps_per_rank": 32233.8690625,
+  "average_input": 91225.62756772849,
+  "average_output": 898.5590949687407,
+  "cached_usage_ratio": 0.9595348199263575,
+  "revenue_discounted": 14.973443404000003,
+  "latencies": {
+    "ttft": {
+      "samples": 3359,
+      "mean": 1.4737172316573384,
+      "min": 0.565147388,
+      "max": 4.754810146,
+      "p50": 1.338405856,
+      "p90": 2.470714544,
+      "p95": 2.8489553169999997,
+      "p99": 3.6228128109999997
+    },
+    "tpot": {
+      "samples": 3359,
+      "mean": 30.0764016409805,
+      "min": 6.796069857142856,
+      "max": 44.97964961458334,
+      "p50": 30.49722784465071,
+      "p90": 34.67683063934426,
+      "p95": 36.04521137864077,
+      "p99": 38.78147095953757
+    },
+    "decode_throughput": {
+      "samples": 3359,
+      "mean": 34.301249743551764,
+      "min": 22.232276342050014,
+      "max": 147.14386712034343,
+      "p50": 32.78986552790576,
+      "p90": 39.656830210407875,
+      "p95": 43.554744932002336,
+      "p99": 75.67849832003382
+    }
+  },
+  "actual_concurrency": {
+    "min": 157,
+    "max": 160,
+    "time_weighted_mean": 159.99971537746833,
+    "time_at_target_percent": 99.97280255466666,
+    "under_duration_s": 0.163184672,
+    "max_under_spell_s": 0.000459373,
+    "definition": "Native transition events; stop at first60s sustained underfill; transient turnover dips retained."
+  },
+  "monitoring": {
+    "waiting_requests": {
+      "P92": 2.606021653406537,
+      "D93": 1.9831452362231283
+    },
+    "preemptions": {
+      "P92": 0.0,
+      "D93": 0.0
+    }
+  },
+  "gpu_ranks": {
+    "prefill": 8,
+    "decode": 8
+  },
+  "tokenizer_full_run": {
+    "available": true,
+    "cached_tokens": 611461823.0,
+    "uncached_tokens": 63448425.0,
+    "ratio": 0.9059898331844563,
+    "start_wall_ns": 1796289052674084460,
+    "end_wall_ns": 1796290934267725860,
+    "scope": "Run baseline through last snapshot; one Dynamo frontend, observed tokenizer-cache token path only; not a KV metric or guaranteed coverage of all tokenization paths."
+  },
+  "hbm": {
+    "P92": {
+      "current": 0.0,
+      "current_wall_ns": 1796290934267725860,
+      "mean": 0.049183301392640474,
+      "peak": 0.14479638009049778,
+      "samples": 120,
+      "covered_seconds": 595.507797701
+    },
+    "D93": {
+      "current": 0.0,
+      "current_wall_ns": 1796290934267725860,
+      "mean": 0.7349745147534859,
+      "peak": 0.8042010502625656,
+      "samples": 120,
+      "covered_seconds": 595.507797701
+    }
+  },
+  "prefill_cache_reuse": {
+    "available": true,
+    "deltas": {
+      "prompt": 310891625.1380978,
+      "cached": 298437532.9723258,
+      "gpu": 77740860.0341134,
+      "store": 220696672.9382124,
+      "computed": 12454092.165772092
+    },
+    "ratio": 0.9599407280262376,
+    "gpu_ratio": 0.25005774922235674,
+    "store_ratio": 0.709882978803881,
+    "scope": "Same wall-clock window, P92 processed-prompt counters; GPU plus external MooncakeStore, L2/L3 combined. Different request cohort from client completions; all D transfer counters excluded.",
+    "boundary_method": "Five-second snapshots with linear interpolation at exact report boundaries; one unique P engine series required, counter resets and gaps invalidate result.",
+    "invariants_checked": [
+      "cached = local_cache_hit + external_kv_transfer",
+      "prompt = cached + local_compute"
+    ]
+  },
+  "prefill_usage_cache_ratio": 0.9595348199263575,
+  "run_id": "run-fc6fd4e021a7",
+  "window_end_hbm": {
+    "P92": {
+      "ratio": 0.015082956259426794,
+      "wall_ns": 1796290929266353785
+    },
+    "D93": {
+      "ratio": 0.800450112528132,
+      "wall_ns": 1796290929266353785
+    }
+  },
+  "progress_at_window_end": {
+    "terminal_turns": 12017,
+    "reference_turns": 67716,
+    "percent": 17.746175202315552
+  },
+  "selection_method": "Matched elapsed minutes 21 through 31 after first C160; last 10 complete minutes before Dynamo user-stop, not peak selection."
+}

@@ -26,4 +26,4 @@ Dynamo frontend、两个 native sidecar、etcd 使用同一官方镜像，以 CP
 
 Dynamo 离线 wheel 固定 `1.8.0.dev20261202`，ai-dynamo / ai-dynamo-runtime 摘要为 `0779e4f926ea08df0df33db6982eda06fbc1be6e0e57f8378ef8eb1ad49e30fd` / `20cff1e47e05e781d91acc644b81b4b5b485d0bae664455780be944f6dfa13da`。etcd 3.5.21 摘要为 `75510f25ad5de09e368fba1aef0d3a4ee963567cb2a2ee6db125ada8244b0e07`。安装继续使用 `--no-deps --no-index --require-hashes`。
 
-CPU-only 容器预检和真实启动均应用同一覆盖文件。镜像、GPU RDMA、gRPC 端到端、工具与 SSE 已验收；性能测试进行中。当前 wheel 的 URL、发布时间与 SHA256 见 reference/dynamo-wheel-lock.json。旧 DS wheel 锁保留为历史参考，不用于当前安装。
+CPU-only 容器预检和真实启动均应用同一覆盖文件。镜像、GPU RDMA、gRPC 端到端、工具与 SSE 已验收；性能测试与模型服务已按用户要求停止，对比结果见 validation/performance-comparison-20261203/performance.md。当前 wheel 的 URL、发布时间与 SHA256 见 reference/dynamo-wheel-lock.json。旧 DS wheel 锁保留为历史参考，不用于当前安装。
