@@ -1,0 +1,34 @@
+{
+  "status": "passed",
+  "source_commit": "234b9dd637c67fad338c280f4ae4d80da305b386",
+  "base_commit": "1b7ddf0ef7cf16fe6fd4e6adc7c2a7f596518e84",
+  "scope": "Local source/protocol checks only; no deployed services, container runtime, GPU RDMA or benchmarks",
+  "regression_before": {
+    "command": ".venv/bin/python -m pytest tests/v1/kv_connector/unit/test_mooncake_connector_hybrid_mamba.py -k test_hybrid_request_handoff -q",
+    "result": "4 failed, 4 passed, 43 deselected, 1 warning in 6.10s",
+    "failure": "Missing generated transfer_id on opt-in requests in the unmodified connector"
+  },
+  "related_tests_after": {
+    "command": ".venv/bin/python -m pytest tests/v1/kv_connector/unit/test_mooncake_connector_hybrid_mamba.py tests/v1/kv_connector/unit/test_mooncake_connector_hma.py -m cpu_test -q",
+    "result": "241 passed, 22 deselected, 415 warnings in 166.90s (0:02:46)",
+    "warnings": "Local macOS mock-worker teardown: unawaited sender coroutine, uninitialized TP group in destructor and event-loop file descriptor warnings; also missing source _version metadata. No warning was suppressed."
+  },
+  "coverage": [
+    "opt-in and default behavior",
+    "unique transfer ID and caller ID preservation",
+    "idempotent admission and hybrid N-1 truncation",
+    "successful prefill handoff and block retention",
+    "abort returns no handoff",
+    "decoder accepts producer handoff"
+  ],
+  "pre_commit": "passed for source and launch archive",
+  "gpu_runtime": "not_run",
+  "grpc_end_to_end": "not_run",
+  "benchmark": "not_run",
+  "regression_after": {
+    "result": "8 passed, 43 deselected, 1 warning in 7.69s",
+    "log": "handoff-regression-tests.log"
+  },
+  "source_cli_and_scheduler": "passed; source-engine-cli.json; isolated empty-layout scheduler only, no model runner",
+  "overlay_installer": "passed: exact-base installation, idempotent verification, reject unrecognized source"
+}

@@ -1,0 +1,147 @@
+[
+  {
+    "source": "/Users/librua/PycharmProjects/ai-infra/notes/vllm-pd/kimi3.1/production-b300-2p2d-20261120/README.md",
+    "snapshot": "reference/production/README.md.txt",
+    "sha256": "043fcfdc7d02618e17763f1c658f8e948f30db6e02e86e461a016091bb0cd404"
+  },
+  {
+    "source": "/Users/librua/PycharmProjects/ai-infra/notes/vllm-pd/kimi3.1/production-b300-2p2d-20261120/COMMANDS.md",
+    "snapshot": "reference/production/COMMANDS.md.txt",
+    "sha256": "0ccc8e04d2202fc285780b3241cb11d0002960b567d46b22d5f8d43762e6aeda"
+  },
+  {
+    "source": "/Users/librua/PycharmProjects/ai-infra/notes/vllm-pd/kimi3.1/production-b300-2p2d-20261120/IMAGES.md",
+    "snapshot": "reference/production/IMAGES.md.txt",
+    "sha256": "3c166ae476f12bd27c40d86b83bad801978c62c3e0c3cfd3995bab3c699f595c"
+  },
+  {
+    "source": "/Users/librua/PycharmProjects/ai-infra/notes/vllm-pd/kimi3.1/production-b300-2p2d-20261120/RELEASE.json",
+    "snapshot": "reference/production/RELEASE.json.txt",
+    "sha256": "af105adc1c6855afab7de2e9f453eaeeca194ea304b30f91ae63063e127e3845"
+  },
+  {
+    "source": "/Users/librua/PycharmProjects/ai-infra/notes/vllm-pd/kimi3.1/production-b300-2p2d-20261120/topology.json",
+    "snapshot": "reference/production/topology.json.txt",
+    "sha256": "33a4e42ce6f888ce433bfe7eeb3ef5c015722acd8ad5eb875d515aea7ab9db2f"
+  },
+  {
+    "source": "/Users/librua/PycharmProjects/ai-infra/notes/vllm-pd/kimi3.1/production-b300-2p2d-20261120/launch-templates.json",
+    "snapshot": "reference/production/launch-templates.json.txt",
+    "sha256": "31c6ead2465a904fac590c29a7115bac711d6f41a7fcdfe305861276b4341eb2"
+  },
+  {
+    "source": "/Users/librua/PycharmProjects/ai-infra/notes/vllm-pd/kimi3.1/production-b300-2p2d-20261120/active-deployment.json",
+    "snapshot": "reference/production/active-deployment.json.txt",
+    "sha256": "59ba028ab0fd3a845c98c2fb23ec4e55b1df9063a500afe5b3ceaa142eb02e4d"
+  },
+  {
+    "source": "/Users/librua/PycharmProjects/ai-infra/notes/vllm-pd/kimi3.1/production-b300-2p2d-20261120/prefill-57.sh",
+    "snapshot": "reference/production/prefill-57.sh.txt",
+    "sha256": "6a1f966703af7d6db0d3f6a98efcee66d6f0dfebddcf6659bd685d7055332077"
+  },
+  {
+    "source": "/Users/librua/PycharmProjects/ai-infra/notes/vllm-pd/kimi3.1/production-b300-2p2d-20261120/prefill-92.sh",
+    "snapshot": "reference/production/prefill-92.sh.txt",
+    "sha256": "faa24ec2e100401d23dbb3325e3fa8ac12df7b7689af8b6e616f95a5eca5d41d"
+  },
+  {
+    "source": "/Users/librua/PycharmProjects/ai-infra/notes/vllm-pd/kimi3.1/production-b300-2p2d-20261120/decode-90.sh",
+    "snapshot": "reference/production/decode-90.sh.txt",
+    "sha256": "ef3d6c56f58890753097e9469bb0dd3e3106820b5da3baeb1d0f9727c75dc591"
+  },
+  {
+    "source": "/Users/librua/PycharmProjects/ai-infra/notes/vllm-pd/kimi3.1/production-b300-2p2d-20261120/decode-93.sh",
+    "snapshot": "reference/production/decode-93.sh.txt",
+    "sha256": "9300eedea1ab53ad80c370c38b49c7c793c6888dcae361dbef85f0f283d4d9c5"
+  },
+  {
+    "source": "/Users/librua/PycharmProjects/ai-infra/notes/vllm-pd/kimi3.1/production-b300-2p2d-20261120/router-pd.sh",
+    "snapshot": "reference/production/router-pd.sh.txt",
+    "sha256": "8d5a7dbe70655c57e07346072cef0b3c1e7ebd3462b4c06d640b74e7f118446b"
+  },
+  {
+    "source": "/Users/librua/PycharmProjects/ai-infra/notes/vllm-pd/kimi3.1/production-b300-2p2d-20261120/mooncake-master-92.sh",
+    "snapshot": "reference/production/mooncake-master-92.sh.txt",
+    "sha256": "beef230981b06af9c667ea53665d90552d9a1443c673f3dfc9c2aaaf03d94050"
+  },
+  {
+    "source": "/Users/librua/PycharmProjects/ai-infra/notes/vllm-pd/kimi3.1/production-b300-2p2d-20261120/launch.py",
+    "snapshot": "reference/production/launch.py.txt",
+    "sha256": "5d28f0e5772dede89d37adc91b5f247c0bc01d4380b4a1b3682980da6d7e73b6"
+  },
+  {
+    "source": "/Users/librua/PycharmProjects/ai-infra/notes/vllm-pd/kimi3.1/production-b300-2p2d-20261120/ops/generate_launch.py",
+    "snapshot": "reference/production/ops__generate_launch.py.txt",
+    "sha256": "b50514ac25ccd0c6df895fac8f770e069ad27cd35d92fbde58c4f62d3928ea81"
+  },
+  {
+    "source": "/Users/librua/PycharmProjects/ai-infra/notes/vllm-pd/kimi3.1/production-b300-2p2d-20261120/images/vllm/manifest.json",
+    "snapshot": "reference/production/images__vllm__manifest.json.txt",
+    "sha256": "972eb0b57a9e6c4ab688d24586e68242bf14d9359c0e12a13cd1573330acb525"
+  },
+  {
+    "source": "/Users/librua/PycharmProjects/ai-infra/notes/vllm-pd/dsv41-flash/experiment-b300-92-93-4p2-1d8-dspark-eplb-dynamo-20261202/dynamo.env",
+    "snapshot": "reference/ds-dynamo/dynamo.env.txt",
+    "sha256": "1a14dc499c4513469b2f562e9d2c8b7319ab28efecdd5092a727f2c9df23edac"
+  },
+  {
+    "source": "/Users/librua/PycharmProjects/ai-infra/notes/vllm-pd/dsv41-flash/experiment-b300-92-93-4p2-1d8-dspark-eplb-dynamo-20261202/image.env",
+    "snapshot": "reference/ds-dynamo/image.env.txt",
+    "sha256": "9aac9bf0c525eb15104750eff681f731cb0328729f1a3730db1d847f03a7364d"
+  },
+  {
+    "source": "/Users/librua/PycharmProjects/ai-infra/notes/vllm-pd/dsv41-flash/experiment-b300-92-93-4p2-1d8-dspark-eplb-dynamo-20261202/router.sh",
+    "snapshot": "reference/ds-dynamo/router.sh.txt",
+    "sha256": "333242a1d2557e268452efb37b22c5bf203255722352b3dc3f01ebf8907bdf20"
+  },
+  {
+    "source": "/Users/librua/PycharmProjects/ai-infra/notes/vllm-pd/dsv41-flash/experiment-b300-92-93-4p2-1d8-dspark-eplb-dynamo-20261202/dynamo-common.sh",
+    "snapshot": "reference/ds-dynamo/dynamo-common.sh.txt",
+    "sha256": "e83d937fcbe025a214cf2bfc337787e1884a248ade8b7d5c6a97b496cb2c594a"
+  },
+  {
+    "source": "/Users/librua/PycharmProjects/ai-infra/notes/vllm-pd/dsv41-flash/experiment-b300-92-93-4p2-1d8-dspark-eplb-dynamo-20261202/dynamo-entrypoint.sh",
+    "snapshot": "reference/ds-dynamo/dynamo-entrypoint.sh.txt",
+    "sha256": "f8d3d3beb4aed6c18cd8a82ffd1c1254450c7bfd9d6258e27bc2767e30391a4a"
+  },
+  {
+    "source": "/Users/librua/PycharmProjects/ai-infra/notes/vllm-pd/dsv41-flash/experiment-b300-92-93-4p2-1d8-dspark-eplb-dynamo-20261202/sidecar-prefill-92-0.sh",
+    "snapshot": "reference/ds-dynamo/sidecar-prefill-92-0.sh.txt",
+    "sha256": "42f143f6636e51798bbc6a3f79ec0333fbeaef5907b9c62f4c03bb0c3dd0815a"
+  },
+  {
+    "source": "/Users/librua/PycharmProjects/ai-infra/notes/vllm-pd/dsv41-flash/experiment-b300-92-93-4p2-1d8-dspark-eplb-dynamo-20261202/sidecar-decode-93.sh",
+    "snapshot": "reference/ds-dynamo/sidecar-decode-93.sh.txt",
+    "sha256": "7fecd8d6463d1797491d7d2ac6d40a8677f1423813126959df593b97554114bf"
+  },
+  {
+    "source": "/Users/librua/PycharmProjects/ai-infra/notes/vllm-pd/dsv41-flash/experiment-b300-92-93-4p2-1d8-dspark-eplb-dynamo-20261202/prefill-92-0.sh",
+    "snapshot": "reference/ds-dynamo/prefill-92-0.sh.txt",
+    "sha256": "fa7eaf5b49c161ed086c9d26aa514ad8434ed5a980ae71ee0666a03015d41ec4"
+  },
+  {
+    "source": "/Users/librua/PycharmProjects/ai-infra/notes/vllm-pd/dsv41-flash/experiment-b300-92-93-4p2-1d8-dspark-eplb-dynamo-20261202/decode-93.sh",
+    "snapshot": "reference/ds-dynamo/decode-93.sh.txt",
+    "sha256": "0c6edab9ba3ab7412cb060a240c89584355d316c80b926ba651614c8846d1631"
+  },
+  {
+    "source": "/Users/librua/PycharmProjects/ai-infra/notes/vllm-pd/dsv41-flash/experiment-b300-92-93-4p2-1d8-dspark-eplb-dynamo-20261202/reference/dynamo-wheel-lock.json",
+    "snapshot": "reference/ds-dynamo/reference__dynamo-wheel-lock.json.txt",
+    "sha256": "e991addd92cdc09798c69093aa3600c542b3e9abdcda4603628f153a3649467a"
+  },
+  {
+    "source": "/Users/librua/PycharmProjects/ai-infra/notes/vllm-pd/dsv41-flash/experiment-b300-92-93-4p2-1d8-dspark-eplb-dynamo-20261202/reference/etcd-binary-lock.json",
+    "snapshot": "reference/ds-dynamo/reference__etcd-binary-lock.json.txt",
+    "sha256": "4a593b11c6b7f648398890a4e038998ac44eefd1f7d3cda7e1f33168ed84cf11"
+  },
+  {
+    "source": "/Users/librua/PycharmProjects/ai-infra/notes/vllm-pd/dsv41-flash/experiment-b300-92-93-4p2-1d8-dspark-eplb-dynamo-20261202/validation/cli-dynamo.vllm.sidecar.json",
+    "snapshot": "reference/ds-dynamo/validation__cli-dynamo.vllm.sidecar.json.txt",
+    "sha256": "e697ebf4aa14ec9eb431d0e7ae2cafbafbf275564063dd63feffae7cd6172e31"
+  },
+  {
+    "source": "/Users/librua/PycharmProjects/ai-infra/notes/vllm-pd/dsv41-flash/experiment-b300-92-93-4p2-1d8-dspark-eplb-dynamo-20261202/validation/cli-dynamo.frontend.json",
+    "snapshot": "reference/ds-dynamo/validation__cli-dynamo.frontend.json.txt",
+    "sha256": "01393e63b902a7caf49a74f105f3b90d068a7979ae134f716b937a3eb9f07155"
+  }
+]

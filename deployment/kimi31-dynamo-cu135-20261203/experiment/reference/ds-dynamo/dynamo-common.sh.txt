@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Shared shell plumbing only; no engine/runtime source changes.
+set -euo pipefail
+EXPERIMENT_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+
+source "$EXPERIMENT_ROOT/image.env"
+
+launch_dynamo() {
+  local container="$1" image="$2" image_id="$3" node_ip="$4" model_path="$5" system_port="$6"
+  shift 6
+  ip -o -4 addr show | grep -Fq "$node_ip/" || { echo "Wrong node/IP: $node_ip" >&2; return 1; }
+  [[ $(docker image inspect "$image" --format '{{.Id}}') == "$image_id" ]] || { echo "Pinned upstream image missing or mismatched" >&2; return 1; }
+  if docker container inspect "$container" >/dev/null 2>&1; then
+    echo "Experiment container already exists: $container" >&2; return 1
+  fi
+  if [[ -n $(ss -H -ltn "( sport = :$system_port )") ]]; then
+    echo "Dynamo system port already in use: $system_port" >&2; return 1
+  fi
+  [[ -d "$model_path" ]] || { echo "Model path missing: $model_path" >&2; return 1; }
+  # Dynamo's CPU frontend must stay in one NUMA domain; GPU workers bind separately.
+  local cpu_list
+  cpu_list="$(cat /sys/devices/system/node/node0/cpulist)"
+  exec docker run -d \
+    --name "$container" --pull never --platform linux/amd64 --network host --ipc private --runtime runc \
+    --restart unless-stopped --ulimit nofile=1048576:1048576 \
+    --cpuset-cpus "$cpu_list" --cpuset-mems 0 \
+    --env NVIDIA_VISIBLE_DEVICES=void \
+    --env-file "$EXPERIMENT_ROOT/dynamo.env" \
+    --env "DYN_SYSTEM_PORT=$system_port" \
+    --volume "$EXPERIMENT_ROOT:/launch:ro" \
+    --volume "$model_path:/model:ro" \
+    --workdir /launch \
+    --log-driver local --log-opt max-file=5 --log-opt max-size=128m \
+    --label ai.infra.release=experiment-b300-92-93-4p2-1d8-dspark-eplb-dynamo-20261202 \
+    --entrypoint /bin/bash "$image" /launch/dynamo-entrypoint.sh "$@"
+}

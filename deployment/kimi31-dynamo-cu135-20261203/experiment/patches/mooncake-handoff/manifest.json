@@ -1,0 +1,10 @@
+{
+  "base_revision": "1b7ddf0ef7cf16fe6fd4e6adc7c2a7f596518e84",
+  "source_path": "vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py",
+  "base_sha256": "918efd1bbf387bc952657c72fc2908c8e9373a12f43ee3649479939c0a51f073",
+  "patched_sha256": "378cd3611004465d1bc8b8005e715056e76df68831a4baf363970bb0d72fb954",
+  "repository": "https://github.com/tokmo-infra/vllm",
+  "branch": "experiment/b300-kimi31-dynamo-cu135-20261203",
+  "scope": "Mooncake native-sidecar request handoff only; no Store retention changes",
+  "patch_revision": "234b9dd637c67fad338c280f4ae4d80da305b386"
+}

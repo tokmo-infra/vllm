@@ -1,0 +1,326 @@
+{
+  "release": "kimi3.1-production-b300-2p2d-20261202-r9.1-2p2d-dcp-memory",
+  "date": "2026-12-02",
+  "status": "production",
+  "install_directory": "/data2/bench/eng-xinhao/vllm-pd/kimi3.1/releases/20261202-r9.1-2p2d/production-b300-2p2d-20261120",
+  "topology": {
+    "prefill_nodes": [
+      57,
+      92
+    ],
+    "decode_nodes": [
+      90,
+      93
+    ],
+    "p_ranks": 16,
+    "d_ranks": 16,
+    "router_node": 92,
+    "master_node": 92,
+    "router_expected_workers": {
+      "prefill": 2,
+      "decode": 2
+    },
+    "store": {
+      "master": "11.5.0.92:51561",
+      "owners": 23,
+      "l2_gib": 7936,
+      "l3_gib": 89024,
+      "l2_bytes": 8521215115264,
+      "l3_bytes": 95588792139776,
+      "cache_prefix": "kimi31-k31mc-2p2d-shared-4347fbb2e-gqa-e4e6e626-20261120",
+      "mamba_checkpoint_retention": "all",
+      "expansion_validation": "acceptance/store-l3x8.json"
+    },
+    "router_access": {
+      "gateway_base_url": "http://192.168.17.92:19620/v1",
+      "cluster_base_url": "http://11.5.0.92:19620/v1",
+      "port": 19620,
+      "metrics_port": 19621,
+      "served_model_name": "kimi-k3.1-pro",
+      "request_timeout_secs": 3600,
+      "worker_startup_timeout_secs": 7200,
+      "business_base_url": "http://11.11.0.92:19620/v1",
+      "health_check": {
+        "endpoint": "/health",
+        "check_interval_secs": 2,
+        "timeout_secs": 1,
+        "failure_threshold": 2,
+        "success_threshold": 5,
+        "scope": "prefill and decode"
+      }
+    }
+  },
+  "docker_restart_policy": "unless-stopped",
+  "router_image": {
+    "image_id": "sha256:c9e1e1fa5c0add7fbec4428f12af6db1d5335ea5a7e67a1486b3b6a1ff66a662",
+    "tag": "local/k31-production:r8-router-61327e9",
+    "source_commit": "61327e977aa3ba2f2c3397193fa7566228e29ca0",
+    "platform": "linux/amd64",
+    "manifest": "images/router/manifest.json"
+  },
+  "launch_mapping": {
+    "master": "mooncake-master-92.sh",
+    "router": "router-pd.sh",
+    "prefill": [
+      "prefill-57.sh",
+      "prefill-92.sh"
+    ],
+    "decode": [
+      "decode-90.sh",
+      "decode-93.sh"
+    ],
+    "owner_slots": {
+      "57": [
+        0,
+        1,
+        3,
+        4,
+        5
+      ],
+      "90": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5
+      ],
+      "92": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5
+      ],
+      "93": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5
+      ]
+    }
+  },
+  "worker_api_frontend": "python",
+  "image_distribution": "All four production images are preloaded and verified by pinned image ID plus runtime file hashes. The package includes the Router binary/source and the vLLM overlay for reproducible offline deployment.",
+  "configuration_archive": "kimi3.1-production-b300-2p2d-20261202-r9.1-2p2d-dcp-memory.tar.gz",
+  "archive_root": "production-b300-2p2d-20261120",
+  "vllm": {
+    "repository": "https://github.com/tokmo-infra/vllm",
+    "branch": "deploy/b300-kimi31-production",
+    "video_source_commit": "be985154ef17ffd349f2db4ffb6f9087a394a7a4",
+    "enabled_videos_per_prompt": 1,
+    "source_commit": "062c9fa9c04d3d9aed13571ddd62a1f113c8f6e4",
+    "overlay_manifest": "images/vllm/manifest.json",
+    "image_build_commit": "062c9fa9c04d3d9aed13571ddd62a1f113c8f6e4",
+    "git_tree": "eaf3c7622605210c3eea3671d3eab52e5e1a572d",
+    "source_patch": "images/vllm/source-062c9fa9c.patch",
+    "source_remote_pushed": true
+  },
+  "media": {
+    "api": "/v1/chat/completions",
+    "input": "inline data URLs",
+    "router_cpu_workers": 2,
+    "image_max_bytes": 4194304,
+    "video_max_bytes": 100000000,
+    "per_image_visual_tokens": 4096,
+    "total_visual_tokens": 8192
+  },
+  "live_roles": {
+    "prefill-57": {
+      "node": "57",
+      "name": "kimi31-r7-capacity-prefill-57",
+      "image_id": "sha256:34a0636ef1a524165e9de0224ca2136823c24d4aa99b81135fdec9df238057a5",
+      "container_id": "1eda6d6e10a33cd17f99f753b646002338a0393a7a8e4be9507d3a7e2cf2c3f8"
+    },
+    "decode-90": {
+      "node": "90",
+      "name": "kimi31-r7-capacity-decode-90",
+      "image_id": "sha256:c5bef7a94909d376741d2ca2fc001a4bc16ad3d42a56a64b2742c243aee6f3bf",
+      "container_id": "79504b24738d0c33de4be39c9b6c4489ec5be4ee3c55ced5f4a6c26115e39fb3"
+    },
+    "router-pd": {
+      "node": "92",
+      "name": "kimi31-r7-capacity-full",
+      "image_id": "sha256:c9e1e1fa5c0add7fbec4428f12af6db1d5335ea5a7e67a1486b3b6a1ff66a662",
+      "container_id": "0ae370557a872c05e3e6bf5968e131213bdd312b30e15692f7c73d1e2b397334"
+    },
+    "prefill-92": {
+      "node": "92",
+      "name": "kimi31-r7-capacity-prefill-92",
+      "image_id": "sha256:0d889d03cf86a4ea9115ebac08cfce50ddd78788076f4cb1de61c169aa2b3c5d",
+      "container_id": "2e7b1cf5cfc455c83a0fbfb36c60e675aafd614d881ed2665563fb5652f74d7d"
+    },
+    "decode-93": {
+      "node": "93",
+      "name": "kimi31-r7-capacity-decode-93",
+      "image_id": "sha256:b709a7f326d35892bba01c3090c4fff07cab21b51b5bbcc6b598ca97f7263bc5",
+      "container_id": "b7753d2ed92d399816b34f6a8c7b952f1db84e936037bbc256e4079de2b43f7c"
+    }
+  },
+  "prefill_scheduler": {
+    "max_num_batched_tokens": 16384,
+    "max_num_seqs_per_instance": 512,
+    "gpu_memory_utilization": 0.94,
+    "max_model_len": 1048576,
+    "validation": "acceptance/prefill-16k.json"
+  },
+  "cache_policy": {
+    "mode": "native capacity eviction",
+    "explicit_ttl_changes_retention": false,
+    "lease_service_required": false
+  },
+  "previous_release_validation": {
+    "date": "2026-11-23",
+    "results": "acceptance/results.json",
+    "scope": "K31 internal router and workers",
+    "long_request": "configuration_only",
+    "request_trace": "configuration_only",
+    "public_image_url_dns": "excluded",
+    "formal_cases_passed": 51,
+    "additional_cases_passed": 8,
+    "section2_protocol_checks": 54,
+    "matrix_checks": 77,
+    "history_and_cache_samples": 12,
+    "active_roles_verified": 21
+  },
+  "prior_r7_validation": {
+    "date": "2026-11-25",
+    "results": "acceptance/rollout-r7.json",
+    "http_checks_passed": 74,
+    "active_roles_verified": 29,
+    "redis_required": false,
+    "idle_retention_sample_s": 310,
+    "cross_prefill_test": "P57 to P92 and P92 to P57",
+    "scope": "Direct production Router, isolated worker pairs, and shim service"
+  },
+  "api_compatibility": {
+    "dynamic_tools": "system.tools at original message position; global tools may coexist",
+    "nonstream_stream_options": "ignored for K31",
+    "partial": "text continuation only; structured output combinations return HTTP 400; retained tools require tool_choice none",
+    "audit": "images/router/source-61327e977a.tar.gz:tokmo/kimi31-api-compat/README.md",
+    "responses_developer": "K31 Responses developer instructions encode as system; original input/history preserved"
+  },
+  "validation_commit": "827b26d8279e206d4ef89be2c9e42722dab20588",
+  "prior_r8_validation": {
+    "date": "2026-11-30",
+    "results": "acceptance/rollout-r8.json",
+    "status": "passed",
+    "active_roles_verified": 29,
+    "router_unit_checks": 793,
+    "backend_checks": 114,
+    "first_pair_checks": 79,
+    "second_pair_checks": 24,
+    "final_protocol_functional_checks": 74,
+    "additional_partial_checks": 3,
+    "cross_prefill_cache_checks": 12,
+    "customer_shim_replay": "HTTP 200 with Calculator tool_calls",
+    "scope": "Direct new backend, two isolated PD pairs, full 2P2D production Router, and production shim",
+    "capacity_retention_checks": 6,
+    "idle_retention_sample_s": 310
+  },
+  "prior_r81_validation": {
+    "date": "2026-11-30",
+    "results": "acceptance/router-health-r8.1.json",
+    "status": "passed",
+    "scope": "Router health-check configuration; runtime image unchanged",
+    "active_roles_verified": 29,
+    "canary_checks": 68,
+    "production_checks": 68,
+    "unchanged_non_router_containers": 28
+  },
+  "validation": {
+    "status": "passed",
+    "date": "2026-12-02",
+    "results": "acceptance/rollout-r9.1.json",
+    "isolated_suites": 7,
+    "isolated_functional_cases": 51,
+    "cross_pair_protocol_cases": 12,
+    "bidirectional_shared_store_cases": 12,
+    "public_functional_cases": 51,
+    "public_protocol_smoke": 6,
+    "public_worker_health_coverage": 4,
+    "canary_routers_stopped": 4
+  },
+  "prior_r82_validation": {
+    "date": "2026-12-01",
+    "results": "acceptance/rollout-r8.2.json",
+    "status": "passed",
+    "active_roles_verified": 29,
+    "local_tests_passed": 187,
+    "native_tests_passed": 3,
+    "api_regression_passed": 4,
+    "protocol_checks": 26,
+    "responses_checks": 72,
+    "production_router_recreations": 2
+  },
+  "active_deployment": {
+    "configuration": "active-deployment.json",
+    "prefill_nodes": [
+      57,
+      92
+    ],
+    "decode_nodes": [
+      90,
+      93
+    ],
+    "detached_experiment_nodes": [],
+    "store_owners": 23,
+    "store_l2_gib": 7936,
+    "store_l3_gib": 89024,
+    "router_expected_workers": {
+      "prefill": 2,
+      "decode": 2
+    }
+  },
+  "detached_role_templates": {},
+  "optimization": {
+    "name": "DCP 本地上下文 logits 缓冲区",
+    "principle": "按每个 DCP rank 实际处理的本地上下文宽度分配 logits，减少冗余临时显存，将空间留给 KV 缓存。",
+    "dcp_size": 8,
+    "global_context_limit": 1048576,
+    "local_buffer_width": 131072,
+    "model_precision_changed": false,
+    "frontend_files_unchanged": true,
+    "d90_observed_kv": {
+      "before": {
+        "tokens": 32315205,
+        "blocks": 2373,
+        "gib_per_gpu": 45.7
+      },
+      "after": {
+        "tokens": 36523127,
+        "blocks": 2682,
+        "gib_per_gpu": 51.66
+      },
+      "token_increase": 4207922,
+      "token_increase_pct": 13.02149251412763,
+      "measurement": "同一 D90 节点启动日志，warmup 和 CUDA graph 后的最终池大小"
+    },
+    "d93_observed_kv": {
+      "before": {
+        "tokens": 32315205,
+        "blocks": 2373,
+        "gib_per_gpu": 45.7
+      },
+      "after": {
+        "tokens": 36523127,
+        "blocks": 2682,
+        "gib_per_gpu": 51.66
+      },
+      "token_increase": 4207922,
+      "token_increase_pct": 13.02149251412763,
+      "measurement": "同一 D93 节点启动日志，warmup 和 CUDA graph 后的最终池大小"
+    }
+  },
+  "prior_r9_validation": {
+    "status": "passed",
+    "date": "2026-12-02",
+    "results": "acceptance/rollout-r9.json",
+    "parallel_suites": 7,
+    "formal_functional_cases": 51,
+    "final_production_protocol_smoke": 6
+  }
+}

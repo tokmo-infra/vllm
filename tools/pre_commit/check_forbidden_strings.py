@@ -106,6 +106,10 @@ CHECK_STRINGS = {
             "or 'import pybase64 as base64'."
         ),
         allowed_pattern=re.compile(r"^\s*import\s+pybase64(\s*|\s+as\s+base64\s*)$"),
+        # This host-side deployment CLI runs before vLLM dependencies are installed.
+        allowed_files={
+            "deployment/kimi31-dynamo-cu135-20261203/experiment/launch.py",
+        },
     ),
     "re": ForbiddenString(
         # regex has no equivalent of the private sre modules
@@ -115,7 +119,10 @@ CHECK_STRINGS = {
         ),
         tip="Replace 'import re' with 'import regex as re' or 'import regex'.",
         allowed_pattern=re.compile(r"^\s*import\s+regex(\s*|\s+as\s+re\s*)$"),
-        allowed_files={"setup.py"},
+        allowed_files={
+            "setup.py",
+            "deployment/kimi31-dynamo-cu135-20261203/experiment/launch.py",
+        },
     ),
     "triton": ForbiddenString(
         pattern=r"^(from|import)\s+triton(\s|\.|$)",

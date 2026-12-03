@@ -21,8 +21,15 @@
   "evidence_directory": "reference/image-selection-20261203",
   "runtime_packages_verified": false,
   "gpu_validation": "not_run",
-  "patch_policy": "none; official image with default MooncakeStore retention",
-  "build_status": "official_image_no_custom_build",
+  "patch_policy": "verified Python overlay for Mooncake native-sidecar request handoff; default MooncakeStore retention",
+  "build_status": "official_image_with_verified_python_overlay",
   "repository": "https://github.com/tokmo-infra/vllm",
-  "branch": "experiment/b300-kimi31-dynamo-cu135-20261203"
+  "branch": "experiment/b300-kimi31-dynamo-cu135-20261203",
+  "runtime_overlay": {
+    "manifest": "patches/mooncake-handoff/manifest.json",
+    "source_path": "vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py",
+    "base_sha256": "918efd1bbf387bc952657c72fc2908c8e9373a12f43ee3649479939c0a51f073",
+    "patched_sha256": "378cd3611004465d1bc8b8005e715056e76df68831a4baf363970bb0d72fb954",
+    "source_commit": "234b9dd637c67fad338c280f4ae4d80da305b386"
+  }
 }

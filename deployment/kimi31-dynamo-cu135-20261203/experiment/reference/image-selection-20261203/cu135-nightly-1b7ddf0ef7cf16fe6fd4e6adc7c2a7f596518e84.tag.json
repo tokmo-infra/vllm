@@ -1,0 +1,45 @@
+{
+  "creator": 23591286,
+  "id": 1432163228,
+  "images": [
+    {
+      "architecture": "amd64",
+      "features": "",
+      "variant": null,
+      "digest": "sha256:12e5e121e7f8a2cc036001c2d651328b8c49c64db3458f1ee05dd6c151cbfc58",
+      "os": "linux",
+      "os_features": "",
+      "os_version": null,
+      "size": 10714741152,
+      "status": "active",
+      "last_pulled": "2026-12-03T03:03:52.620812385Z",
+      "last_pushed": "2026-12-02T07:11:41.633450002Z"
+    },
+    {
+      "architecture": "arm64",
+      "features": "",
+      "variant": null,
+      "digest": "sha256:9b92e056cb9e963d897f9a286b10d97fc3aab39eb08e9aa770edbcd0b6b20099",
+      "os": "linux",
+      "os_features": "",
+      "os_version": null,
+      "size": 11617357487,
+      "status": "active",
+      "last_pulled": "2026-12-03T03:19:17.898667781Z",
+      "last_pushed": "2026-12-02T07:23:04.330805974Z"
+    }
+  ],
+  "last_updated": "2026-12-02T07:23:08.302854Z",
+  "last_updater": 23591286,
+  "last_updater_username": "vllm",
+  "name": "cu135-nightly-1b7ddf0ef7cf16fe6fd4e6adc7c2a7f596518e84",
+  "repository": 22490489,
+  "full_size": 11617357487,
+  "v2": true,
+  "tag_status": "active",
+  "tag_last_pulled": "2026-12-03T03:19:17.898667781Z",
+  "tag_last_pushed": "2026-12-02T07:23:08.302854Z",
+  "media_type": "application/vnd.docker.distribution.manifest.list.v2+json",
+  "content_type": "image",
+  "digest": "sha256:7718cd7ca2838e89befb59ffd2cd32fe3898fb9d9a984a7ffa76b7eaeab713ad"
+}

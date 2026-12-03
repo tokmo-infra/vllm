@@ -1,0 +1,65 @@
+{
+  "scope": "Configuration and exact source inspection; no image/GPU execution",
+  "source_revision": "1b7ddf0ef7cf16fe6fd4e6adc7c2a7f596518e84",
+  "topology": "P92 + D93 / 1P1D / 16 B300",
+  "lookup_timeout_s": 30.0,
+  "kda_retention": {
+    "policy": "official default",
+    "session_latest_enabled": false,
+    "custom_code_patch": false
+  },
+  "tokenizer": {
+    "implementation": "fastokens",
+    "cache_bytes": 8000000000,
+    "reference": "DS Dynamo pinned config"
+  },
+  "reviewed_fixes": [
+    "removed unsupported --mamba-cache-mode align",
+    "removed out-of-scope video flag",
+    "removed production-only skip_kimi_decode_vision",
+    "initialized CUDA compatibility before Python",
+    "selected executable Blackwell ptxas",
+    "ZMQ publisher/replay binds wildcard endpoints",
+    "correct Docker --name/--platform option order",
+    "1P1D active nodes, health/discovery and capacity checks",
+    "NIXL push constructor rejects DCP8; replace with MooncakeConnector",
+    "explicit decoder-reachable bootstrap advertisement without disabling embedded server",
+    "source-hash-verified Mooncake request handoff overlay"
+  ],
+  "validation": {
+    "source_cli": "source-engine-cli.json",
+    "static": "static.json",
+    "image_build": "not_required; verified Python overlay installed at engine startup",
+    "gpu_inference": "not_run",
+    "performance": "not_run",
+    "default_lookup_tests": "10 passed, 1 warning in 9.71s; default-lookup-tests.log",
+    "source_recheck": {
+      "unchanged_count": 27,
+      "changed_since_snapshot": [
+        {
+          "source": "/Users/librua/PycharmProjects/ai-infra/notes/vllm-pd/dsv41-flash/experiment-b300-92-93-4p2-1d8-dspark-eplb-dynamo-20261202/prefill-92-0.sh",
+          "snapshot_sha256": "fa7eaf5b49c161ed086c9d26aa514ad8434ed5a980ae71ee0666a03015d41ec4",
+          "current_sha256": "bf7d8ee3ff08eba0a5abf50dedc8d84dc123d9f92c7c1320feaa35cf9460afa1"
+        },
+        {
+          "source": "/Users/librua/PycharmProjects/ai-infra/notes/vllm-pd/dsv41-flash/experiment-b300-92-93-4p2-1d8-dspark-eplb-dynamo-20261202/decode-93.sh",
+          "snapshot_sha256": "0c6edab9ba3ab7412cb060a240c89584355d316c80b926ba651614c8846d1631",
+          "current_sha256": "34d8ee1d0e81719ce24c0042ae68c6d27f63e661cb0222fe7adeef311eae2039"
+        }
+      ],
+      "note": "Reference snapshots remain sealed; no source files were written by this experiment setup."
+    },
+    "mooncake_handoff": "mooncake-handoff.json"
+  },
+  "pd_transport": {
+    "connector": "MooncakeConnector",
+    "protocol": "rdma",
+    "prefill_role": "kv_producer",
+    "decode_role": "kv_consumer",
+    "kv_lease_duration": 120,
+    "request_handoff_bootstrap_address": "11.5.0.92:49600",
+    "connector_timeout_s": 30,
+    "abort_request_timeout_s": 600,
+    "worker_ports": "dynamic TE/ZMQ; bootstrap fixed at 49600"
+  }
+}

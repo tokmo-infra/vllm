@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Dynamo frontend; replaces the vllm-router process only in this experiment.
+set -euo pipefail
+[[ $# -eq 0 ]] || { echo "This fixed command accepts no arguments" >&2; exit 2; }
+source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/dynamo-common.sh"
+if [[ -n $(ss -H -ltn '( sport = :34980 )') ]]; then
+  echo "Experiment frontend port is already in use" >&2; exit 1
+fi
+launch_dynamo dsv41-b300-92-93-4p2-1d8-dyn-20261202-frontend "$EXPERIMENT_VLLM_IMAGE_ID" "$EXPERIMENT_VLLM_IMAGE_ID" \
+  192.168.17.92 /data2/models/DeepSeek-V4.1-Flash-1017 24981 \
+  -m dynamo.frontend \
+  --http-port 34980 \
+  --router-mode kv \
+  --router-session-affinity-ttl-secs 14400

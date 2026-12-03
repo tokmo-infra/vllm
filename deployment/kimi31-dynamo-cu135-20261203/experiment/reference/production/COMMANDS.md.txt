@@ -1,0 +1,76 @@
+# R9.1 完整 2P2D 接收与运维
+
+## 接收已上线服务
+
+四台节点使用相同的交付目录与校验清单。生产服务已经运行时，执行只读检查即可，不需要重复加载模型。
+
+```bash
+cd /data2/bench/eng-xinhao/vllm-pd/kimi3.1/releases/20261202-r9.1-2p2d/production-b300-2p2d-20261120
+sha256sum --quiet -c SHA256SUMS
+```
+
+在 92 检查正式入口、模型名、四个健康 worker、两个 Prefill 的 8 个 bootstrap rank，以及 23 个 Store owners 和完整容量：
+
+```bash
+curl --noproxy '*' -fsS http://11.11.0.92:19620/health
+curl --noproxy '*' -fsS http://11.11.0.92:19620/v1/models
+curl --noproxy '*' -fsS http://11.11.0.92:19620/workers
+python3 -B check.py
+```
+
+预期：2 Prefill + 2 Decode；L2 7,936 GiB、L3 89,024 GiB。`active-deployment.json` 已启用 57、92、90、93，没有摘除节点。
+
+## 冷启动或分角色恢复
+
+镜像和模型位置见 [IMAGES.md](IMAGES.md)。脚本不带参数时打印 Docker 命令；`--check` 只读核对，`--execute` 启动。原有健康角色保持运行。启动顺序为 Master → Store owners → P/D → Router。
+
+Master 在 92，RPC `11.5.0.92:51561`，指标 `127.0.0.1:20503`；优先复用健康实例。冷建时执行：
+
+```bash
+sudo bash mooncake-master-92.sh --check
+sudo bash mooncake-master-92.sh --execute
+```
+
+在对应节点启动其 owner，保持既有 NUMA、RDMA、磁盘 UUID、容量和数据路径；每个 owner 启动后脚本会等待健康：
+
+| 节点 | Store owner 启动 | 模型启动 |
+|---|---|---|
+| 57 | `(set -e; for i in 0 1 3 4 5; do sudo bash "store/mooncake-owner-57-$i.sh" --execute; done)` | `sudo bash prefill-57.sh --execute` |
+| 92 | `(set -e; for i in 0 1 2 3 4 5; do sudo bash "store/mooncake-owner-92-$i.sh" --execute; done)` | `sudo bash prefill-92.sh --execute` |
+| 90 | `(set -e; for i in 0 1 2 3 4 5; do sudo bash "store/mooncake-owner-90-$i.sh" --execute; done)` | `sudo bash decode-90.sh --execute` |
+| 93 | `(set -e; for i in 0 1 2 3 4 5; do sudo bash "store/mooncake-owner-93-$i.sh" --execute; done)` | `sudo bash decode-93.sh --execute` |
+
+全部模型健康后，在 92 启动 Router 并复验：
+
+```bash
+python3 -B launch.py verify-store
+sudo bash router-pd.sh --check
+sudo bash router-pd.sh --execute
+python3 -B check.py
+```
+
+所有当前生产角色均使用 `unless-stopped`。同名模型占用 GPU 或端口时，先安排该组摘流、排空及灰度验证，不强行重复启动。
+
+## 后续滚动更新
+
+每次只更新一组 P/D，让另一组承载业务。先从正式路由摘除目标组，确认 Router load、运行、排队和待取 KV 请求归零，再替换模型。隔离 Router 验证模型、接口和媒体功能后，检查 Prefill bootstrap 的新 engine ID，再更新正式 Router。
+
+Router 重建必须使用本包四节点命令。旧的 1P1D Router 参数不会随 `docker restart` 自动变化；参数不一致时，应排空后按本包命令快速重建。Router 进程内 `previous_response_id` 历史会随重建清空，客户端可回传完整历史。
+
+迁回 Store 时，先停止相关实验模型、owner 和实验 Master，核对并清理精确 owner 数据目录下的派生 KV 文件，再按原配额接回生产。不要清理权重、编译缓存或压测结果；已有另一组仍在服时，不执行生产共享 Master 的全局清缓存。
+
+回退使用保留的上一版镜像与相应参数，先在隔离组验证，再按同样的摘流、排空、刷新 engine ID 和业务复验顺序切回。已停用的实验与回退容器关闭自动重启。
+
+## 功能复验
+
+在能访问四个 worker 的节点使用 Python 3 和 `requests`，按需运行以下验收。脚本会发送真实推理请求，结果写入其输出文件或临时目录：
+
+```bash
+bash acceptance/run.sh http://11.11.0.92:19620
+python3 acceptance/api-compat/verify_live.py http://127.0.0.1:19620
+python3 acceptance/api-compat/verify_partial_stream.py http://127.0.0.1:19620
+python3 acceptance/responses-developer/verify_live.py http://127.0.0.1:19620 production
+python3 acceptance/verify_r7.py http://127.0.0.1:19620 pair
+```
+
+本轮验收证据见 [rollout-r9.1.json](acceptance/rollout-r9.1.json)，之前 P57/D90 的验收见 [rollout-r9.json](acceptance/rollout-r9.json)。

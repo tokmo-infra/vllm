@@ -1,0 +1,45 @@
+{
+  "creator": 23591286,
+  "id": 1432160939,
+  "images": [
+    {
+      "architecture": "amd64",
+      "features": "",
+      "variant": null,
+      "digest": "sha256:0d5aafe16c245f82963b5ca38eb8143d93be77798ba5d36f9cf1032e2e3fa6da",
+      "os": "linux",
+      "os_features": "",
+      "os_version": null,
+      "size": 10007356775,
+      "status": "active",
+      "last_pulled": "2026-12-03T03:09:37.912616499Z",
+      "last_pushed": "2026-12-02T07:09:33.946466928Z"
+    },
+    {
+      "architecture": "arm64",
+      "features": "",
+      "variant": null,
+      "digest": "sha256:3e6860d08d1a25657cef5ce4039958cbb07dc9648eae4a52191d7f92f816f24f",
+      "os": "linux",
+      "os_features": "",
+      "os_version": null,
+      "size": 11485509202,
+      "status": "active",
+      "last_pulled": "2026-12-03T03:15:35.945757927Z",
+      "last_pushed": "2026-12-02T07:20:57.565041094Z"
+    }
+  ],
+  "last_updated": "2026-12-02T07:21:01.482508Z",
+  "last_updater": 23591286,
+  "last_updater_username": "vllm",
+  "name": "nightly-1b7ddf0ef7cf16fe6fd4e6adc7c2a7f596518e84",
+  "repository": 22490489,
+  "full_size": 11485509202,
+  "v2": true,
+  "tag_status": "active",
+  "tag_last_pulled": "2026-12-03T03:15:35.945757927Z",
+  "tag_last_pushed": "2026-12-02T07:21:01.482508Z",
+  "media_type": "application/vnd.docker.distribution.manifest.list.v2+json",
+  "content_type": "image",
+  "digest": "sha256:206f242402932fa9b6d1a9f8887a52f0ff591c9764ed6f06177ff211d8b5f02a"
+}

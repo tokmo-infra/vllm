@@ -1,0 +1,168 @@
+#!/usr/bin/env bash
+# Isolated DSpark/EPLB/Dynamo experiment: node92, prefill-92-0; launch configuration only.
+set -euo pipefail
+[[ $# -eq 0 ]] || { echo "This fixed command accepts no arguments" >&2; exit 2; }
+RELEASE_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+source "${RELEASE_ROOT}/image.env"
+source "${RELEASE_ROOT}/mooncake-config.sh"
+configure_mooncake_prefill prefill-92-0
+# PD transport plus separately defined MooncakeStore parameters.
+NIXL_CONNECTOR_JSON='{"kv_connector":"NixlConnector","kv_role":"kv_both","kv_load_failure_policy":"fail","kv_buffer_device":"cuda","kv_connector_extra_config":{"transfer_mode":"push","backends":["UCX"],"enforce_handshake_compat":false,"kv_lease_duration":120}}'
+printf -v EXPERIMENT_KV_TRANSFER_CONFIG '{"kv_connector":"MultiConnector","kv_role":"kv_both","kv_connector_extra_config":{"connectors":[%s,%s]},"kv_load_failure_policy":"%s"}' \
+  "$NIXL_CONNECTOR_JSON" "$MOONCAKE_STORE_CONNECTOR_JSON" "$MOONCAKE_KV_LOAD_FAILURE_POLICY"
+[[ $(docker image inspect "$EXPERIMENT_VLLM_IMAGE_ID" --format '{{.Id}}') == "$EXPERIMENT_VLLM_IMAGE_ID" ]] || { echo 'Required pinned image missing or mismatched; see IMAGES.md' >&2; exit 1; }
+[[ $(docker image inspect "$EXPERIMENT_VLLM_IMAGE_ID" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}') == "$EXPERIMENT_VLLM_REVISION" ]] || { echo 'Upstream source revision mismatch' >&2; exit 1; }
+ip -o -4 addr show | grep -Fq '11.14.0.92/' || { echo 'Wrong node/IP for prefill-92-0' >&2; exit 1; }
+if docker container inspect dsv41-b300-92-93-4p2-1d8-dyn-20261202-prefill-92-0 >/dev/null 2>&1; then
+  echo "Container already exists; inspect it before replacing a deployment" >&2
+  exit 1
+fi
+if [[ -n $(ss -H -ltn '( sport = :37010 or sport = :38010 or sport = :23360 or sport = :47000 or sport = :47001 or sport = :41000 or sport = :41001 or sport = :42000 or sport = :42001 )') ]]; then
+  echo "Experiment engine port is already in use" >&2; exit 1
+fi
+# This image gets a fresh cache; production autotune seeds are not mounted.
+GPU_PROCESSES="$(nvidia-smi --id=0,1 --query-compute-apps=pid --format=csv,noheader,nounits)"
+[[ -z "$GPU_PROCESSES" ]] || { echo "Target GPUs busy" >&2; exit 1; }
+[[ -d /data2/models/DeepSeek-V4.1-Flash-1017 ]] || { echo "Model weights missing" >&2; exit 1; }
+mkdir -p "${RELEASE_ROOT}/state/cache/${EXPERIMENT_CACHE_NAMESPACE}/prefill-92-0" "${RELEASE_ROOT}/state/cache/${EXPERIMENT_CACHE_NAMESPACE}/prefill-92-0/cuda" "${RELEASE_ROOT}/state/cache/${EXPERIMENT_CACHE_NAMESPACE}/prefill-92-0/tilelang"
+docker run -d \
+  --name dsv41-b300-92-93-4p2-1d8-dyn-20261202-prefill-92-0 \
+  --pull never \
+  --platform linux/amd64 \
+  --network host \
+  --ipc host \
+  --runtime runc \
+  --restart unless-stopped \
+  --pid host \
+  --gpus all \
+  --device /dev/nvidia-uvm:/dev/nvidia-uvm:rwm \
+  --device /dev/nvidia-uvm-tools:/dev/nvidia-uvm-tools:rwm \
+  --device /dev/nvidia0:/dev/nvidia0:rwm \
+  --device /dev/nvidia1:/dev/nvidia1:rwm \
+  --device /dev/nvidia2:/dev/nvidia2:rwm \
+  --device /dev/nvidia3:/dev/nvidia3:rwm \
+  --device /dev/nvidia4:/dev/nvidia4:rwm \
+  --device /dev/nvidia5:/dev/nvidia5:rwm \
+  --device /dev/nvidia6:/dev/nvidia6:rwm \
+  --device /dev/nvidia7:/dev/nvidia7:rwm \
+  --device /dev/nvidiactl:/dev/nvidiactl:rwm \
+  --cap-add CAP_IPC_LOCK \
+  --cap-add CAP_SYS_NICE \
+  --security-opt seccomp=unconfined \
+  --security-opt label=disable \
+  --device /dev/infiniband:/dev/infiniband:rwm \
+  --ulimit memlock=-1:-1 \
+  --ulimit nofile=1048576:1048576 \
+  --ulimit stack=67108864:67108864 \
+  --env CUDA_VISIBLE_DEVICES=0,1 \
+  --env GLOO_SOCKET_IFNAME=enp24s0f0np0 \
+  --env HF_HUB_OFFLINE=1 \
+  --env "MC_ENABLE_DEST_DEVICE_AFFINITY=${MC_ENABLE_DEST_DEVICE_AFFINITY}" \
+  --env "MC_GID_INDEX=${MC_GID_INDEX}" \
+  --env "MC_IB_TC=${MC_IB_TC}" \
+  --env "MC_MAX_MR_SIZE=${MC_MAX_MR_SIZE}" \
+  --env "MC_TCP_BIND_ADDRESS=${MC_TCP_BIND_ADDRESS}" \
+  --env "MOONCAKE_CONFIG_PATH=${MOONCAKE_CONFIG_PATH}" \
+  --env "MOONCAKE_REQUESTER_LOCAL_HOSTNAME=${MOONCAKE_REQUESTER_LOCAL_HOSTNAME}" \
+  --env "EXPERIMENT_MOONCAKE_STORE_CONFIG=${MOONCAKE_STORE_CONFIG_JSON}" \
+  --env "EXPERIMENT_KV_TRANSFER_CONFIG=${EXPERIMENT_KV_TRANSFER_CONFIG}" \
+  --env NCCL_IB_DISABLE=0 \
+  --env NCCL_IB_GID_INDEX=3 \
+  --env NCCL_IB_HCA==mlx5_0:1,mlx5_6:1 \
+  --env NCCL_IB_TC=106 \
+  --env NCCL_NET=IB \
+  --env NCCL_NET_GDR_READ=1 \
+  --env NCCL_SOCKET_IFNAME==enp24s0f0np0 \
+  --env 'NO_PROXY=*' \
+  --env NVIDIA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
+  --env UCX_IB_GID_INDEX=3 \
+  --env UCX_IB_GPU_DIRECT_RDMA=yes \
+  --env UCX_IB_ROCE_REACHABILITY_MODE=all \
+  --env UCX_MAX_RNDV_RAILS=1 \
+  --env UCX_NET_DEVICES=mlx5_0:1,mlx5_6:1 \
+  --env UCX_TLS=rc,sm,self,cuda_copy,cuda_ipc \
+  --env VLLM_ALLREDUCE_USE_SYMM_MEM=0 \
+  --env TOKENIZERS_PARALLELISM=false \
+  --env VLLM_ENGINE_READY_TIMEOUT_S=7200 \
+  --env VLLM_RPC_TIMEOUT=600000 \
+  --env NCCL_CUMEM_ENABLE=1 \
+  --env PYTHONHASHSEED=0 \
+  --env VLLM_HOST_IP=11.14.0.92 \
+  --env VLLM_HTTP_TIMEOUT_KEEP_ALIVE=60 \
+  --env VLLM_NO_USAGE_STATS=1 \
+  --env VLLM_RANDOMIZE_DP_DUMMY_INPUTS=1 \
+  --env VLLM_SERVER_DEV_MODE=1 \
+  --env VLLM_USE_RUST_FRONTEND=1 \
+  --env VLLM_ENABLE_CUDA_COMPATIBILITY=1 \
+  --env TRITON_PTXAS_BLACKWELL_PATH=/usr/local/lib/python3.14/dist-packages/triton/backends/nvidia/bin/ptxas-blackwell \
+  --env VLLM_NIXL_SIDE_CHANNEL_HOST=11.14.0.92 \
+  --env VLLM_NIXL_SIDE_CHANNEL_PORT=47000 \
+  --env NIXL_UCX_SGL_ENABLE=0 \
+  --env UCX_MEMTYPE_CACHE=n \
+  --env UCX_MEMTYPE_REG_WHOLE=n \
+  --env UCX_RNDV_PIPELINE_ERROR_HANDLING=y \
+  --env VLLM_USE_BREAKABLE_CUDAGRAPH=1 \
+  --env VLLM_USE_V2_MODEL_RUNNER=1 \
+  --env WITH_NVIDIA_PEERMEM=0 \
+  --env 'no_proxy=*' \
+  --volume /data2/models/DeepSeek-V4.1-Flash-1017:/model:ro \
+  --volume "${RELEASE_ROOT}/state/cache/${EXPERIMENT_CACHE_NAMESPACE}/prefill-92-0:/root/.cache" \
+  --volume "${RELEASE_ROOT}/state/cache/${EXPERIMENT_CACHE_NAMESPACE}/prefill-92-0/cuda:/root/.nv/ComputeCache" \
+  --volume "${RELEASE_ROOT}/state/cache/${EXPERIMENT_CACHE_NAMESPACE}/prefill-92-0/tilelang:/root/.tilelang" \
+  --workdir /vllm-workspace \
+  --log-driver json-file \
+  --log-opt max-file=5 \
+  --log-opt max-size=128m \
+  --label ai.infra.release=experiment-b300-92-93-4p2-1d8-dspark-eplb-dynamo-20261202 \
+  --label ai.infra.role=prefill-92-0 \
+  --entrypoint /bin/bash \
+  "$EXPERIMENT_VLLM_IMAGE_ID" \
+  -lc "$(cat <<'CONTAINER_SCRIPT'
+set -euo pipefail
+# Enable the image-provided CUDA 13.5 userspace compatibility libraries.
+[[ -e /usr/local/cuda/compat/libcuda.so.1 ]] || { echo "CUDA compatibility library missing" >&2; exit 1; }
+export LD_LIBRARY_PATH="/usr/local/cuda/compat${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+printf '%s\n' "$EXPERIMENT_MOONCAKE_STORE_CONFIG" > "$MOONCAKE_CONFIG_PATH"
+uv venv --clear --system-site-packages /tmp/mcpd/.venv
+export VLLM_RS_PYTHON=/tmp/mcpd/.venv/bin/python
+exec vllm-rs serve /model \
+  --served-model-name deepseek-v4.1-flash-1017 \
+  --host 0.0.0.0 \
+  --port 37010 \
+  --grpc-port 38010 \
+  --tokenizer-mode deepseek_v41 \
+  --reasoning-parser none \
+  --tool-call-parser none \
+  --max-model-len 1048576 \
+  --data-parallel-size 2 \
+  --data-parallel-size-local 2 \
+  --data-parallel-address 11.14.0.92 \
+  --data-parallel-rpc-port 23360 \
+  --enable-scale-out \
+  -- \
+  --enable-prefix-caching \
+  --tensor-parallel-size 1 \
+  --data-parallel-backend mp \
+  --enable-expert-parallel \
+  --enable-ep-weight-filter \
+  --disable-eplb \
+  --numa-bind \
+  --gpu-memory-utilization 0.95 \
+  --disable-cumem-allocator \
+  --cpu-distributed-timeout-seconds 7200 \
+  --prefill-schedule-interval 2 \
+  --long-prefill-token-threshold 8192 \
+  --prefix-cache-retention-interval 32768 \
+  --max-num-seqs 64 \
+  --max-num-batched-tokens 16384 \
+  --kv-cache-dtype fp8 \
+  --compilation-config '{"mode":"VLLM_COMPILE","cudagraph_mode":"FULL_AND_PIECEWISE","cudagraph_capture_sizes":[6,12,18,24,30,36,48,60,72,96,120,144,192,240,288,384,480,576,768,1020,1536,2046],"decoder_replay_cudagraph_capture_sizes":[6,12,18,24,30,36,48,60,72,96,120,144,192,240,288,384,480,576,768,1020,1536,2048],"max_cudagraph_capture_size":2046}' \
+  --attention-config '{"backend":"FLASHMLA_MEGA_ATTN_DSV41","indexer_kv_dtype":"mxfp4","indexer_sparse_logits":true}' \
+  --kernel-config '{"enable_flashinfer_autotune":true,"moe_backend":"deep_gemm_mega_moe","sparse_indexer_topk_backend":"deep_select"}' \
+  --engram-config '{"cpu_offload":true,"embedding_across_dp":true,"use_thp":false}' \
+  --speculative-config '{"method":"dspark","num_speculative_tokens":5,"enable_adaptive_verification":false,"draft_sample_method":"probabilistic","rejection_sample_method":"block"}' \
+  --kv-transfer-config "$EXPERIMENT_KV_TRANSFER_CONFIG" \
+  --kv-events-config '{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://11.14.0.92:41000","replay_endpoint":"tcp://11.14.0.92:42000","topic":"kv-events"}'
+CONTAINER_SCRIPT
+)"
+

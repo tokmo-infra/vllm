@@ -1,0 +1,13 @@
+{
+  "status": "planned_not_running",
+  "worker_nodes": [
+    "92",
+    "93"
+  ],
+  "store_nodes": [
+    "92",
+    "93"
+  ],
+  "router_node": "92",
+  "master_node": "92"
+}

@@ -1,0 +1,20 @@
+{
+  "date": "2026-12-02",
+  "worker_nodes": [
+    "57",
+    "92",
+    "90",
+    "93"
+  ],
+  "store_nodes": [
+    "57",
+    "92",
+    "90",
+    "93"
+  ],
+  "detached_experiment_nodes": [],
+  "reason": "恢复完整 2P2D 生产；四节点使用生产参数与 DCP 本地 logits 显存优化。",
+  "router_node": "92",
+  "master_node": "92",
+  "restore_requires_explicit_operator_action": false
+}

@@ -1,0 +1,74 @@
+{
+  "repository": "https://github.com/tokmo-infra/vllm",
+  "branch": "deploy/b300-kimi31-production",
+  "source_commit": "062c9fa9c04d3d9aed13571ddd62a1f113c8f6e4",
+  "base_commit": "13429a16cab5ac1ef145bbf1a4e90349d0d21c9e",
+  "version": "r9-dcp-memory",
+  "images": {
+    "prefill-57": {
+      "base": "sha256:9a7fc2fb159eeccab77c70f743f21fa75d87826205b90d729d015abf210c4393",
+      "image": "sha256:34a0636ef1a524165e9de0224ca2136823c24d4aa99b81135fdec9df238057a5",
+      "tag": "local/k31-production:r9-dcp-062c9fa9c-p57",
+      "production_active": true
+    },
+    "prefill-92": {
+      "base": "sha256:818436eafd35f5bff63887b01edc5ec065cd240c2a6d7376994006e9c5db535b",
+      "image": "sha256:0d889d03cf86a4ea9115ebac08cfce50ddd78788076f4cb1de61c169aa2b3c5d",
+      "production_active": true,
+      "historical_image_source_label": "450e48f9db855a16dd1ff00a1af502dae8fdbb10",
+      "verified_runtime_files_commit": "062c9fa9c04d3d9aed13571ddd62a1f113c8f6e4"
+    },
+    "decode-90": {
+      "base": "sha256:76eb5b19d47852f10a483e1ddecdaff3497d201ffb6c3991eb81d2a841dae83d",
+      "image": "sha256:c5bef7a94909d376741d2ca2fc001a4bc16ad3d42a56a64b2742c243aee6f3bf",
+      "tag": "local/k31-production:r9-dcp-062c9fa9c-d90",
+      "production_active": true
+    },
+    "decode-93": {
+      "base": "sha256:cf3c46a48b8b517b35edf27f933f5f2bee34cd85f022bb307a6ab675df48db44",
+      "image": "sha256:b709a7f326d35892bba01c3090c4fff07cab21b51b5bbcc6b598ca97f7263bc5",
+      "production_active": true,
+      "historical_image_source_label": "450e48f9db855a16dd1ff00a1af502dae8fdbb10",
+      "verified_runtime_files_commit": "062c9fa9c04d3d9aed13571ddd62a1f113c8f6e4"
+    }
+  },
+  "files_sha256": {
+    "vllm/sampling_params.py": "462b14fab5bd0a2371a221efe6fca2166b6b8e796de12b225a2eb91802011b9b",
+    "vllm/renderers/kimi_k3.py": "6e0a5ac7c680669298bd5a87986bf43488ebeea43d0479ee67f170526b1f6f79",
+    "vllm/renderers/online_renderer.py": "817340888c8f68a28b9c0eefaa0ff77a408e7af583483fd1484efe2c49697ce2",
+    "vllm/reasoning/kimi_k3_reasoning_parser.py": "5df3427653a062218a8397e063533f4ac34791b2d71cbb30e44694a51727febf",
+    "vllm/v1/engine/output_processor.py": "05a78619194dc4798f53a94f61eadfc2e956d40a9310df6fc526ac9c5f5c4517",
+    "vllm/v1/engine/detokenizer.py": "819c615af5c9cf2ed84db6094e8e6f296749902ddb84a129c5fbaf20b01f2d11",
+    "vllm/renderers/chat_utils/chat_message.py": "7c466b9aa3a4f8b9da4d1e78bf802e16ba9a77d379ff961343232f29f9bda5f5",
+    "vllm/renderers/chat_utils/types.py": "4069818f56bfadc5efa9df4e89115806f43380504bb9ceadb2d73b3c72fcb407",
+    "vllm/entrypoints/anthropic/serving.py": "e062877a8d5add2f9f45dd371a8d65d4418f9336f3d9e5611b2248a853d0c679",
+    "vllm/entrypoints/anthropic/protocol.py": "0c89cf359a6e2d582672c27ffb1eb9ba50c3f4f6b4a7c80391592360a13d7839",
+    "vllm/entrypoints/openai/kimi_k31.py": "a6537c6908322bde08e7098be2043a5c646fb134fab975588db5285300350551",
+    "vllm/entrypoints/generate/base/protocol.py": "e0c63943e2bd32d90e353c43b964a76e833676001a901fd1926fa0c5b7bd0a0b",
+    "vllm/entrypoints/serve/middleware/pd_request_id.py": "bea17d8baadea768a069b131cfa588f5a41f282253b049455f4aa7672f4c7d18",
+    "vllm/entrypoints/serve/engine/protocol.py": "4a827f93a05a1269adf03d54a9bec40f60a81c536c86395672d200e90417a0bc",
+    "vllm/entrypoints/serve/exception_handling/handlers/validation.py": "610973c2bb159a0ccbb07faea88c1b8b5132ff0fec57ed702bd94156c884da34",
+    "vllm/entrypoints/openai/responses/serving.py": "bf9cee95e28159422b2807938a1adaf8a04fa6c78de4877f1bd8598e65cf034e",
+    "vllm/entrypoints/openai/responses/protocol.py": "0d8ff478b0d3255d82b9fe2b2de35674f8c69d85634a251fc8c3ca73b15e6b62",
+    "vllm/entrypoints/openai/chat_completion/serving.py": "712ac4d6d65b53223400558cca5b06b7589d4a417798eef9383caeeff66d117a",
+    "vllm/entrypoints/openai/chat_completion/api_router.py": "a364bd86305ef6e962f15b44e1c4dc483f76a251d8fd1984b2b17e1ce6007187",
+    "vllm/entrypoints/openai/chat_completion/protocol.py": "05b3f3b4184cc19740849743b0e6ea8817675dd81ee0d48d153eddeced3a2a94",
+    "vllm/model_executor/layers/sparse_attn_indexer.py": "b3369b483351f1caa1ddfd6555723dea76748fd1c5b0b044515f449961990ca3",
+    "vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/dsa/indexer.py": "02c7e2c610c8cec2350babed5441b2b04be025068f350e4353478e28e8e26eaa",
+    "vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/dsa/indexer_stage.py": "8e80df568d40d7a7619000f8eb56c97b0b72761004c08c27d84c1fca7a7d3dc6",
+    "vllm/v1/attention/ops/rocm_aiter_mla_sparse.py": "22e4a9ee184a49844491282d7d8544308ed78216ab7a93fe2cf25f7f80ef0b37"
+  },
+  "base_files_sha256": {
+    "vllm/model_executor/layers/sparse_attn_indexer.py": "1b513e77b102a538e2ac89db9d290105e55a617a23c92b690f3a55f8e7c0e624",
+    "vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/dsa/indexer.py": "9433946f2f13e4f5bc877234a29fe2728663935178810be325facc0cb90ade74",
+    "vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/dsa/indexer_stage.py": "5925b72d108a808f5ab65d1075d903370fcfbe0a060cff7bda2dd279c55b44ba",
+    "vllm/v1/attention/ops/rocm_aiter_mla_sparse.py": "2ab35a032c744479fb3370dc8340c6a1626a1590a081728e8b5be1105276549d"
+  },
+  "added_files": [],
+  "production_branch_commit": "062c9fa9c04d3d9aed13571ddd62a1f113c8f6e4",
+  "git_tree": "eaf3c7622605210c3eea3671d3eab52e5e1a572d",
+  "context_archive": "build-context-062c9fa9c.tgz",
+  "source_patch": "source-062c9fa9c.patch",
+  "source_patch_sha256": "33246dd2180daaa1cd9bd66faefe9f2c53eedb451ba01fce28074ec8e8b99497",
+  "source_remote_pushed": true
+}

@@ -1,0 +1,2803 @@
+--- production/topology.json
++++ experiment/topology.json
+@@ -1,6 +1,6 @@
+ {
+-  "release": "b300-57-92-90-93-2p2d-k31mc-pd-new",
+-  "container_deployment_dir": "/data2/bench/eng-xinhao/vllm-pd/kimi3.1/b300-57-92-90-93-2p2d-k31mc-pd-new",
++  "release": "experiment-b300-1p1d-dynamo-20261203",
++  "container_deployment_dir": "/data2/bench/eng-xinhao/vllm-pd/kimi3.1/experiment-b300-1p1d-dynamo-20261203",
+   "restart_policy": "unless-stopped",
+   "router_node": "92",
+   "network_defaults": {
+@@ -17,92 +17,6 @@
+     }
+   },
+   "nodes": {
+-    "57": {
+-      "role": "prefill",
+-      "model_root": "/data1/models",
+-      "interface": "enp115s0f0np0",
+-      "rdma": {
+-        "14": "mlx5_21",
+-        "12": "mlx5_17",
+-        "16": "mlx5_23",
+-        "10": "mlx5_11",
+-        "1": "mlx5_0",
+-        "7": "mlx5_8",
+-        "3": "mlx5_2",
+-        "5": "mlx5_6"
+-      },
+-      "model_image_id": "sha256:34a0636ef1a524165e9de0224ca2136823c24d4aa99b81135fdec9df238057a5",
+-      "owner_image": "sha256:b78c2b64f02d32c7150f70b4c897524a7ccc365f975b969bc03c0c710259726f",
+-      "disk_reserve_gib": 128,
+-      "owners": {
+-        "0": {
+-          "numa": 0,
+-          "cpus": "24-31,152-159",
+-          "rails": [
+-            1,
+-            3
+-          ],
+-          "disk": "/data1",
+-          "l2_gib": 544,
+-          "l3_gib": 224,
+-          "storage_root": "/data1/bench/eng-xinhao/b300-57-92-90-93-2p2d-k31mc-pd-new/owner-57-0"
+-        },
+-        "1": {
+-          "numa": 1,
+-          "cpus": "56-63,184-191",
+-          "rails": [
+-            7,
+-            5
+-          ],
+-          "disk": "/data2",
+-          "l2_gib": 544,
+-          "l3_gib": 592,
+-          "storage_root": "/data2/bench/eng-xinhao/b300-57-92-90-93-2p2d-k31mc-pd-new/owner-57-1"
+-        },
+-        "3": {
+-          "numa": 3,
+-          "cpus": "120-127,248-255",
+-          "rails": [
+-            14,
+-            16
+-          ],
+-          "disk": "/data1",
+-          "l2_gib": 544,
+-          "l3_gib": 224,
+-          "storage_root": "/data1/bench/eng-xinhao/b300-57-92-90-93-2p2d-k31mc-pd-new/owner-57-3"
+-        },
+-        "4": {
+-          "numa": 2,
+-          "cpus": "88-95,216-223",
+-          "rails": [
+-            12,
+-            10
+-          ],
+-          "disk": "/data3",
+-          "disk_uuid": "fed3b36c-163e-4a20-87ba-8bf004d68456",
+-          "disk_serial": "PHCP545102FW7P6CGN",
+-          "l2_gib": 16,
+-          "l3_gib": 6912,
+-          "storage_root": "/data3/bench/eng-xinhao/b300-57-92-90-93-2p2d-k31mc-pd-new/owner-57-4"
+-        },
+-        "5": {
+-          "numa": 2,
+-          "cpus": "80-87,208-215",
+-          "rails": [
+-            10,
+-            12
+-          ],
+-          "disk": "/data4",
+-          "disk_uuid": "ba4d5e03-6726-4071-81cb-9d204b3b7ee1",
+-          "disk_serial": "PHCP545200GZ7P6CGN",
+-          "l2_gib": 16,
+-          "l3_gib": 6912,
+-          "storage_root": "/data4/bench/eng-xinhao/b300-57-92-90-93-2p2d-k31mc-pd-new/owner-57-5"
+-        }
+-      },
+-      "runtime_dir": "/data2/bench/eng-xinhao/vllm-pd/kimi3.1/b300-57-92-90-93-2p2d-k31mc-pd-new/runtime/prefill-57",
+-      "model_container": "kimi31-r7-capacity-prefill-57"
+-    },
+     "92": {
+       "role": "prefill",
+       "owner_image": "sha256:a2071779007d3e9d17c59afc4555eb0afa471f437858cd849026122e81add9fa",
+@@ -118,8 +32,8 @@
+           "disk": "/data",
+           "l2_gib": 496,
+           "l3_gib": 1568,
+-          "name": "kimi31-1p1d-pure-pd-owner-92-0",
+-          "storage_root": "/data/bench/eng-xinhao/b300-92-93-1p1d-pure-pd/owner-0"
++          "name": "kimi31-b300-1p1d-dyn-20261203-owner-92-0",
++          "storage_root": "/data/bench/eng-xinhao/experiment-b300-1p1d-dynamo-20261203/owner-92-0"
+         },
+         "1": {
+           "numa": 0,
+@@ -131,8 +45,8 @@
+           "disk": "/data2",
+           "l2_gib": 496,
+           "l3_gib": 2560,
+-          "name": "kimi31-1p1d-pure-pd-owner-92-1",
+-          "storage_root": "/data2/bench/eng-xinhao/b300-92-93-1p1d-pure-pd/owner-1"
++          "name": "kimi31-b300-1p1d-dyn-20261203-owner-92-1",
++          "storage_root": "/data2/bench/eng-xinhao/experiment-b300-1p1d-dynamo-20261203/owner-92-1"
+         },
+         "2": {
+           "numa": 1,
+@@ -144,8 +58,8 @@
+           "disk": "/data3",
+           "l2_gib": 560,
+           "l3_gib": 2984,
+-          "name": "kimi31-1p1d-pure-pd-owner-92-2",
+-          "storage_root": "/data3/bench/eng-xinhao/b300-92-93-1p1d-pure-pd/owner-2"
++          "name": "kimi31-b300-1p1d-dyn-20261203-owner-92-2",
++          "storage_root": "/data3/bench/eng-xinhao/experiment-b300-1p1d-dynamo-20261203/owner-92-2"
+         },
+         "3": {
+           "numa": 1,
+@@ -157,8 +71,8 @@
+           "disk": "/data4",
+           "l2_gib": 560,
+           "l3_gib": 3376,
+-          "name": "kimi31-1p1d-pure-pd-owner-92-3",
+-          "storage_root": "/data4/bench/eng-xinhao/b300-92-93-1p1d-pure-pd/owner-3"
++          "name": "kimi31-b300-1p1d-dyn-20261203-owner-92-3",
++          "storage_root": "/data4/bench/eng-xinhao/experiment-b300-1p1d-dynamo-20261203/owner-92-3"
+         },
+         "4": {
+           "numa": 0,
+@@ -172,7 +86,8 @@
+           "disk_serial": "PHCP545200GB7P6CGN",
+           "l2_gib": 16,
+           "l3_gib": 6912,
+-          "storage_root": "/data5/bench/eng-xinhao/b300-57-92-90-93-2p2d-k31mc-pd-new/owner-92-4"
++          "storage_root": "/data5/bench/eng-xinhao/experiment-b300-1p1d-dynamo-20261203/owner-92-4",
++          "name": "kimi31-b300-1p1d-dyn-20261203-owner-92-4"
+         },
+         "5": {
+           "numa": 0,
+@@ -186,98 +101,14 @@
+           "disk_serial": "PHCP545200KA7P6CGN",
+           "l2_gib": 16,
+           "l3_gib": 6912,
+-          "storage_root": "/data6/bench/eng-xinhao/b300-57-92-90-93-2p2d-k31mc-pd-new/owner-92-5"
++          "storage_root": "/data6/bench/eng-xinhao/experiment-b300-1p1d-dynamo-20261203/owner-92-5",
++          "name": "kimi31-b300-1p1d-dyn-20261203-owner-92-5"
+         }
+       },
+-      "runtime_dir": "/data2/bench/eng-xinhao/vllm-pd/kimi3.1/b300-92-93-1p1d-k31mc-pd-new/runtime/prefill-92",
+-      "model_image_id": "sha256:0d889d03cf86a4ea9115ebac08cfce50ddd78788076f4cb1de61c169aa2b3c5d",
+-      "model_container": "kimi31-r7-capacity-prefill-92"
+-    },
+-    "90": {
+-      "role": "decode",
+-      "owner_image": "sha256:7499b963a8ad69f2c20c5127b3a338bdd7297c7c0517be0f70e35f7d58140784",
+-      "disk_reserve_gib": 192,
+-      "owners": {
+-        "0": {
+-          "numa": 0,
+-          "cpus": "32-39,160-167",
+-          "rails": [
+-            14,
+-            12
+-          ],
+-          "disk": "/data",
+-          "l2_gib": 576,
+-          "l3_gib": 1920,
+-          "storage_root": "/data/bench/eng-xinhao/b300-57-92-90-93-2p2d-k31mc-pd-new/owner-90-0"
+-        },
+-        "1": {
+-          "numa": 0,
+-          "cpus": "40-47,168-175",
+-          "rails": [
+-            16,
+-            10
+-          ],
+-          "disk": "/data2",
+-          "l2_gib": 576,
+-          "l3_gib": 2504,
+-          "storage_root": "/data2/bench/eng-xinhao/b300-57-92-90-93-2p2d-k31mc-pd-new/owner-90-1"
+-        },
+-        "2": {
+-          "numa": 1,
+-          "cpus": "96-103,224-231",
+-          "rails": [
+-            1,
+-            7
+-          ],
+-          "disk": "/data3",
+-          "l2_gib": 576,
+-          "l3_gib": 3376,
+-          "storage_root": "/data3/bench/eng-xinhao/b300-57-92-90-93-2p2d-k31mc-pd-new/owner-90-2"
+-        },
+-        "3": {
+-          "numa": 1,
+-          "cpus": "104-111,232-239",
+-          "rails": [
+-            3,
+-            5
+-          ],
+-          "disk": "/data4",
+-          "l2_gib": 576,
+-          "l3_gib": 3376,
+-          "storage_root": "/data4/bench/eng-xinhao/b300-57-92-90-93-2p2d-k31mc-pd-new/owner-90-3"
+-        },
+-        "4": {
+-          "numa": 0,
+-          "cpus": "56-63,184-191",
+-          "rails": [
+-            12,
+-            10
+-          ],
+-          "disk": "/data5",
+-          "disk_uuid": "b0a7d939-7038-4949-88d9-65ea6f7eef38",
+-          "disk_serial": "PHCP545201MM7P6CGN",
+-          "l2_gib": 16,
+-          "l3_gib": 6912,
+-          "storage_root": "/data5/bench/eng-xinhao/b300-57-92-90-93-2p2d-k31mc-pd-new/owner-90-4"
+-        },
+-        "5": {
+-          "numa": 0,
+-          "cpus": "24-31,152-159",
+-          "rails": [
+-            10,
+-            12
+-          ],
+-          "disk": "/data6",
+-          "disk_uuid": "3bb839f2-0902-4301-9d36-482a90e94535",
+-          "disk_serial": "PHCP545103R97P6CGN",
+-          "l2_gib": 16,
+-          "l3_gib": 6912,
+-          "storage_root": "/data6/bench/eng-xinhao/b300-57-92-90-93-2p2d-k31mc-pd-new/owner-90-5"
+-        }
+-      },
+-      "runtime_dir": "/data2/bench/eng-xinhao/vllm-pd/kimi3.1/b300-57-92-90-93-2p2d-k31mc-pd-new/runtime/decode-90",
+-      "model_image_id": "sha256:c5bef7a94909d376741d2ca2fc001a4bc16ad3d42a56a64b2742c243aee6f3bf",
+-      "model_container": "kimi31-r7-capacity-decode-90"
++      "runtime_dir": "/data2/bench/eng-xinhao/vllm-pd/kimi3.1/experiment-b300-1p1d-dynamo-20261203/state/runtime/cu135-1b7ddf0ef7cf/prefill-92",
++      "model_container": "kimi31-b300-1p1d-dyn-20261203-prefill-92",
++      "control_cpus": "48-55,176-183",
++      "model_image_id": "sha256:a86b02fd42b62d1ebc1804f96e276b3b46999addba44b615ec083548cd7ee2d9"
+     },
+     "93": {
+       "role": "decode",
+@@ -294,8 +125,8 @@
+           "disk": "/data",
+           "l2_gib": 448,
+           "l3_gib": 1920,
+-          "name": "kimi31-1p1d-pure-pd-owner-93-0",
+-          "storage_root": "/data/bench/eng-xinhao/b300-92-93-1p1d-pure-pd/owner-0"
++          "name": "kimi31-b300-1p1d-dyn-20261203-owner-93-0",
++          "storage_root": "/data/bench/eng-xinhao/experiment-b300-1p1d-dynamo-20261203/owner-93-0"
+         },
+         "1": {
+           "numa": 0,
+@@ -307,8 +138,8 @@
+           "disk": "/data2",
+           "l2_gib": 448,
+           "l3_gib": 2352,
+-          "name": "kimi31-1p1d-pure-pd-owner-93-1",
+-          "storage_root": "/data2/bench/eng-xinhao/b300-92-93-1p1d-pure-pd/owner-1"
++          "name": "kimi31-b300-1p1d-dyn-20261203-owner-93-1",
++          "storage_root": "/data2/bench/eng-xinhao/experiment-b300-1p1d-dynamo-20261203/owner-93-1"
+         },
+         "2": {
+           "numa": 1,
+@@ -320,8 +151,8 @@
+           "disk": "/data3",
+           "l2_gib": 432,
+           "l3_gib": 3376,
+-          "name": "kimi31-1p1d-pure-pd-owner-93-2",
+-          "storage_root": "/data3/bench/eng-xinhao/b300-92-93-1p1d-pure-pd/owner-2"
++          "name": "kimi31-b300-1p1d-dyn-20261203-owner-93-2",
++          "storage_root": "/data3/bench/eng-xinhao/experiment-b300-1p1d-dynamo-20261203/owner-93-2"
+         },
+         "3": {
+           "numa": 1,
+@@ -333,8 +164,8 @@
+           "disk": "/data4",
+           "l2_gib": 432,
+           "l3_gib": 3376,
+-          "name": "kimi31-1p1d-pure-pd-owner-93-3",
+-          "storage_root": "/data4/bench/eng-xinhao/b300-92-93-1p1d-pure-pd/owner-3"
++          "name": "kimi31-b300-1p1d-dyn-20261203-owner-93-3",
++          "storage_root": "/data4/bench/eng-xinhao/experiment-b300-1p1d-dynamo-20261203/owner-93-3"
+         },
+         "4": {
+           "numa": 0,
+@@ -348,7 +179,8 @@
+           "disk_serial": "PHCP545202657P6CGN",
+           "l2_gib": 16,
+           "l3_gib": 6912,
+-          "storage_root": "/data5/bench/eng-xinhao/b300-57-92-90-93-2p2d-k31mc-pd-new/owner-93-4"
++          "storage_root": "/data5/bench/eng-xinhao/experiment-b300-1p1d-dynamo-20261203/owner-93-4",
++          "name": "kimi31-b300-1p1d-dyn-20261203-owner-93-4"
+         },
+         "5": {
+           "numa": 0,
+@@ -362,12 +194,14 @@
+           "disk_serial": "PHCP545200HY7P6CGN",
+           "l2_gib": 16,
+           "l3_gib": 6912,
+-          "storage_root": "/data6/bench/eng-xinhao/b300-57-92-90-93-2p2d-k31mc-pd-new/owner-93-5"
++          "storage_root": "/data6/bench/eng-xinhao/experiment-b300-1p1d-dynamo-20261203/owner-93-5",
++          "name": "kimi31-b300-1p1d-dyn-20261203-owner-93-5"
+         }
+       },
+-      "runtime_dir": "/data2/bench/eng-xinhao/vllm-pd/kimi3.1/b300-92-93-1p1d-k31mc-pd-new/runtime/decode-93",
+-      "model_image_id": "sha256:b709a7f326d35892bba01c3090c4fff07cab21b51b5bbcc6b598ca97f7263bc5",
+-      "model_container": "kimi31-r7-capacity-decode-93"
++      "runtime_dir": "/data2/bench/eng-xinhao/vllm-pd/kimi3.1/experiment-b300-1p1d-dynamo-20261203/state/runtime/cu135-1b7ddf0ef7cf/decode-93",
++      "model_container": "kimi31-b300-1p1d-dyn-20261203-decode-93",
++      "control_cpus": "48-55,176-183",
++      "model_image_id": "sha256:a86b02fd42b62d1ebc1804f96e276b3b46999addba44b615ec083548cd7ee2d9"
+     }
+   },
+   "models": {
+@@ -380,9 +214,80 @@
+     "draft_weights_bytes": 4959959810
+   },
+   "store": {
+-    "cache_prefix": "kimi31-k31mc-2p2d-shared-4347fbb2e-gqa-e4e6e626-20261120",
+-    "master": "11.5.0.92:51561",
+-    "metrics": "http://127.0.0.1:20503/metrics"
+-  },
+-  "install_dir": "/data2/bench/eng-xinhao/vllm-pd/kimi3.1/releases/20261125-r7-capacity-p16k-l3x8/production-b300-2p2d-20261120"
++    "cache_prefix": "kimi31-b300-1p1d-dyn-20261203-cu135-1b7ddf0ef7cf-shared",
++    "master": "11.5.0.92:52561",
++    "metrics": "http://127.0.0.1:21503/metrics",
++    "lookup_timeout_s": 30.0
++  },
++  "install_dir": "/data2/bench/eng-xinhao/vllm-pd/kimi3.1/experiment-b300-1p1d-dynamo-20261203",
++  "container_prefix": "kimi31-b300-1p1d-dyn-20261203",
++  "status": "prepared_not_deployed",
++  "ports": {
++    "prefill": {
++      "http": 39580,
++      "grpc": 40580,
++      "events": 41580,
++      "replay": 42580,
++      "dp_rpc": 49360,
++      "system": 29580,
++      "bootstrap": 49600
++    },
++    "decode": {
++      "http": 39581,
++      "grpc": 40581,
++      "dp_rpc": 49361,
++      "system": 29581,
++      "bootstrap": 49700
++    },
++    "frontend": 39620,
++    "frontend_system": 29620,
++    "etcd_client": 53379,
++    "etcd_peer": 53380,
++    "owner_segment_base": 63040,
++    "owner_rpc_base": 63140,
++    "owner_http_base": 63240
++  },
++  "control_plane": {
++    "image_id": "sha256:a86b02fd42b62d1ebc1804f96e276b3b46999addba44b615ec083548cd7ee2d9",
++    "image_ref": "vllm/vllm-openai:cu135-nightly-1b7ddf0ef7cf16fe6fd4e6adc7c2a7f596518e84@sha256:12e5e121e7f8a2cc036001c2d651328b8c49c64db3458f1ee05dd6c151cbfc58",
++    "dynamo_version": "1.6.0.dev20261010",
++    "etcd_version": "3.5.21",
++    "etcd_binary_sha256": "75510f25ad5de09e368fba1aef0d3a4ee963567cb2a2ee6db125ada8244b0e07",
++    "source_revision": "1b7ddf0ef7cf16fe6fd4e6adc7c2a7f596518e84"
++  },
++  "engine_image": {
++    "selected_date": "2026-12-03",
++    "timezone": "Asia/Shanghai",
++    "image_ref": "vllm/vllm-openai:cu135-nightly-1b7ddf0ef7cf16fe6fd4e6adc7c2a7f596518e84@sha256:12e5e121e7f8a2cc036001c2d651328b8c49c64db3458f1ee05dd6c151cbfc58",
++    "manifest_digest": "sha256:12e5e121e7f8a2cc036001c2d651328b8c49c64db3458f1ee05dd6c151cbfc58",
++    "image_id": "sha256:a86b02fd42b62d1ebc1804f96e276b3b46999addba44b615ec083548cd7ee2d9",
++    "source_revision": "1b7ddf0ef7cf16fe6fd4e6adc7c2a7f596518e84",
++    "platform": "linux/amd64",
++    "tag_last_updated_utc": "2026-12-02T07:23:08.302854Z",
++    "cuda": "13.5.0",
++    "python_build_version": "3.14",
++    "torch_build_pin": "2.16.0.dev20261116+cu135",
++    "nixl_build_pin": "1.5.2",
++    "mooncake_build_pin": "0.3.14",
++    "selection": "Latest published generic cu135 nightly at inspection; same pinned image as DS experiment.",
++    "rejected_candidate": {
++      "tag": "kimi-k31-x86_64-cu135-1ef4684",
++      "revision": "1ef46849415314895491719962caac88166f08e4",
++      "reason": "Published more recently, but built from the Kimi PP-hybrid branch (build metadata), Python 3.12, older cu134 Torch nightly pins and source-built Triton; not the generic nightly/DS dependency baseline."
++    },
++    "evidence_directory": "reference/image-selection-20261203",
++    "runtime_packages_verified": false,
++    "gpu_validation": "not_run",
++    "patch_policy": "verified Python overlay for Mooncake native-sidecar request handoff; default MooncakeStore retention",
++    "build_status": "official_image_with_verified_python_overlay",
++    "repository": "https://github.com/tokmo-infra/vllm",
++    "branch": "experiment/b300-kimi31-dynamo-cu135-20261203",
++    "runtime_overlay": {
++      "manifest": "patches/mooncake-handoff/manifest.json",
++      "source_path": "vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py",
++      "base_sha256": "918efd1bbf387bc952657c72fc2908c8e9373a12f43ee3649479939c0a51f073",
++      "patched_sha256": "378cd3611004465d1bc8b8005e715056e76df68831a4baf363970bb0d72fb954",
++      "source_commit": "234b9dd637c67fad338c280f4ae4d80da305b386"
++    }
++  }
+ }
+--- production/launch-templates.json
++++ experiment/launch-templates.json
+@@ -1,13 +1,14 @@
+ {
+   "prefill": {
+-    "image_id": "sha256:0d889d03cf86a4ea9115ebac08cfce50ddd78788076f4cb1de61c169aa2b3c5d",
+-    "source_commit": "13429a16cab5ac1ef145bbf1a4e90349d0d21c9e",
++    "source_commit": "1b7ddf0ef7cf16fe6fd4e6adc7c2a7f596518e84",
+     "docker": [
+       "docker",
+       "run",
+       "-d",
+       "--name",
+       "${container}",
++      "--platform",
++      "linux/amd64",
+       "--pull=never",
+       "--runtime",
+       "runc",
+@@ -40,7 +41,7 @@
+       "--log-opt",
+       "max-size=20m",
+       "--entrypoint",
+-      "vllm",
++      "/bin/bash",
+       "--mount",
+       "type=bind,src=${target_path},dst=/model,readonly",
+       "--mount",
+@@ -62,12 +63,6 @@
+       "--env",
+       "HF_HUB_OFFLINE=1",
+       "--env",
+-      "KIMI31_API_NUMA_BIND=1",
+-      "--env",
+-      "KIMI31_TOKENIZER_CACHE_EPOCH_FILE=/runtime/tokenizer-cache.epoch",
+-      "--env",
+-      "KIMI31_TOKENIZER_CACHE_GIB=12",
+-      "--env",
+       "MC_ENABLE_DEST_DEVICE_AFFINITY=1",
+       "--env",
+       "MC_GID_INDEX=3",
+@@ -114,88 +109,102 @@
+       "--env",
+       "VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT=1",
+       "--env",
++      "VLLM_MOONCAKE_STORE_SELECTIVE_LEASE=1",
++      "--env",
++      "VLLM_MOONCAKE_STORE_TIER_LOG=1",
++      "--env",
++      "VLLM_SERVER_DEV_MODE=1",
++      "--env",
++      "VLLM_SSM_CONV_STATE_LAYOUT=DS",
++      "--env",
++      "VLLM_USE_DIRECT_DCP_A2A=1",
++      "--env",
++      "VLLM_USE_DIRECT_DCP_KV_GATHER=1",
++      "--env",
++      "VLLM_USE_DIRECT_DCP_Q_GATHER=1",
++      "--env",
++      "VLLM_USE_NCCL_SYMM_MEM=0",
++      "--env",
++      "VLLM_USE_RUST_FRONTEND=1",
++      "--env",
++      "no_proxy=*",
++      "--env",
++      "VLLM_MOONCAKE_DISK_STAGING_USABLE_RATIO=0.09",
++      "--label",
++      "ai.infra.deployment=${release}",
++      "--label",
++      "ai.infra.role=${role}",
++      "--mount",
++      "type=bind,src=${deployment},dst=/launch,readonly",
++      "--env",
++      "PYTHONHASHSEED=0",
++      "--env",
++      "TOKENIZERS_PARALLELISM=false",
++      "--env",
++      "VLLM_ENABLE_CUDA_COMPATIBILITY=1",
++      "--env",
++      "VLLM_MOONCAKE_BOOTSTRAP_PORT=${bootstrap_port}",
++      "--env",
+       "VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT=600",
+       "--env",
+-      "VLLM_MOONCAKE_BOOTSTRAP_PORT=${bootstrap_port}",
+-      "--env",
+-      "VLLM_MOONCAKE_LOAD_RECV_THREADS=4",
+-      "--env",
+-      "VLLM_MOONCAKE_STORE_SELECTIVE_LEASE=1",
+-      "--env",
+-      "VLLM_MOONCAKE_STORE_DROP_CONSUMED_TAILS=0",
+-      "--env",
+-      "VLLM_MOONCAKE_STORE_TIER_LOG=1",
+-      "--env",
+-      "VLLM_SERVER_DEV_MODE=1",
+-      "--env",
+-      "VLLM_SSM_CONV_STATE_LAYOUT=DS",
+-      "--env",
+-      "VLLM_USE_DIRECT_DCP_A2A=1",
+-      "--env",
+-      "VLLM_USE_DIRECT_DCP_KV_GATHER=1",
+-      "--env",
+-      "VLLM_USE_DIRECT_DCP_Q_GATHER=1",
+-      "--env",
+-      "VLLM_USE_NCCL_SYMM_MEM=0",
+-      "--env",
+-      "VLLM_USE_RUST_FRONTEND=0",
+-      "--env",
+-      "VLLM_USE_V2_MODEL_RUNNER=1",
+-      "--env",
+-      "no_proxy=*",
+-      "--env",
+-      "VLLM_MOONCAKE_DISK_STAGING_USABLE_RATIO=0.09",
+-      "--label",
+-      "ai.infra.deployment=${release}",
+-      "--label",
+-      "ai.infra.role=${role}",
++      "VLLM_MOONCAKE_CONNECTOR_TIMEOUT=30",
++      "--label",
++      "ai.infra.mooncake-handoff-sha256=378cd3611004465d1bc8b8005e715056e76df68831a4baf363970bb0d72fb954",
+       "${image_id}",
++      "/launch/engine-entrypoint.sh",
+       "serve",
+       "/model",
+       "--served-model-name",
+       "kimi-k3.1-pro",
+-      "--trust-remote-code",
+       "--host",
+-      "${ip}",
++      "0.0.0.0",
+       "--port",
+       "${port}",
++      "--grpc-port",
++      "${grpc_port}",
++      "--tokenizer-mode",
++      "kimi_k3",
++      "--reasoning-parser",
++      "none",
++      "--tool-call-parser",
++      "none",
++      "--max-model-len",
++      "1048576",
++      "--data-parallel-size",
++      "1",
++      "--data-parallel-size-local",
++      "1",
++      "--data-parallel-address",
++      "${ip}",
++      "--data-parallel-rpc-port",
++      "${dp_rpc_port}",
++      "--stream-interval",
++      "10",
++      "--enable-prompt-tokens-details",
++      "--enable-per-request-metrics",
++      "--disable-uvicorn-access-log",
++      "--enable-scale-out",
++      "--",
++      "--trust-remote-code",
+       "--tensor-parallel-size",
+       "8",
+       "--pipeline-parallel-size",
+-      "1",
+-      "--data-parallel-size",
+       "1",
+       "--data-parallel-backend",
+       "mp",
+       "--decode-context-parallel-size",
+       "8",
+-      "--api-server-count",
+-      "1",
+-      "--renderer-num-workers",
+-      "1",
+       "--enable-expert-parallel",
+       "--moe-backend",
+       "deep_gemm_mega_moe",
+-      "--max-model-len",
+-      "1048576",
+       "--load-format",
+       "fastsafetensors",
+-      "--enable-auto-tool-choice",
+-      "--tool-call-parser",
+-      "kimi_k3",
+-      "--reasoning-parser",
+-      "kimi_k3",
+-      "--enable-prompt-tokens-details",
+-      "--enable-per-request-metrics",
+       "--enable-prefix-caching",
+       "--prefix-caching-hash-algo",
+       "sha256",
+-      "--mamba-cache-mode",
+-      "align",
+       "--use-replayssm",
+       "--seed",
+       "42",
+-      "--disable-uvicorn-access-log",
+       "--dcp-comm-backend",
+       "a2a",
+       "--cp-kv-cache-interleave-size",
+@@ -209,8 +218,6 @@
+       "--mamba-ssm-cache-dtype",
+       "float32",
+       "--no-enable-flashinfer-autotune",
+-      "--stream-interval",
+-      "10",
+       "--max-num-seqs",
+       "512",
+       "--max-num-batched-tokens",
+@@ -218,29 +225,30 @@
+       "--gpu-memory-utilization",
+       "0.94",
+       "--speculative-config",
+-      "{\"model\":\"/draft\",\"method\":\"dspark\",\"num_speculative_tokens\":4,\"draft_sample_method\":\"probabilistic\",\"rejection_sample_method\":\"block\",\"revision\":\"e4e6e6261e9f8b6d5f249f9627eb6b109d762d5f\"}",
++      "{\"model\":\"/draft\",\"method\":\"dspark\",\"num_speculative_tokens\":4,\"draft_sample_method\":\"probabilistic\",\"rejection_sample_method\":\"block\",\"revision\":\"e4e6e6261e9f8b6d5f249f9627eb6b109d762d5f\",\"enable_adaptive_verification\":false}",
+       "--kv-transfer-config",
+-      "{\"kv_connector\":\"MultiConnector\",\"kv_role\":\"kv_both\",\"kv_load_failure_policy\":\"recompute\",\"kv_connector_extra_config\":{\"connectors\":[{\"kv_connector\":\"MooncakeConnector\",\"kv_role\":\"kv_producer\",\"kv_load_failure_policy\":\"fail\",\"kv_connector_extra_config\":{\"mooncake_protocol\":\"rdma\",\"device_name\":\"${devices}\"}},{\"kv_connector\":\"MooncakeStoreConnector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"cache_prefix\":\"${cache_prefix}\",\"lookup_async\":true,\"load_async\":true,\"enable_lookup\":true,\"save_decode_cache\":false,\"enable_cross_layers_blocks\":false,\"enable_offload\":true,\"cpu_bytes_to_use_per_rank\":0,\"mamba_checkpoint_retention\":\"all\"}}]}}",
++      "{\"kv_connector\":\"MultiConnector\",\"kv_role\":\"kv_both\",\"kv_load_failure_policy\":\"recompute\",\"kv_connector_extra_config\":{\"connectors\":[{\"kv_connector\":\"MooncakeConnector\",\"kv_role\":\"kv_producer\",\"kv_load_failure_policy\":\"fail\",\"kv_connector_extra_config\":{\"mooncake_protocol\":\"rdma\",\"device_name\":\"${devices}\",\"kv_lease_duration\":120,\"request_handoff_bootstrap_address\":\"${ip}:${bootstrap_port}\"}},{\"kv_connector\":\"MooncakeStoreConnector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"cache_prefix\":\"${cache_prefix}\",\"lookup_async\":true,\"load_async\":true,\"enable_lookup\":true,\"save_decode_cache\":false,\"enable_cross_layers_blocks\":false,\"lookup_timeout_s\":30.0}}]}}",
+       "--additional-config",
+       "{\"decode_backend\":\"latency_specialized\"}",
+       "--compilation-config",
+       "{\"cudagraph_mode\":\"FULL_AND_PIECEWISE\",\"cudagraph_capture_sizes\":[4,8,12,16,20,24,32,40,48,64,80,96,128,160,256,384,512,640,768,896,1024,1152,1280,1408,1536,1664,1792,1920,2048,2304,2560,2816,3072,3328,3584,3840,4096,4608,5120,5632,6144,6656,7168,7680,8192]}",
+-      "--limit-mm-per-prompt",
+-      "{\"video\":1}",
+-      "--middleware",
+-      "vllm.entrypoints.serve.middleware.pd_request_id.PDRequestIdMiddleware"
++      "--kv-events-config",
++      "{\"enable_kv_cache_events\":true,\"publisher\":\"zmq\",\"endpoint\":\"tcp://*:${event_port}\",\"replay_endpoint\":\"tcp://*:${replay_port}\",\"topic\":\"kv-events\"}"
+     ],
+-    "base_revision_label": "f77275f1a916b0586d917d51d86334d35b016f80"
++    "base_revision_label": "1b7ddf0ef7cf16fe6fd4e6adc7c2a7f596518e84",
++    "image_ref": "vllm/vllm-openai:cu135-nightly-1b7ddf0ef7cf16fe6fd4e6adc7c2a7f596518e84@sha256:12e5e121e7f8a2cc036001c2d651328b8c49c64db3458f1ee05dd6c151cbfc58",
++    "image_id": "sha256:a86b02fd42b62d1ebc1804f96e276b3b46999addba44b615ec083548cd7ee2d9"
+   },
+   "decode": {
+-    "image_id": "sha256:b709a7f326d35892bba01c3090c4fff07cab21b51b5bbcc6b598ca97f7263bc5",
+-    "source_commit": "13429a16cab5ac1ef145bbf1a4e90349d0d21c9e",
++    "source_commit": "1b7ddf0ef7cf16fe6fd4e6adc7c2a7f596518e84",
+     "docker": [
+       "docker",
+       "run",
+       "-d",
+       "--name",
+       "${container}",
++      "--platform",
++      "linux/amd64",
+       "--pull=never",
+       "--runtime",
+       "runc",
+@@ -273,7 +281,7 @@
+       "--log-opt",
+       "max-size=20m",
+       "--entrypoint",
+-      "vllm",
++      "/bin/bash",
+       "--mount",
+       "type=bind,src=${target_path},dst=/model,readonly",
+       "--mount",
+@@ -295,11 +303,69 @@
+       "--env",
+       "HF_HUB_OFFLINE=1",
+       "--env",
+-      "KIMI31_API_NUMA_BIND=1",
+-      "--env",
+-      "KIMI31_TOKENIZER_CACHE_EPOCH_FILE=/runtime/tokenizer-cache.epoch",
+-      "--env",
+-      "KIMI31_TOKENIZER_CACHE_GIB=12",
++      "NCCL_IB_DISABLE=0",
++      "--env",
++      "NCCL_IB_GID_INDEX=3",
++      "--env",
++      "NCCL_IB_HCA==${hcas}",
++      "--env",
++      "NCCL_SOCKET_IFNAME==${interface}",
++      "--env",
++      "NO_PROXY=*",
++      "--env",
++      "OMP_NUM_THREADS=8",
++      "--env",
++      "PYTHONUNBUFFERED=1",
++      "--env",
++      "TOKENSPEED_MLA_FP16_PARTIALS=0",
++      "--env",
++      "TRANSFORMERS_OFFLINE=1",
++      "--env",
++      "VLLM_ALLREDUCE_USE_FLASHINFER=1",
++      "--env",
++      "VLLM_CACHE_ROOT=/runtime/vllm-cache",
++      "--env",
++      "VLLM_ENABLE_GEMM_RS=0",
++      "--env",
++      "VLLM_ENGINE_READY_TIMEOUT_S=7200",
++      "--env",
++      "VLLM_FASTSAFETENSORS_QUEUE_SIZE=-1",
++      "--env",
++      "VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR=/runtime/flashinfer-cache",
++      "--env",
++      "VLLM_HOST_IP=${ip}",
++      "--env",
++      "VLLM_HTTP_TIMEOUT_KEEP_ALIVE=900",
++      "--env",
++      "VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT=1",
++      "--env",
++      "VLLM_SERVER_DEV_MODE=1",
++      "--env",
++      "VLLM_SSM_CONV_STATE_LAYOUT=DS",
++      "--env",
++      "VLLM_USE_DIRECT_DCP_A2A=1",
++      "--env",
++      "VLLM_USE_DIRECT_DCP_KV_GATHER=1",
++      "--env",
++      "VLLM_USE_DIRECT_DCP_Q_GATHER=1",
++      "--env",
++      "VLLM_USE_NCCL_SYMM_MEM=0",
++      "--env",
++      "VLLM_USE_RUST_FRONTEND=1",
++      "--env",
++      "no_proxy=*",
++      "--label",
++      "ai.infra.deployment=${release}",
++      "--label",
++      "ai.infra.role=${role}",
++      "--mount",
++      "type=bind,src=${deployment},dst=/launch,readonly",
++      "--env",
++      "PYTHONHASHSEED=0",
++      "--env",
++      "TOKENIZERS_PARALLELISM=false",
++      "--env",
++      "VLLM_ENABLE_CUDA_COMPATIBILITY=1",
+       "--env",
+       "MC_ENABLE_DEST_DEVICE_AFFINITY=1",
+       "--env",
+@@ -309,118 +375,66 @@
+       "--env",
+       "MC_SLICE_SIZE=1048576",
+       "--env",
+-      "NCCL_IB_DISABLE=0",
+-      "--env",
+-      "NCCL_IB_GID_INDEX=3",
+-      "--env",
+-      "NCCL_IB_HCA==${hcas}",
+-      "--env",
+-      "NCCL_SOCKET_IFNAME==${interface}",
+-      "--env",
+-      "NO_PROXY=*",
+-      "--env",
+-      "OMP_NUM_THREADS=8",
+-      "--env",
+-      "PYTHONUNBUFFERED=1",
+-      "--env",
+-      "TOKENSPEED_MLA_FP16_PARTIALS=0",
+-      "--env",
+-      "TRANSFORMERS_OFFLINE=1",
+-      "--env",
+-      "VLLM_ALLREDUCE_USE_FLASHINFER=1",
+-      "--env",
+-      "VLLM_CACHE_ROOT=/runtime/vllm-cache",
+-      "--env",
+-      "VLLM_ENABLE_GEMM_RS=0",
+-      "--env",
+-      "VLLM_ENGINE_READY_TIMEOUT_S=7200",
+-      "--env",
+-      "VLLM_FASTSAFETENSORS_QUEUE_SIZE=-1",
+-      "--env",
+-      "VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR=/runtime/flashinfer-cache",
+-      "--env",
+-      "VLLM_HOST_IP=${ip}",
+-      "--env",
+-      "VLLM_HTTP_TIMEOUT_KEEP_ALIVE=900",
+-      "--env",
+-      "VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT=1",
++      "VLLM_MOONCAKE_BOOTSTRAP_PORT=${bootstrap_port}",
+       "--env",
+       "VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT=600",
+       "--env",
+-      "VLLM_MOONCAKE_BOOTSTRAP_PORT=${bootstrap_port}",
+-      "--env",
+-      "VLLM_MOONCAKE_LOAD_RECV_THREADS=4",
+-      "--env",
+-      "VLLM_MOONCAKE_STORE_SELECTIVE_LEASE=1",
+-      "--env",
+-      "VLLM_MOONCAKE_STORE_TIER_LOG=1",
+-      "--env",
+-      "VLLM_SERVER_DEV_MODE=1",
+-      "--env",
+-      "VLLM_SSM_CONV_STATE_LAYOUT=DS",
+-      "--env",
+-      "VLLM_USE_DIRECT_DCP_A2A=1",
+-      "--env",
+-      "VLLM_USE_DIRECT_DCP_KV_GATHER=1",
+-      "--env",
+-      "VLLM_USE_DIRECT_DCP_Q_GATHER=1",
+-      "--env",
+-      "VLLM_USE_NCCL_SYMM_MEM=0",
+-      "--env",
+-      "VLLM_USE_RUST_FRONTEND=0",
+-      "--env",
+-      "VLLM_USE_V2_MODEL_RUNNER=1",
+-      "--env",
+-      "no_proxy=*",
+-      "--label",
+-      "ai.infra.deployment=${release}",
+-      "--label",
+-      "ai.infra.role=${role}",
++      "VLLM_MOONCAKE_CONNECTOR_TIMEOUT=30",
++      "--label",
++      "ai.infra.mooncake-handoff-sha256=378cd3611004465d1bc8b8005e715056e76df68831a4baf363970bb0d72fb954",
+       "${image_id}",
++      "/launch/engine-entrypoint.sh",
+       "serve",
+       "/model",
+       "--served-model-name",
+       "kimi-k3.1-pro",
+-      "--trust-remote-code",
+       "--host",
+-      "${ip}",
++      "0.0.0.0",
+       "--port",
+       "${port}",
++      "--grpc-port",
++      "${grpc_port}",
++      "--tokenizer-mode",
++      "kimi_k3",
++      "--reasoning-parser",
++      "none",
++      "--tool-call-parser",
++      "none",
++      "--max-model-len",
++      "1048576",
++      "--data-parallel-size",
++      "1",
++      "--data-parallel-size-local",
++      "1",
++      "--data-parallel-address",
++      "${ip}",
++      "--data-parallel-rpc-port",
++      "${dp_rpc_port}",
++      "--stream-interval",
++      "10",
++      "--enable-prompt-tokens-details",
++      "--enable-per-request-metrics",
++      "--disable-uvicorn-access-log",
++      "--enable-scale-out",
++      "--",
++      "--trust-remote-code",
+       "--tensor-parallel-size",
+       "8",
+       "--pipeline-parallel-size",
+-      "1",
+-      "--data-parallel-size",
+       "1",
+       "--data-parallel-backend",
+       "mp",
+       "--decode-context-parallel-size",
+       "8",
+-      "--api-server-count",
+-      "1",
+-      "--renderer-num-workers",
+-      "1",
+       "--enable-expert-parallel",
+       "--moe-backend",
+       "deep_gemm_mega_moe",
+-      "--max-model-len",
+-      "1048576",
+       "--load-format",
+       "fastsafetensors",
+-      "--enable-auto-tool-choice",
+-      "--tool-call-parser",
+-      "kimi_k3",
+-      "--reasoning-parser",
+-      "kimi_k3",
+-      "--enable-prompt-tokens-details",
+-      "--enable-per-request-metrics",
+       "--enable-prefix-caching",
+-      "--mamba-cache-mode",
+-      "align",
+       "--use-replayssm",
+       "--seed",
+       "42",
+-      "--disable-uvicorn-access-log",
+       "--dcp-comm-backend",
+       "a2a",
+       "--cp-kv-cache-interleave-size",
+@@ -434,8 +448,6 @@
+       "--mamba-ssm-cache-dtype",
+       "float32",
+       "--no-enable-flashinfer-autotune",
+-      "--stream-interval",
+-      "10",
+       "--max-num-seqs",
+       "192",
+       "--max-num-batched-tokens",
+@@ -443,125 +455,23 @@
+       "--gpu-memory-utilization",
+       "0.97",
+       "--speculative-config",
+-      "{\"model\":\"/draft\",\"method\":\"dspark\",\"num_speculative_tokens\":4,\"draft_sample_method\":\"probabilistic\",\"rejection_sample_method\":\"block\",\"revision\":\"e4e6e6261e9f8b6d5f249f9627eb6b109d762d5f\"}",
++      "{\"model\":\"/draft\",\"method\":\"dspark\",\"num_speculative_tokens\":4,\"draft_sample_method\":\"probabilistic\",\"rejection_sample_method\":\"block\",\"revision\":\"e4e6e6261e9f8b6d5f249f9627eb6b109d762d5f\",\"enable_adaptive_verification\":false}",
+       "--kv-transfer-config",
+-      "{\"kv_connector\":\"MooncakeConnector\",\"kv_role\":\"kv_consumer\",\"kv_load_failure_policy\":\"fail\",\"kv_connector_extra_config\":{\"mooncake_protocol\":\"rdma\",\"device_name\":\"${devices}\"}}",
++      "{\"kv_connector\":\"MooncakeConnector\",\"kv_role\":\"kv_consumer\",\"kv_load_failure_policy\":\"fail\",\"kv_connector_extra_config\":{\"mooncake_protocol\":\"rdma\",\"device_name\":\"${devices}\",\"kv_lease_duration\":120}}",
+       "--prefill-schedule-interval",
+       "8",
+       "--additional-config",
+-      "{\"decode_backend\":\"latency_specialized\",\"skip_kimi_decode_vision\":true}",
++      "{\"decode_backend\":\"latency_specialized\"}",
+       "--compilation-config",
+       "{\"cudagraph_mode\":\"FULL_DECODE_ONLY\",\"prefill_cudagraph_capture_token_sizes\":[],\"max_decode_cudagraph_capture_tokens\":960,\"max_decode_cudagraph_capture_requests\":192,\"decode_cudagraph_capture_request_sizes\":[1,2,4,8,12,16,20,24,32,40,48,56,64,80,96,112,128,160,192]}",
+       "--watermark",
+       "0.05",
+-      "--limit-mm-per-prompt",
+-      "{\"video\":1}",
+-      "--middleware",
+-      "vllm.entrypoints.serve.middleware.pd_request_id.PDRequestIdMiddleware"
++      "--prefix-caching-hash-algo",
++      "sha256"
+     ],
+-    "base_revision_label": "a58dcc79072b8f1604a14ae064f161555604f6a4"
+-  },
+-  "router": {
+-    "image_id": "sha256:c9e1e1fa5c0add7fbec4428f12af6db1d5335ea5a7e67a1486b3b6a1ff66a662",
+-    "source_commit": "61327e977aa3ba2f2c3397193fa7566228e29ca0",
+-    "docker": [
+-      "docker",
+-      "run",
+-      "-d",
+-      "--name",
+-      "${container}",
+-      "--pull",
+-      "never",
+-      "--network",
+-      "host",
+-      "--ipc",
+-      "private",
+-      "--runtime",
+-      "runc",
+-      "--restart",
+-      "${restart_policy}",
+-      "--memory",
+-      "412316860416",
+-      "--memory-swap",
+-      "824633720832",
+-      "--cpuset-mems",
+-      "0",
+-      "--ulimit",
+-      "nofile=1048576:1048576",
+-      "--env",
+-      "AI_INFRA_LISTEN_BACKLOG=8192",
+-      "--env",
+-      "LD_PRELOAD=/usr/local/lib/router-listener.so",
+-      "--env",
+-      "NO_PROXY=*",
+-      "--env",
+-      "no_proxy=*",
+-      "--env",
+-      "NVIDIA_VISIBLE_DEVICES=void",
+-      "--env",
+-      "VLLM_ROUTER_PD_PREFILL_FORCE_LENGTH_CAP=1",
+-      "--env",
+-      "VLLM_ROUTER_PD_REUSE_PROMPT_IDS=1",
+-      "--env",
+-      "VLLM_ROUTER_PD_DECODE_RR_LOAD_SLACK=32",
+-      "--workdir",
+-      "/app",
+-      "--log-driver",
+-      "local",
+-      "--log-opt",
+-      "max-file=5",
+-      "--log-opt",
+-      "max-size=128m",
+-      "--label",
+-      "ai.infra.release=${release}",
+-      "--label",
+-      "ai.infra.role=router-19620-92",
+-      "--entrypoint",
+-      "/usr/local/bin/vllm-router",
+-      "--env",
+-      "VLLM_ROUTER_K31_MEDIA_WORKERS=2",
+-      "--env",
+-      "RUST_LOG=vllm_router_rs=warn,pd_request_ids=debug",
+-      "${image_id}",
+-      "--host",
+-      "0.0.0.0",
+-      "--port",
+-      "19620",
+-      "--prometheus-host",
+-      "0.0.0.0",
+-      "--prometheus-port",
+-      "19621",
+-      "--vllm-pd-disaggregation",
+-      "--kv-connector",
+-      "mooncake",
+-      "--prefill-policy",
+-      "cache_aware",
+-      "--decode-policy",
+-      "round_robin",
+-      "--max-tree-size",
+-      "2147483648",
+-      "--max-concurrent-requests",
+-      "8192",
+-      "--disable-retries",
+-      "--api-key",
+-      "EMPTY",
+-      "--log-level",
+-      "warn",
+-      "--request-timeout-secs",
+-      "3600",
+-      "--worker-startup-timeout-secs",
+-      "7200",
+-      "--health-check-interval-secs",
+-      "2",
+-      "--health-check-timeout-secs",
+-      "1",
+-      "--health-failure-threshold",
+-      "2",
+-      "--health-success-threshold",
+-      "5"
+-    ],
+-    "container_name": "kimi31-r7-capacity-full",
+-    "base_revision_label": "1f02debe02515feaa82ba6b1d9b2ad35a3153eb4"
++    "base_revision_label": "1b7ddf0ef7cf16fe6fd4e6adc7c2a7f596518e84",
++    "image_ref": "vllm/vllm-openai:cu135-nightly-1b7ddf0ef7cf16fe6fd4e6adc7c2a7f596518e84@sha256:12e5e121e7f8a2cc036001c2d651328b8c49c64db3458f1ee05dd6c151cbfc58",
++    "image_id": "sha256:a86b02fd42b62d1ebc1804f96e276b3b46999addba44b615ec083548cd7ee2d9"
+   },
+   "master": {
+     "image_id": "sha256:5a259407d16d003765361f98e9178c83915dc615287f37d525efdb4012642f21",
+@@ -570,7 +480,7 @@
+       "run",
+       "-d",
+       "--name",
+-      "kimi31-1p1d-pure-pd-master-92",
++      "kimi31-b300-1p1d-dyn-20261203-master-92",
+       "--pull=never",
+       "--runtime",
+       "runc",
+@@ -680,12 +590,12 @@
+       "mooncake_master",
+       "sha256:5a259407d16d003765361f98e9178c83915dc615287f37d525efdb4012642f21",
+       "--rpc_address=11.5.0.92",
+-      "--rpc_port=51561",
++      "--rpc_port=52561",
+       "--metrics_host=127.0.0.1",
+-      "--metrics_port=20503",
++      "--metrics_port=21503",
+       "--enable_http_metadata_server=true",
+       "--http_metadata_server_host=11.5.0.92",
+-      "--http_metadata_server_port=19590",
++      "--http_metadata_server_port=20590",
+       "--default_kv_lease_ttl=60000",
+       "--eviction_high_watermark_ratio=0.95",
+       "--eviction_ratio=0.10",
+--- production/prefill-92.sh
++++ experiment/prefill-92.sh
+@@ -1,235 +1,243 @@
+ #!/usr/bin/env bash
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ # Generated by ops/generate_launch.py.
+ set -euo pipefail
+ directory=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+ 
+ command=(
+-  docker
+-  run
+-  -d
+-  --name
+-  kimi31-r7-capacity-prefill-92
+-  --pull=never
+-  --runtime
+-  runc
+-  --network
+-  host
+-  --ipc
+-  host
+-  --cgroupns
+-  private
+-  --security-opt
+-  label=disable
+-  --restart
+-  unless-stopped
+-  --cap-add
+-  IPC_LOCK
+-  --cap-add
+-  SYS_NICE
+-  --gpus
+-  all
+-  --device
+-  /dev/infiniband:/dev/infiniband
+-  --ulimit
+-  memlock=-1:-1
+-  --ulimit
+-  nofile=1048576:1048576
+-  --log-driver
+-  local
+-  --log-opt
+-  max-file=3
+-  --log-opt
+-  max-size=20m
+-  --entrypoint
+-  vllm
+-  --mount
+-  type=bind,src=/data/models/Kimi-K3.1-Pro,dst=/model,readonly
+-  --mount
+-  type=bind,src=/data/models/Kimi-K3.1-Pro-DSpark/e4e6e6261e9f8b6d5f249f9627eb6b109d762d5f,dst=/draft,readonly
+-  --mount
+-  type=bind,src=/data2/bench/eng-xinhao/vllm-pd/kimi3.1/b300-57-92-90-93-2p2d-k31mc-pd-new,dst=/deployment,readonly
+-  --mount
+-  type=bind,src=/data2/bench/eng-xinhao/vllm-pd/kimi3.1/b300-92-93-1p1d-k31mc-pd-new/runtime/prefill-92,dst=/runtime
+-  --mount
+-  type=bind,src=/data2/bench/eng-xinhao/vllm-pd/kimi3.1/b300-92-93-1p1d-k31mc-pd-new/runtime/prefill-92/cache,dst=/root/.cache
+-  --mount
+-  type=bind,src=/data2/bench/eng-xinhao/vllm-pd/kimi3.1/b300-92-93-1p1d-k31mc-pd-new/runtime/prefill-92/triton,dst=/root/.triton
+-  --env
+-  CUDA_CACHE_PATH=/runtime/cuda-cache
+-  --env
+-  GLOO_SOCKET_IFNAME=enp232s0f0np0
+-  --env
+-  HF_HOME=/runtime/hf-cache
+-  --env
+-  HF_HUB_OFFLINE=1
+-  --env
+-  KIMI31_API_NUMA_BIND=1
+-  --env
+-  KIMI31_TOKENIZER_CACHE_EPOCH_FILE=/runtime/tokenizer-cache.epoch
+-  --env
+-  KIMI31_TOKENIZER_CACHE_GIB=12
+-  --env
+-  MC_ENABLE_DEST_DEVICE_AFFINITY=1
+-  --env
+-  MC_GID_INDEX=3
+-  --env
+-  MC_MAX_MR_SIZE=4294967296
+-  --env
+-  MC_SLICE_SIZE=1048576
+-  --env
+-  MOONCAKE_CONFIG_PATH=/deployment/store/mooncake-92.json
+-  --env
+-  NCCL_IB_DISABLE=0
+-  --env
+-  NCCL_IB_GID_INDEX=3
+-  --env
+-  NCCL_IB_HCA==mlx5_0:1,mlx5_6:1,mlx5_8:1,mlx5_10:1,mlx5_12:1,mlx5_14:1,mlx5_18:1,mlx5_20:1
+-  --env
+-  NCCL_SOCKET_IFNAME==enp232s0f0np0
+-  --env
++  'docker'
++  'run'
++  '-d'
++  '--name'
++  'kimi31-b300-1p1d-dyn-20261203-prefill-92'
++  '--platform'
++  'linux/amd64'
++  '--pull=never'
++  '--runtime'
++  'runc'
++  '--network'
++  'host'
++  '--ipc'
++  'host'
++  '--cgroupns'
++  'private'
++  '--security-opt'
++  'label=disable'
++  '--restart'
++  'unless-stopped'
++  '--cap-add'
++  'IPC_LOCK'
++  '--cap-add'
++  'SYS_NICE'
++  '--gpus'
++  'all'
++  '--device'
++  '/dev/infiniband:/dev/infiniband'
++  '--ulimit'
++  'memlock=-1:-1'
++  '--ulimit'
++  'nofile=1048576:1048576'
++  '--log-driver'
++  'local'
++  '--log-opt'
++  'max-file=3'
++  '--log-opt'
++  'max-size=20m'
++  '--entrypoint'
++  '/bin/bash'
++  '--mount'
++  'type=bind,src=/data/models/Kimi-K3.1-Pro,dst=/model,readonly'
++  '--mount'
++  'type=bind,src=/data/models/Kimi-K3.1-Pro-DSpark/e4e6e6261e9f8b6d5f249f9627eb6b109d762d5f,dst=/draft,readonly'
++  '--mount'
++  'type=bind,src=/data2/bench/eng-xinhao/vllm-pd/kimi3.1/experiment-b300-1p1d-dynamo-20261203,dst=/deployment,readonly'
++  '--mount'
++  'type=bind,src=/data2/bench/eng-xinhao/vllm-pd/kimi3.1/experiment-b300-1p1d-dynamo-20261203/state/runtime/cu135-1b7ddf0ef7cf/prefill-92,dst=/runtime'
++  '--mount'
++  'type=bind,src=/data2/bench/eng-xinhao/vllm-pd/kimi3.1/experiment-b300-1p1d-dynamo-20261203/state/runtime/cu135-1b7ddf0ef7cf/prefill-92/cache,dst=/root/.cache'
++  '--mount'
++  'type=bind,src=/data2/bench/eng-xinhao/vllm-pd/kimi3.1/experiment-b300-1p1d-dynamo-20261203/state/runtime/cu135-1b7ddf0ef7cf/prefill-92/triton,dst=/root/.triton'
++  '--env'
++  'CUDA_CACHE_PATH=/runtime/cuda-cache'
++  '--env'
++  'GLOO_SOCKET_IFNAME=enp232s0f0np0'
++  '--env'
++  'HF_HOME=/runtime/hf-cache'
++  '--env'
++  'HF_HUB_OFFLINE=1'
++  '--env'
++  'MC_ENABLE_DEST_DEVICE_AFFINITY=1'
++  '--env'
++  'MC_GID_INDEX=3'
++  '--env'
++  'MC_MAX_MR_SIZE=4294967296'
++  '--env'
++  'MC_SLICE_SIZE=1048576'
++  '--env'
++  'MOONCAKE_CONFIG_PATH=/deployment/store/mooncake-92.json'
++  '--env'
++  'NCCL_IB_DISABLE=0'
++  '--env'
++  'NCCL_IB_GID_INDEX=3'
++  '--env'
++  'NCCL_IB_HCA==mlx5_0:1,mlx5_6:1,mlx5_8:1,mlx5_10:1,mlx5_12:1,mlx5_14:1,mlx5_18:1,mlx5_20:1'
++  '--env'
++  'NCCL_SOCKET_IFNAME==enp232s0f0np0'
++  '--env'
+   'NO_PROXY=*'
+-  --env
+-  OMP_NUM_THREADS=8
+-  --env
+-  PYTHONUNBUFFERED=1
+-  --env
+-  TOKENSPEED_MLA_FP16_PARTIALS=0
+-  --env
+-  TRANSFORMERS_OFFLINE=1
+-  --env
+-  VLLM_ALLREDUCE_USE_FLASHINFER=1
+-  --env
+-  VLLM_CACHE_ROOT=/runtime/vllm-cache
+-  --env
+-  VLLM_ENABLE_GEMM_RS=0
+-  --env
+-  VLLM_ENGINE_READY_TIMEOUT_S=7200
+-  --env
+-  VLLM_FASTSAFETENSORS_QUEUE_SIZE=-1
+-  --env
+-  VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR=/runtime/flashinfer-cache
+-  --env
+-  VLLM_HOST_IP=11.5.0.92
+-  --env
+-  VLLM_HTTP_TIMEOUT_KEEP_ALIVE=900
+-  --env
+-  VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT=1
+-  --env
+-  VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT=600
+-  --env
+-  VLLM_MOONCAKE_BOOTSTRAP_PORT=29600
+-  --env
+-  VLLM_MOONCAKE_LOAD_RECV_THREADS=4
+-  --env
+-  VLLM_MOONCAKE_STORE_SELECTIVE_LEASE=1
+-  --env
+-  VLLM_MOONCAKE_STORE_DROP_CONSUMED_TAILS=0
+-  --env
+-  VLLM_MOONCAKE_STORE_TIER_LOG=1
+-  --env
+-  VLLM_SERVER_DEV_MODE=1
+-  --env
+-  VLLM_SSM_CONV_STATE_LAYOUT=DS
+-  --env
+-  VLLM_USE_DIRECT_DCP_A2A=1
+-  --env
+-  VLLM_USE_DIRECT_DCP_KV_GATHER=1
+-  --env
+-  VLLM_USE_DIRECT_DCP_Q_GATHER=1
+-  --env
+-  VLLM_USE_NCCL_SYMM_MEM=0
+-  --env
+-  VLLM_USE_RUST_FRONTEND=0
+-  --env
+-  VLLM_USE_V2_MODEL_RUNNER=1
+-  --env
++  '--env'
++  'OMP_NUM_THREADS=8'
++  '--env'
++  'PYTHONUNBUFFERED=1'
++  '--env'
++  'TOKENSPEED_MLA_FP16_PARTIALS=0'
++  '--env'
++  'TRANSFORMERS_OFFLINE=1'
++  '--env'
++  'VLLM_ALLREDUCE_USE_FLASHINFER=1'
++  '--env'
++  'VLLM_CACHE_ROOT=/runtime/vllm-cache'
++  '--env'
++  'VLLM_ENABLE_GEMM_RS=0'
++  '--env'
++  'VLLM_ENGINE_READY_TIMEOUT_S=7200'
++  '--env'
++  'VLLM_FASTSAFETENSORS_QUEUE_SIZE=-1'
++  '--env'
++  'VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR=/runtime/flashinfer-cache'
++  '--env'
++  'VLLM_HOST_IP=11.5.0.92'
++  '--env'
++  'VLLM_HTTP_TIMEOUT_KEEP_ALIVE=900'
++  '--env'
++  'VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT=1'
++  '--env'
++  'VLLM_MOONCAKE_STORE_SELECTIVE_LEASE=1'
++  '--env'
++  'VLLM_MOONCAKE_STORE_TIER_LOG=1'
++  '--env'
++  'VLLM_SERVER_DEV_MODE=1'
++  '--env'
++  'VLLM_SSM_CONV_STATE_LAYOUT=DS'
++  '--env'
++  'VLLM_USE_DIRECT_DCP_A2A=1'
++  '--env'
++  'VLLM_USE_DIRECT_DCP_KV_GATHER=1'
++  '--env'
++  'VLLM_USE_DIRECT_DCP_Q_GATHER=1'
++  '--env'
++  'VLLM_USE_NCCL_SYMM_MEM=0'
++  '--env'
++  'VLLM_USE_RUST_FRONTEND=1'
++  '--env'
+   'no_proxy=*'
+-  --env
+-  VLLM_MOONCAKE_DISK_STAGING_USABLE_RATIO=0.09
+-  --label
+-  ai.infra.deployment=b300-57-92-90-93-2p2d-k31mc-pd-new
+-  --label
+-  ai.infra.role=prefill-92
+-  sha256:0d889d03cf86a4ea9115ebac08cfce50ddd78788076f4cb1de61c169aa2b3c5d
+-  serve
+-  /model
+-  --served-model-name
+-  kimi-k3.1-pro
+-  --trust-remote-code
+-  --host
+-  11.5.0.92
+-  --port
+-  19580
+-  --tensor-parallel-size
+-  8
+-  --pipeline-parallel-size
+-  1
+-  --data-parallel-size
+-  1
+-  --data-parallel-backend
+-  mp
+-  --decode-context-parallel-size
+-  8
+-  --api-server-count
+-  1
+-  --renderer-num-workers
+-  1
+-  --enable-expert-parallel
+-  --moe-backend
+-  deep_gemm_mega_moe
+-  --max-model-len
+-  1048576
+-  --load-format
+-  fastsafetensors
+-  --enable-auto-tool-choice
+-  --tool-call-parser
+-  kimi_k3
+-  --reasoning-parser
+-  kimi_k3
+-  --enable-prompt-tokens-details
+-  --enable-per-request-metrics
+-  --enable-prefix-caching
+-  --prefix-caching-hash-algo
+-  sha256
+-  --mamba-cache-mode
+-  align
+-  --use-replayssm
+-  --seed
+-  42
+-  --disable-uvicorn-access-log
+-  --dcp-comm-backend
+-  a2a
+-  --cp-kv-cache-interleave-size
+-  1
+-  --kv-cache-dtype
+-  nvfp4_ds_mla
+-  --attention-config
++  '--env'
++  'VLLM_MOONCAKE_DISK_STAGING_USABLE_RATIO=0.09'
++  '--label'
++  'ai.infra.deployment=experiment-b300-1p1d-dynamo-20261203'
++  '--label'
++  'ai.infra.role=prefill-92'
++  '--mount'
++  'type=bind,src=/data2/bench/eng-xinhao/vllm-pd/kimi3.1/experiment-b300-1p1d-dynamo-20261203,dst=/launch,readonly'
++  '--env'
++  'PYTHONHASHSEED=0'
++  '--env'
++  'TOKENIZERS_PARALLELISM=false'
++  '--env'
++  'VLLM_ENABLE_CUDA_COMPATIBILITY=1'
++  '--env'
++  'VLLM_MOONCAKE_BOOTSTRAP_PORT=49600'
++  '--env'
++  'VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT=600'
++  '--env'
++  'VLLM_MOONCAKE_CONNECTOR_TIMEOUT=30'
++  '--label'
++  'ai.infra.mooncake-handoff-sha256=378cd3611004465d1bc8b8005e715056e76df68831a4baf363970bb0d72fb954'
++  'sha256:a86b02fd42b62d1ebc1804f96e276b3b46999addba44b615ec083548cd7ee2d9'
++  '/launch/engine-entrypoint.sh'
++  'serve'
++  '/model'
++  '--served-model-name'
++  'kimi-k3.1-pro'
++  '--host'
++  '0.0.0.0'
++  '--port'
++  '39580'
++  '--grpc-port'
++  '40580'
++  '--tokenizer-mode'
++  'kimi_k3'
++  '--reasoning-parser'
++  'none'
++  '--tool-call-parser'
++  'none'
++  '--max-model-len'
++  '1048576'
++  '--data-parallel-size'
++  '1'
++  '--data-parallel-size-local'
++  '1'
++  '--data-parallel-address'
++  '11.5.0.92'
++  '--data-parallel-rpc-port'
++  '49360'
++  '--stream-interval'
++  '10'
++  '--enable-prompt-tokens-details'
++  '--enable-per-request-metrics'
++  '--disable-uvicorn-access-log'
++  '--enable-scale-out'
++  '--'
++  '--trust-remote-code'
++  '--tensor-parallel-size'
++  '8'
++  '--pipeline-parallel-size'
++  '1'
++  '--data-parallel-backend'
++  'mp'
++  '--decode-context-parallel-size'
++  '8'
++  '--enable-expert-parallel'
++  '--moe-backend'
++  'deep_gemm_mega_moe'
++  '--load-format'
++  'fastsafetensors'
++  '--enable-prefix-caching'
++  '--prefix-caching-hash-algo'
++  'sha256'
++  '--use-replayssm'
++  '--seed'
++  '42'
++  '--dcp-comm-backend'
++  'a2a'
++  '--cp-kv-cache-interleave-size'
++  '1'
++  '--kv-cache-dtype'
++  'nvfp4_ds_mla'
++  '--attention-config'
+   '{"indexer_kv_dtype":"mxfp4","tokenspeed_mla_min_split_kv":16}'
+-  --mamba-cache-dtype
+-  auto
+-  --mamba-ssm-cache-dtype
+-  float32
+-  --no-enable-flashinfer-autotune
+-  --stream-interval
+-  10
+-  --max-num-seqs
+-  512
+-  --max-num-batched-tokens
+-  16384
+-  --gpu-memory-utilization
+-  0.94
+-  --speculative-config
+-  '{"model":"/draft","method":"dspark","num_speculative_tokens":4,"draft_sample_method":"probabilistic","rejection_sample_method":"block","revision":"e4e6e6261e9f8b6d5f249f9627eb6b109d762d5f"}'
+-  --kv-transfer-config
+-  '{"kv_connector":"MultiConnector","kv_role":"kv_both","kv_load_failure_policy":"recompute","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnector","kv_role":"kv_producer","kv_load_failure_policy":"fail","kv_connector_extra_config":{"mooncake_protocol":"rdma","device_name":"mlx5_0,mlx5_6,mlx5_8,mlx5_10,mlx5_12,mlx5_14,mlx5_18,mlx5_20"}},{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both","kv_connector_extra_config":{"cache_prefix":"kimi31-k31mc-2p2d-shared-4347fbb2e-gqa-e4e6e626-20261120","lookup_async":true,"load_async":true,"enable_lookup":true,"save_decode_cache":false,"enable_cross_layers_blocks":false,"enable_offload":true,"cpu_bytes_to_use_per_rank":0,"mamba_checkpoint_retention":"all"}}]}}'
+-  --additional-config
++  '--mamba-cache-dtype'
++  'auto'
++  '--mamba-ssm-cache-dtype'
++  'float32'
++  '--no-enable-flashinfer-autotune'
++  '--max-num-seqs'
++  '512'
++  '--max-num-batched-tokens'
++  '16384'
++  '--gpu-memory-utilization'
++  '0.94'
++  '--speculative-config'
++  '{"model":"/draft","method":"dspark","num_speculative_tokens":4,"draft_sample_method":"probabilistic","rejection_sample_method":"block","revision":"e4e6e6261e9f8b6d5f249f9627eb6b109d762d5f","enable_adaptive_verification":false}'
++  '--kv-transfer-config'
++  '{"kv_connector":"MultiConnector","kv_role":"kv_both","kv_load_failure_policy":"recompute","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnector","kv_role":"kv_producer","kv_load_failure_policy":"fail","kv_connector_extra_config":{"mooncake_protocol":"rdma","device_name":"mlx5_0,mlx5_6,mlx5_8,mlx5_10,mlx5_12,mlx5_14,mlx5_18,mlx5_20","kv_lease_duration":120,"request_handoff_bootstrap_address":"11.5.0.92:49600"}},{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both","kv_connector_extra_config":{"cache_prefix":"kimi31-b300-1p1d-dyn-20261203-cu135-1b7ddf0ef7cf-shared","lookup_async":true,"load_async":true,"enable_lookup":true,"save_decode_cache":false,"enable_cross_layers_blocks":false,"lookup_timeout_s":30.0}}]}}'
++  '--additional-config'
+   '{"decode_backend":"latency_specialized"}'
+-  --compilation-config
++  '--compilation-config'
+   '{"cudagraph_mode":"FULL_AND_PIECEWISE","cudagraph_capture_sizes":[4,8,12,16,20,24,32,40,48,64,80,96,128,160,256,384,512,640,768,896,1024,1152,1280,1408,1536,1664,1792,1920,2048,2304,2560,2816,3072,3328,3584,3840,4096,4608,5120,5632,6144,6656,7168,7680,8192]}'
+-  --limit-mm-per-prompt
+-  '{"video":1}'
+-  --middleware
+-  vllm.entrypoints.serve.middleware.pd_request_id.PDRequestIdMiddleware
++  '--kv-events-config'
++  '{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:41580","replay_endpoint":"tcp://*:42580","topic":"kv-events"}'
+ )
+ 
+ case "${1:---dry-run}" in
+@@ -237,8 +245,8 @@
+   --check) exec python3 "$directory/launch.py" prefill-92 --check ;;
+   --execute)
+     python3 "$directory/launch.py" prefill-92 --prepare
+-    if docker container inspect kimi31-r7-capacity-prefill-92 >/dev/null 2>&1; then
+-      exec docker start kimi31-r7-capacity-prefill-92
++    if docker container inspect kimi31-b300-1p1d-dyn-20261203-prefill-92 >/dev/null 2>&1; then
++      exec docker start kimi31-b300-1p1d-dyn-20261203-prefill-92
+     fi
+     exec "${command[@]}"
+     ;;
+--- production/decode-93.sh
++++ experiment/decode-93.sh
+@@ -1,231 +1,237 @@
+ #!/usr/bin/env bash
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ # Generated by ops/generate_launch.py.
+ set -euo pipefail
+ directory=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+ 
+ command=(
+-  docker
+-  run
+-  -d
+-  --name
+-  kimi31-r7-capacity-decode-93
+-  --pull=never
+-  --runtime
+-  runc
+-  --network
+-  host
+-  --ipc
+-  host
+-  --cgroupns
+-  private
+-  --security-opt
+-  label=disable
+-  --restart
+-  unless-stopped
+-  --cap-add
+-  IPC_LOCK
+-  --cap-add
+-  SYS_NICE
+-  --gpus
+-  all
+-  --device
+-  /dev/infiniband:/dev/infiniband
+-  --ulimit
+-  memlock=-1:-1
+-  --ulimit
+-  nofile=1048576:1048576
+-  --log-driver
+-  local
+-  --log-opt
+-  max-file=3
+-  --log-opt
+-  max-size=20m
+-  --entrypoint
+-  vllm
+-  --mount
+-  type=bind,src=/data/models/Kimi-K3.1-Pro,dst=/model,readonly
+-  --mount
+-  type=bind,src=/data/models/Kimi-K3.1-Pro-DSpark/e4e6e6261e9f8b6d5f249f9627eb6b109d762d5f,dst=/draft,readonly
+-  --mount
+-  type=bind,src=/data2/bench/eng-xinhao/vllm-pd/kimi3.1/b300-57-92-90-93-2p2d-k31mc-pd-new,dst=/deployment,readonly
+-  --mount
+-  type=bind,src=/data2/bench/eng-xinhao/vllm-pd/kimi3.1/b300-92-93-1p1d-k31mc-pd-new/runtime/decode-93,dst=/runtime
+-  --mount
+-  type=bind,src=/data2/bench/eng-xinhao/vllm-pd/kimi3.1/b300-92-93-1p1d-k31mc-pd-new/runtime/decode-93/cache,dst=/root/.cache
+-  --mount
+-  type=bind,src=/data2/bench/eng-xinhao/vllm-pd/kimi3.1/b300-92-93-1p1d-k31mc-pd-new/runtime/decode-93/triton,dst=/root/.triton
+-  --env
+-  CUDA_CACHE_PATH=/runtime/cuda-cache
+-  --env
+-  GLOO_SOCKET_IFNAME=enp232s0f0np0
+-  --env
+-  HF_HOME=/runtime/hf-cache
+-  --env
+-  HF_HUB_OFFLINE=1
+-  --env
+-  KIMI31_API_NUMA_BIND=1
+-  --env
+-  KIMI31_TOKENIZER_CACHE_EPOCH_FILE=/runtime/tokenizer-cache.epoch
+-  --env
+-  KIMI31_TOKENIZER_CACHE_GIB=12
+-  --env
+-  MC_ENABLE_DEST_DEVICE_AFFINITY=1
+-  --env
+-  MC_GID_INDEX=3
+-  --env
+-  MC_MAX_MR_SIZE=4294967296
+-  --env
+-  MC_SLICE_SIZE=1048576
+-  --env
+-  NCCL_IB_DISABLE=0
+-  --env
+-  NCCL_IB_GID_INDEX=3
+-  --env
+-  NCCL_IB_HCA==mlx5_0:1,mlx5_6:1,mlx5_8:1,mlx5_10:1,mlx5_12:1,mlx5_14:1,mlx5_18:1,mlx5_20:1
+-  --env
+-  NCCL_SOCKET_IFNAME==enp232s0f0np0
+-  --env
++  'docker'
++  'run'
++  '-d'
++  '--name'
++  'kimi31-b300-1p1d-dyn-20261203-decode-93'
++  '--platform'
++  'linux/amd64'
++  '--pull=never'
++  '--runtime'
++  'runc'
++  '--network'
++  'host'
++  '--ipc'
++  'host'
++  '--cgroupns'
++  'private'
++  '--security-opt'
++  'label=disable'
++  '--restart'
++  'unless-stopped'
++  '--cap-add'
++  'IPC_LOCK'
++  '--cap-add'
++  'SYS_NICE'
++  '--gpus'
++  'all'
++  '--device'
++  '/dev/infiniband:/dev/infiniband'
++  '--ulimit'
++  'memlock=-1:-1'
++  '--ulimit'
++  'nofile=1048576:1048576'
++  '--log-driver'
++  'local'
++  '--log-opt'
++  'max-file=3'
++  '--log-opt'
++  'max-size=20m'
++  '--entrypoint'
++  '/bin/bash'
++  '--mount'
++  'type=bind,src=/data/models/Kimi-K3.1-Pro,dst=/model,readonly'
++  '--mount'
++  'type=bind,src=/data/models/Kimi-K3.1-Pro-DSpark/e4e6e6261e9f8b6d5f249f9627eb6b109d762d5f,dst=/draft,readonly'
++  '--mount'
++  'type=bind,src=/data2/bench/eng-xinhao/vllm-pd/kimi3.1/experiment-b300-1p1d-dynamo-20261203,dst=/deployment,readonly'
++  '--mount'
++  'type=bind,src=/data2/bench/eng-xinhao/vllm-pd/kimi3.1/experiment-b300-1p1d-dynamo-20261203/state/runtime/cu135-1b7ddf0ef7cf/decode-93,dst=/runtime'
++  '--mount'
++  'type=bind,src=/data2/bench/eng-xinhao/vllm-pd/kimi3.1/experiment-b300-1p1d-dynamo-20261203/state/runtime/cu135-1b7ddf0ef7cf/decode-93/cache,dst=/root/.cache'
++  '--mount'
++  'type=bind,src=/data2/bench/eng-xinhao/vllm-pd/kimi3.1/experiment-b300-1p1d-dynamo-20261203/state/runtime/cu135-1b7ddf0ef7cf/decode-93/triton,dst=/root/.triton'
++  '--env'
++  'CUDA_CACHE_PATH=/runtime/cuda-cache'
++  '--env'
++  'GLOO_SOCKET_IFNAME=enp232s0f0np0'
++  '--env'
++  'HF_HOME=/runtime/hf-cache'
++  '--env'
++  'HF_HUB_OFFLINE=1'
++  '--env'
++  'NCCL_IB_DISABLE=0'
++  '--env'
++  'NCCL_IB_GID_INDEX=3'
++  '--env'
++  'NCCL_IB_HCA==mlx5_0:1,mlx5_6:1,mlx5_8:1,mlx5_10:1,mlx5_12:1,mlx5_14:1,mlx5_18:1,mlx5_20:1'
++  '--env'
++  'NCCL_SOCKET_IFNAME==enp232s0f0np0'
++  '--env'
+   'NO_PROXY=*'
+-  --env
+-  OMP_NUM_THREADS=8
+-  --env
+-  PYTHONUNBUFFERED=1
+-  --env
+-  TOKENSPEED_MLA_FP16_PARTIALS=0
+-  --env
+-  TRANSFORMERS_OFFLINE=1
+-  --env
+-  VLLM_ALLREDUCE_USE_FLASHINFER=1
+-  --env
+-  VLLM_CACHE_ROOT=/runtime/vllm-cache
+-  --env
+-  VLLM_ENABLE_GEMM_RS=0
+-  --env
+-  VLLM_ENGINE_READY_TIMEOUT_S=7200
+-  --env
+-  VLLM_FASTSAFETENSORS_QUEUE_SIZE=-1
+-  --env
+-  VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR=/runtime/flashinfer-cache
+-  --env
+-  VLLM_HOST_IP=11.5.0.93
+-  --env
+-  VLLM_HTTP_TIMEOUT_KEEP_ALIVE=900
+-  --env
+-  VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT=1
+-  --env
+-  VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT=600
+-  --env
+-  VLLM_MOONCAKE_BOOTSTRAP_PORT=29700
+-  --env
+-  VLLM_MOONCAKE_LOAD_RECV_THREADS=4
+-  --env
+-  VLLM_MOONCAKE_STORE_SELECTIVE_LEASE=1
+-  --env
+-  VLLM_MOONCAKE_STORE_TIER_LOG=1
+-  --env
+-  VLLM_SERVER_DEV_MODE=1
+-  --env
+-  VLLM_SSM_CONV_STATE_LAYOUT=DS
+-  --env
+-  VLLM_USE_DIRECT_DCP_A2A=1
+-  --env
+-  VLLM_USE_DIRECT_DCP_KV_GATHER=1
+-  --env
+-  VLLM_USE_DIRECT_DCP_Q_GATHER=1
+-  --env
+-  VLLM_USE_NCCL_SYMM_MEM=0
+-  --env
+-  VLLM_USE_RUST_FRONTEND=0
+-  --env
+-  VLLM_USE_V2_MODEL_RUNNER=1
+-  --env
++  '--env'
++  'OMP_NUM_THREADS=8'
++  '--env'
++  'PYTHONUNBUFFERED=1'
++  '--env'
++  'TOKENSPEED_MLA_FP16_PARTIALS=0'
++  '--env'
++  'TRANSFORMERS_OFFLINE=1'
++  '--env'
++  'VLLM_ALLREDUCE_USE_FLASHINFER=1'
++  '--env'
++  'VLLM_CACHE_ROOT=/runtime/vllm-cache'
++  '--env'
++  'VLLM_ENABLE_GEMM_RS=0'
++  '--env'
++  'VLLM_ENGINE_READY_TIMEOUT_S=7200'
++  '--env'
++  'VLLM_FASTSAFETENSORS_QUEUE_SIZE=-1'
++  '--env'
++  'VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR=/runtime/flashinfer-cache'
++  '--env'
++  'VLLM_HOST_IP=11.5.0.93'
++  '--env'
++  'VLLM_HTTP_TIMEOUT_KEEP_ALIVE=900'
++  '--env'
++  'VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT=1'
++  '--env'
++  'VLLM_SERVER_DEV_MODE=1'
++  '--env'
++  'VLLM_SSM_CONV_STATE_LAYOUT=DS'
++  '--env'
++  'VLLM_USE_DIRECT_DCP_A2A=1'
++  '--env'
++  'VLLM_USE_DIRECT_DCP_KV_GATHER=1'
++  '--env'
++  'VLLM_USE_DIRECT_DCP_Q_GATHER=1'
++  '--env'
++  'VLLM_USE_NCCL_SYMM_MEM=0'
++  '--env'
++  'VLLM_USE_RUST_FRONTEND=1'
++  '--env'
+   'no_proxy=*'
+-  --label
+-  ai.infra.deployment=b300-57-92-90-93-2p2d-k31mc-pd-new
+-  --label
+-  ai.infra.role=decode-93
+-  sha256:b709a7f326d35892bba01c3090c4fff07cab21b51b5bbcc6b598ca97f7263bc5
+-  serve
+-  /model
+-  --served-model-name
+-  kimi-k3.1-pro
+-  --trust-remote-code
+-  --host
+-  11.5.0.93
+-  --port
+-  19581
+-  --tensor-parallel-size
+-  8
+-  --pipeline-parallel-size
+-  1
+-  --data-parallel-size
+-  1
+-  --data-parallel-backend
+-  mp
+-  --decode-context-parallel-size
+-  8
+-  --api-server-count
+-  1
+-  --renderer-num-workers
+-  1
+-  --enable-expert-parallel
+-  --moe-backend
+-  deep_gemm_mega_moe
+-  --max-model-len
+-  1048576
+-  --load-format
+-  fastsafetensors
+-  --enable-auto-tool-choice
+-  --tool-call-parser
+-  kimi_k3
+-  --reasoning-parser
+-  kimi_k3
+-  --enable-prompt-tokens-details
+-  --enable-per-request-metrics
+-  --enable-prefix-caching
+-  --mamba-cache-mode
+-  align
+-  --use-replayssm
+-  --seed
+-  42
+-  --disable-uvicorn-access-log
+-  --dcp-comm-backend
+-  a2a
+-  --cp-kv-cache-interleave-size
+-  1
+-  --kv-cache-dtype
+-  nvfp4_ds_mla
+-  --attention-config
++  '--label'
++  'ai.infra.deployment=experiment-b300-1p1d-dynamo-20261203'
++  '--label'
++  'ai.infra.role=decode-93'
++  '--mount'
++  'type=bind,src=/data2/bench/eng-xinhao/vllm-pd/kimi3.1/experiment-b300-1p1d-dynamo-20261203,dst=/launch,readonly'
++  '--env'
++  'PYTHONHASHSEED=0'
++  '--env'
++  'TOKENIZERS_PARALLELISM=false'
++  '--env'
++  'VLLM_ENABLE_CUDA_COMPATIBILITY=1'
++  '--env'
++  'MC_ENABLE_DEST_DEVICE_AFFINITY=1'
++  '--env'
++  'MC_GID_INDEX=3'
++  '--env'
++  'MC_MAX_MR_SIZE=4294967296'
++  '--env'
++  'MC_SLICE_SIZE=1048576'
++  '--env'
++  'VLLM_MOONCAKE_BOOTSTRAP_PORT=49700'
++  '--env'
++  'VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT=600'
++  '--env'
++  'VLLM_MOONCAKE_CONNECTOR_TIMEOUT=30'
++  '--label'
++  'ai.infra.mooncake-handoff-sha256=378cd3611004465d1bc8b8005e715056e76df68831a4baf363970bb0d72fb954'
++  'sha256:a86b02fd42b62d1ebc1804f96e276b3b46999addba44b615ec083548cd7ee2d9'
++  '/launch/engine-entrypoint.sh'
++  'serve'
++  '/model'
++  '--served-model-name'
++  'kimi-k3.1-pro'
++  '--host'
++  '0.0.0.0'
++  '--port'
++  '39581'
++  '--grpc-port'
++  '40581'
++  '--tokenizer-mode'
++  'kimi_k3'
++  '--reasoning-parser'
++  'none'
++  '--tool-call-parser'
++  'none'
++  '--max-model-len'
++  '1048576'
++  '--data-parallel-size'
++  '1'
++  '--data-parallel-size-local'
++  '1'
++  '--data-parallel-address'
++  '11.5.0.93'
++  '--data-parallel-rpc-port'
++  '49361'
++  '--stream-interval'
++  '10'
++  '--enable-prompt-tokens-details'
++  '--enable-per-request-metrics'
++  '--disable-uvicorn-access-log'
++  '--enable-scale-out'
++  '--'
++  '--trust-remote-code'
++  '--tensor-parallel-size'
++  '8'
++  '--pipeline-parallel-size'
++  '1'
++  '--data-parallel-backend'
++  'mp'
++  '--decode-context-parallel-size'
++  '8'
++  '--enable-expert-parallel'
++  '--moe-backend'
++  'deep_gemm_mega_moe'
++  '--load-format'
++  'fastsafetensors'
++  '--enable-prefix-caching'
++  '--use-replayssm'
++  '--seed'
++  '42'
++  '--dcp-comm-backend'
++  'a2a'
++  '--cp-kv-cache-interleave-size'
++  '1'
++  '--kv-cache-dtype'
++  'nvfp4_ds_mla'
++  '--attention-config'
+   '{"indexer_kv_dtype":"mxfp4","tokenspeed_mla_min_split_kv":16}'
+-  --mamba-cache-dtype
+-  auto
+-  --mamba-ssm-cache-dtype
+-  float32
+-  --no-enable-flashinfer-autotune
+-  --stream-interval
+-  10
+-  --max-num-seqs
+-  192
+-  --max-num-batched-tokens
+-  2048
+-  --gpu-memory-utilization
+-  0.97
+-  --speculative-config
+-  '{"model":"/draft","method":"dspark","num_speculative_tokens":4,"draft_sample_method":"probabilistic","rejection_sample_method":"block","revision":"e4e6e6261e9f8b6d5f249f9627eb6b109d762d5f"}'
+-  --kv-transfer-config
+-  '{"kv_connector":"MooncakeConnector","kv_role":"kv_consumer","kv_load_failure_policy":"fail","kv_connector_extra_config":{"mooncake_protocol":"rdma","device_name":"mlx5_0,mlx5_6,mlx5_8,mlx5_10,mlx5_12,mlx5_14,mlx5_18,mlx5_20"}}'
+-  --prefill-schedule-interval
+-  8
+-  --additional-config
+-  '{"decode_backend":"latency_specialized","skip_kimi_decode_vision":true}'
+-  --compilation-config
++  '--mamba-cache-dtype'
++  'auto'
++  '--mamba-ssm-cache-dtype'
++  'float32'
++  '--no-enable-flashinfer-autotune'
++  '--max-num-seqs'
++  '192'
++  '--max-num-batched-tokens'
++  '2048'
++  '--gpu-memory-utilization'
++  '0.97'
++  '--speculative-config'
++  '{"model":"/draft","method":"dspark","num_speculative_tokens":4,"draft_sample_method":"probabilistic","rejection_sample_method":"block","revision":"e4e6e6261e9f8b6d5f249f9627eb6b109d762d5f","enable_adaptive_verification":false}'
++  '--kv-transfer-config'
++  '{"kv_connector":"MooncakeConnector","kv_role":"kv_consumer","kv_load_failure_policy":"fail","kv_connector_extra_config":{"mooncake_protocol":"rdma","device_name":"mlx5_0,mlx5_6,mlx5_8,mlx5_10,mlx5_12,mlx5_14,mlx5_18,mlx5_20","kv_lease_duration":120}}'
++  '--prefill-schedule-interval'
++  '8'
++  '--additional-config'
++  '{"decode_backend":"latency_specialized"}'
++  '--compilation-config'
+   '{"cudagraph_mode":"FULL_DECODE_ONLY","prefill_cudagraph_capture_token_sizes":[],"max_decode_cudagraph_capture_tokens":960,"max_decode_cudagraph_capture_requests":192,"decode_cudagraph_capture_request_sizes":[1,2,4,8,12,16,20,24,32,40,48,56,64,80,96,112,128,160,192]}'
+-  --watermark
+-  0.05
+-  --limit-mm-per-prompt
+-  '{"video":1}'
+-  --middleware
+-  vllm.entrypoints.serve.middleware.pd_request_id.PDRequestIdMiddleware
++  '--watermark'
++  '0.05'
++  '--prefix-caching-hash-algo'
++  'sha256'
+ )
+ 
+ case "${1:---dry-run}" in
+@@ -233,8 +239,8 @@
+   --check) exec python3 "$directory/launch.py" decode-93 --check ;;
+   --execute)
+     python3 "$directory/launch.py" decode-93 --prepare
+-    if docker container inspect kimi31-r7-capacity-decode-93 >/dev/null 2>&1; then
+-      exec docker start kimi31-r7-capacity-decode-93
++    if docker container inspect kimi31-b300-1p1d-dyn-20261203-decode-93 >/dev/null 2>&1; then
++      exec docker start kimi31-b300-1p1d-dyn-20261203-decode-93
+     fi
+     exec "${command[@]}"
+     ;;
+--- production/router-pd.sh
++++ experiment/router.sh
+@@ -1,123 +1,75 @@
+ #!/usr/bin/env bash
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ # Generated by ops/generate_launch.py.
+ set -euo pipefail
+ directory=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+ 
+ command=(
+-  docker
+-  run
+-  -d
+-  --name
+-  kimi31-r7-capacity-full
+-  --pull
+-  never
+-  --network
+-  host
+-  --ipc
+-  private
+-  --runtime
+-  runc
+-  --restart
+-  unless-stopped
+-  --memory
+-  412316860416
+-  --memory-swap
+-  824633720832
+-  --cpuset-mems
+-  0
+-  --ulimit
+-  nofile=1048576:1048576
+-  --env
+-  AI_INFRA_LISTEN_BACKLOG=8192
+-  --env
+-  LD_PRELOAD=/usr/local/lib/router-listener.so
+-  --env
+-  'NO_PROXY=*'
+-  --env
+-  'no_proxy=*'
+-  --env
+-  NVIDIA_VISIBLE_DEVICES=void
+-  --env
+-  VLLM_ROUTER_PD_PREFILL_FORCE_LENGTH_CAP=1
+-  --env
+-  VLLM_ROUTER_PD_REUSE_PROMPT_IDS=1
+-  --env
+-  VLLM_ROUTER_PD_DECODE_RR_LOAD_SLACK=32
+-  --workdir
+-  /app
+-  --log-driver
+-  local
+-  --log-opt
+-  max-file=5
+-  --log-opt
+-  max-size=128m
+-  --label
+-  ai.infra.release=b300-57-92-90-93-2p2d-k31mc-pd-new
+-  --label
+-  ai.infra.role=router-19620-92
+-  --entrypoint
+-  /usr/local/bin/vllm-router
+-  --env
+-  VLLM_ROUTER_K31_MEDIA_WORKERS=2
+-  --env
+-  RUST_LOG=vllm_router_rs=warn,pd_request_ids=debug
+-  sha256:c9e1e1fa5c0add7fbec4428f12af6db1d5335ea5a7e67a1486b3b6a1ff66a662
+-  --host
+-  0.0.0.0
+-  --port
+-  19620
+-  --prometheus-host
+-  0.0.0.0
+-  --prometheus-port
+-  19621
+-  --vllm-pd-disaggregation
+-  --kv-connector
+-  mooncake
+-  --prefill
+-  http://11.5.0.57:19580
+-  29600
+-  --prefill
+-  http://11.5.0.92:19580
+-  29600
+-  --decode
+-  http://11.5.0.90:19581
+-  --decode
+-  http://11.5.0.93:19581
+-  --prefill-policy
+-  cache_aware
+-  --decode-policy
+-  round_robin
+-  --max-tree-size
+-  2147483648
+-  --max-concurrent-requests
+-  8192
+-  --disable-retries
+-  --api-key
+-  EMPTY
+-  --log-level
+-  warn
+-  --request-timeout-secs
+-  3600
+-  --worker-startup-timeout-secs
+-  7200
+-  --health-check-interval-secs
+-  2
+-  --health-check-timeout-secs
+-  1
+-  --health-failure-threshold
+-  2
+-  --health-success-threshold
+-  5
++  'docker'
++  'run'
++  '-d'
++  '--name'
++  'kimi31-b300-1p1d-dyn-20261203-frontend'
++  '--pull'
++  'never'
++  '--platform'
++  'linux/amd64'
++  '--network'
++  'host'
++  '--ipc'
++  'private'
++  '--runtime'
++  'runc'
++  '--restart'
++  'unless-stopped'
++  '--cpuset-cpus'
++  '48-55,176-183'
++  '--cpuset-mems'
++  '0'
++  '--ulimit'
++  'nofile=1048576:1048576'
++  '--env'
++  'NVIDIA_VISIBLE_DEVICES=void'
++  '--log-driver'
++  'local'
++  '--log-opt'
++  'max-file=5'
++  '--log-opt'
++  'max-size=128m'
++  '--label'
++  'ai.infra.release=experiment-b300-1p1d-dynamo-20261203'
++  '--label'
++  'ai.infra.role=router'
++  '--mount'
++  'type=bind,src=/data2/bench/eng-xinhao/vllm-pd/kimi3.1/experiment-b300-1p1d-dynamo-20261203,dst=/launch,readonly'
++  '--env-file'
++  '/data2/bench/eng-xinhao/vllm-pd/kimi3.1/experiment-b300-1p1d-dynamo-20261203/dynamo.env'
++  '--env'
++  'DYN_SYSTEM_PORT=29620'
++  '--mount'
++  'type=bind,src=/data/models/Kimi-K3.1-Pro,dst=/model,readonly'
++  '--workdir'
++  '/launch'
++  '--entrypoint'
++  '/bin/bash'
++  'sha256:a86b02fd42b62d1ebc1804f96e276b3b46999addba44b615ec083548cd7ee2d9'
++  '/launch/dynamo-entrypoint.sh'
++  '-m'
++  'dynamo.frontend'
++  '--http-port'
++  '39620'
++  '--router-mode'
++  'kv'
++  '--router-session-affinity-ttl-secs'
++  '14400'
+ )
+ 
+ case "${1:---dry-run}" in
+   --dry-run) printf '%q ' "${command[@]}"; printf '\n' ;;
+-  --check) exec python3 "$directory/launch.py" router-pd --check ;;
++  --check) exec python3 "$directory/launch.py" router --check ;;
+   --execute)
+-    python3 "$directory/launch.py" router-pd --prepare
+-    if docker container inspect kimi31-r7-capacity-full >/dev/null 2>&1; then
+-      exec docker start kimi31-r7-capacity-full
+-    fi
++    python3 "$directory/launch.py" router --prepare
+     exec "${command[@]}"
+     ;;
+   *) printf 'Usage %s [--dry-run|--check|--execute]\n' "$0" >&2; exit 2 ;;
+--- production/mooncake-master-92.sh
++++ experiment/mooncake-master-92.sh
+@@ -1,138 +1,140 @@
+ #!/usr/bin/env bash
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ # Generated by ops/generate_launch.py.
+ set -euo pipefail
+ directory=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+ 
+ command=(
+-  docker
+-  run
+-  -d
+-  --name
+-  kimi31-1p1d-pure-pd-master-92
+-  --pull=never
+-  --runtime
+-  runc
+-  --network
+-  host
+-  --ipc
+-  private
+-  --cgroupns
+-  private
+-  --restart
+-  unless-stopped
+-  --memory
+-  34359738368
+-  --memory-swap
+-  34359738368
+-  --cpuset-cpus
+-  48-55,176-183
+-  --cpuset-mems
+-  0
+-  --shm-size
+-  67108864
+-  --log-driver
+-  local
+-  --log-opt
+-  max-file=3
+-  --log-opt
+-  max-size=20m
+-  --env
+-  PATH=/usr/local/cuda/bin:/usr/local/nvidia/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+-  --env
+-  NVARCH=x86_64
+-  --env
++  'docker'
++  'run'
++  '-d'
++  '--name'
++  'kimi31-b300-1p1d-dyn-20261203-master-92'
++  '--pull=never'
++  '--runtime'
++  'runc'
++  '--network'
++  'host'
++  '--ipc'
++  'private'
++  '--cgroupns'
++  'private'
++  '--restart'
++  'unless-stopped'
++  '--memory'
++  '34359738368'
++  '--memory-swap'
++  '34359738368'
++  '--cpuset-cpus'
++  '48-55,176-183'
++  '--cpuset-mems'
++  '0'
++  '--shm-size'
++  '67108864'
++  '--log-driver'
++  'local'
++  '--log-opt'
++  'max-file=3'
++  '--log-opt'
++  'max-size=20m'
++  '--env'
++  'PATH=/usr/local/cuda/bin:/usr/local/nvidia/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
++  '--env'
++  'NVARCH=x86_64'
++  '--env'
+   'NVIDIA_REQUIRE_CUDA=cuda>=13.0 brand=unknown,driver>=535,driver<536 brand=grid,driver>=535,driver<536 brand=tesla,driver>=535,driver<536 brand=nvidia,driver>=535,driver<536 brand=quadro,driver>=535,driver<536 brand=quadrortx,driver>=535,driver<536 brand=nvidiartx,driver>=535,driver<536 brand=vapps,driver>=535,driver<536 brand=vpc,driver>=535,driver<536 brand=vcs,driver>=535,driver<536 brand=vws,driver>=535,driver<536 brand=cloudgaming,driver>=535,driver<536 brand=unknown,driver>=550,driver<551 brand=grid,driver>=550,driver<551 brand=tesla,driver>=550,driver<551 brand=nvidia,driver>=550,driver<551 brand=quadro,driver>=550,driver<551 brand=quadrortx,driver>=550,driver<551 brand=nvidiartx,driver>=550,driver<551 brand=vapps,driver>=550,driver<551 brand=vpc,driver>=550,driver<551 brand=vcs,driver>=550,driver<551 brand=vws,driver>=550,driver<551 brand=cloudgaming,driver>=550,driver<551 brand=unknown,driver>=565,driver<566 brand=grid,driver>=565,driver<566 brand=tesla,driver>=565,driver<566 brand=nvidia,driver>=565,driver<566 brand=quadro,driver>=565,driver<566 brand=quadrortx,driver>=565,driver<566 brand=nvidiartx,driver>=565,driver<566 brand=vapps,driver>=565,driver<566 brand=vpc,driver>=565,driver<566 brand=vcs,driver>=565,driver<566 brand=vws,driver>=565,driver<566 brand=cloudgaming,driver>=565,driver<566 brand=unknown,driver>=570,driver<571 brand=grid,driver>=570,driver<571 brand=tesla,driver>=570,driver<571 brand=nvidia,driver>=570,driver<571 brand=quadro,driver>=570,driver<571 brand=quadrortx,driver>=570,driver<571 brand=nvidiartx,driver>=570,driver<571 brand=vapps,driver>=570,driver<571 brand=vpc,driver>=570,driver<571 brand=vcs,driver>=570,driver<571 brand=vws,driver>=570,driver<571 brand=cloudgaming,driver>=570,driver<571 brand=unknown,driver>=575,driver<576 brand=grid,driver>=575,driver<576 brand=tesla,driver>=575,driver<576 brand=nvidia,driver>=575,driver<576 brand=quadro,driver>=575,driver<576 brand=quadrortx,driver>=575,driver<576 brand=nvidiartx,driver>=575,driver<576 brand=vapps,driver>=575,driver<576 brand=vpc,driver>=575,driver<576 brand=vcs,driver>=575,driver<576 brand=vws,driver>=575,driver<576 brand=cloudgaming,driver>=575,driver<576'
+-  --env
+-  NV_CUDA_CUDART_VERSION=13.0.96-1
+-  --env
+-  CUDA_VERSION=13.0.3
+-  --env
+-  LD_LIBRARY_PATH=/usr/local/nvidia/lib64:/usr/local/cuda/lib64:/usr/local/cuda/lib64:/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/local/cuda/lib64
+-  --env
+-  NVIDIA_VISIBLE_DEVICES=all
+-  --env
+-  NVIDIA_DRIVER_CAPABILITIES=compute,utility
+-  --env
+-  DEBIAN_FRONTEND=noninteractive
+-  --env
+-  CUDA_HOME=/usr/local/cuda
+-  --env
+-  CRIU_CUDA_PLUGIN_DIR=/usr/local/lib/criu
+-  --env
+-  UV_HTTP_TIMEOUT=500
+-  --env
+-  UV_INDEX_STRATEGY=unsafe-best-match
+-  --env
+-  UV_LINK_MODE=copy
+-  --env
+-  UV_PYTHON_INSTALL_DIR=/opt/uv/python
+-  --env
+-  UV_CACHE_DIR=/opt/uv/cache
+-  --env
+-  UV_COMPILE_BYTECODE=1
+-  --env
+-  UV_OVERRIDE=/etc/uv-overrides.txt
+-  --env
+-  VLLM_ENABLE_CUDA_COMPATIBILITY=0
+-  --env
++  '--env'
++  'NV_CUDA_CUDART_VERSION=13.0.96-1'
++  '--env'
++  'CUDA_VERSION=13.0.3'
++  '--env'
++  'LD_LIBRARY_PATH=/usr/local/nvidia/lib64:/usr/local/cuda/lib64:/usr/local/cuda/lib64:/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/local/cuda/lib64'
++  '--env'
++  'NVIDIA_VISIBLE_DEVICES=all'
++  '--env'
++  'NVIDIA_DRIVER_CAPABILITIES=compute,utility'
++  '--env'
++  'DEBIAN_FRONTEND=noninteractive'
++  '--env'
++  'CUDA_HOME=/usr/local/cuda'
++  '--env'
++  'CRIU_CUDA_PLUGIN_DIR=/usr/local/lib/criu'
++  '--env'
++  'UV_HTTP_TIMEOUT=500'
++  '--env'
++  'UV_INDEX_STRATEGY=unsafe-best-match'
++  '--env'
++  'UV_LINK_MODE=copy'
++  '--env'
++  'UV_PYTHON_INSTALL_DIR=/opt/uv/python'
++  '--env'
++  'UV_CACHE_DIR=/opt/uv/cache'
++  '--env'
++  'UV_COMPILE_BYTECODE=1'
++  '--env'
++  'UV_OVERRIDE=/etc/uv-overrides.txt'
++  '--env'
++  'VLLM_ENABLE_CUDA_COMPATIBILITY=0'
++  '--env'
+   'TORCH_CUDA_ARCH_LIST=8.7 8.9 9.0 10.0+PTX 12.0 12.1'
+-  --env
+-  VLLM_USAGE_SOURCE=production-docker-image
+-  --env
+-  VLLM_BUILD_COMMIT=unknown
+-  --env
+-  VLLM_BUILD_PIPELINE=local
+-  --env
+-  VLLM_BUILD_URL=
+-  --env
+-  VLLM_IMAGE_TAG=local/vllm-openai:dev
+-  --label
+-  ai-infra.node=92
+-  --label
+-  ai-infra.plan=b300-92-93-1p1d-pure-pd
+-  --label
+-  ai-infra.role=master-92
+-  --label
+-  ai.vllm.build.commit=unknown
+-  --label
+-  ai.vllm.build.pipeline=local
+-  --label
+-  ai.vllm.build.url=
+-  --label
+-  ai.vllm.image.tag=local/vllm-openai:dev
+-  --label
++  '--env'
++  'VLLM_USAGE_SOURCE=production-docker-image'
++  '--env'
++  'VLLM_BUILD_COMMIT=unknown'
++  '--env'
++  'VLLM_BUILD_PIPELINE=local'
++  '--env'
++  'VLLM_BUILD_URL='
++  '--env'
++  'VLLM_IMAGE_TAG=local/vllm-openai:dev'
++  '--label'
++  'ai-infra.node=92'
++  '--label'
++  'ai-infra.plan=b300-92-93-1p1d-pure-pd'
++  '--label'
++  'ai-infra.role=master-92'
++  '--label'
++  'ai.vllm.build.commit=unknown'
++  '--label'
++  'ai.vllm.build.pipeline=local'
++  '--label'
++  'ai.vllm.build.url='
++  '--label'
++  'ai.vllm.image.tag=local/vllm-openai:dev'
++  '--label'
+   'maintainer=NVIDIA CORPORATION <cudatools@nvidia.com>'
+-  --label
+-  org.opencontainers.image.revision=unknown
+-  --label
+-  org.opencontainers.image.source=https://github.com/vllm-project/vllm
+-  --label
+-  org.opencontainers.image.url=
+-  --label
+-  org.opencontainers.image.version=local/vllm-openai:dev
+-  --user
+-  root
+-  --workdir
+-  /vllm-workspace
+-  --entrypoint
+-  mooncake_master
+-  sha256:5a259407d16d003765361f98e9178c83915dc615287f37d525efdb4012642f21
+-  --rpc_address=11.5.0.92
+-  --rpc_port=51561
+-  --metrics_host=127.0.0.1
+-  --metrics_port=20503
+-  --enable_http_metadata_server=true
+-  --http_metadata_server_host=11.5.0.92
+-  --http_metadata_server_port=19590
+-  --default_kv_lease_ttl=60000
+-  --eviction_high_watermark_ratio=0.95
+-  --eviction_ratio=0.10
+-  --enable_offload=true
+-  --offload_on_evict=true
+-  --offload_force_evict=false
+-  --promotion_on_hit=true
+-  --promotion_admission_threshold=2
+-  --allocation_strategy=free_ratio_first
++  '--label'
++  'org.opencontainers.image.revision=unknown'
++  '--label'
++  'org.opencontainers.image.source=https://github.com/vllm-project/vllm'
++  '--label'
++  'org.opencontainers.image.url='
++  '--label'
++  'org.opencontainers.image.version=local/vllm-openai:dev'
++  '--user'
++  'root'
++  '--workdir'
++  '/vllm-workspace'
++  '--entrypoint'
++  'mooncake_master'
++  'sha256:5a259407d16d003765361f98e9178c83915dc615287f37d525efdb4012642f21'
++  '--rpc_address=11.5.0.92'
++  '--rpc_port=52561'
++  '--metrics_host=127.0.0.1'
++  '--metrics_port=21503'
++  '--enable_http_metadata_server=true'
++  '--http_metadata_server_host=11.5.0.92'
++  '--http_metadata_server_port=20590'
++  '--default_kv_lease_ttl=60000'
++  '--eviction_high_watermark_ratio=0.95'
++  '--eviction_ratio=0.10'
++  '--enable_offload=true'
++  '--offload_on_evict=true'
++  '--offload_force_evict=false'
++  '--promotion_on_hit=true'
++  '--promotion_admission_threshold=2'
++  '--allocation_strategy=free_ratio_first'
+ )
+ 
+ case "${1:---dry-run}" in
+--- /dev/null
++++ experiment/dynamo.env
+@@ -0,0 +1,18 @@
++# Pinned DS reference control plane; isolated K3.1 namespace and etcd.
++DYN_NAMESPACE=kimi31-b300-1p1d-dyn-20261203
++DYN_DISCOVERY_BACKEND=etcd
++ETCD_ENDPOINTS=http://192.168.17.92:53379
++DYN_REQUEST_PLANE=tcp
++DYN_EVENT_PLANE=zmq
++DYN_LOG=warn
++DYN_ROUTER_TEMPERATURE=0
++DYN_TOKENIZER=fastokens
++DYN_TOKENIZER_CACHE=1
++DYN_TOKENIZER_CACHE_BYTES=8000000000
++DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS=3600
++DYN_TCP_CHANNEL_BUFFER=128
++DYN_TCP_REQUEST_TIMEOUT=60
++PYTHONHASHSEED=0
++HF_HUB_OFFLINE=1
++NO_PROXY=*
++no_proxy=*
+--- /dev/null
++++ experiment/etcd.sh
+@@ -0,0 +1,79 @@
++#!/usr/bin/env bash
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Generated by ops/generate_launch.py.
++set -euo pipefail
++directory=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
++
++command=(
++  'docker'
++  'run'
++  '-d'
++  '--name'
++  'kimi31-b300-1p1d-dyn-20261203-etcd'
++  '--pull'
++  'never'
++  '--platform'
++  'linux/amd64'
++  '--network'
++  'host'
++  '--ipc'
++  'private'
++  '--runtime'
++  'runc'
++  '--restart'
++  'unless-stopped'
++  '--cpuset-cpus'
++  '48-55,176-183'
++  '--cpuset-mems'
++  '0'
++  '--ulimit'
++  'nofile=1048576:1048576'
++  '--env'
++  'NVIDIA_VISIBLE_DEVICES=void'
++  '--log-driver'
++  'local'
++  '--log-opt'
++  'max-file=5'
++  '--log-opt'
++  'max-size=128m'
++  '--label'
++  'ai.infra.release=experiment-b300-1p1d-dynamo-20261203'
++  '--label'
++  'ai.infra.role=etcd'
++  '--mount'
++  'type=bind,src=/data2/bench/eng-xinhao/vllm-pd/kimi3.1/experiment-b300-1p1d-dynamo-20261203,dst=/launch,readonly'
++  '--mount'
++  'type=bind,src=/data2/bench/eng-xinhao/vllm-pd/kimi3.1/experiment-b300-1p1d-dynamo-20261203/state/etcd,dst=/etcd-data'
++  '--entrypoint'
++  '/launch/bin/etcd'
++  'sha256:a86b02fd42b62d1ebc1804f96e276b3b46999addba44b615ec083548cd7ee2d9'
++  '--name'
++  'k31-experiment'
++  '--data-dir'
++  '/etcd-data'
++  '--listen-client-urls'
++  'http://192.168.17.92:53379'
++  '--advertise-client-urls'
++  'http://192.168.17.92:53379'
++  '--listen-peer-urls'
++  'http://192.168.17.92:53380'
++  '--initial-advertise-peer-urls'
++  'http://192.168.17.92:53380'
++  '--initial-cluster'
++  'k31-experiment=http://192.168.17.92:53380'
++  '--initial-cluster-token'
++  'kimi31-b300-1p1d-dyn-20261203'
++  '--initial-cluster-state'
++  'new'
++)
++
++case "${1:---dry-run}" in
++  --dry-run) printf '%q ' "${command[@]}"; printf '\n' ;;
++  --check) exec python3 "$directory/launch.py" etcd --check ;;
++  --execute)
++    python3 "$directory/launch.py" etcd --prepare
++    exec "${command[@]}"
++    ;;
++  *) printf 'Usage %s [--dry-run|--check|--execute]\n' "$0" >&2; exit 2 ;;
++esac
+--- /dev/null
++++ experiment/engine-entrypoint.sh
+@@ -0,0 +1,11 @@
++#!/usr/bin/env bash
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Initialize the pinned cu135 image before Python or native gRPC starts.
++set -euo pipefail
++source /launch/engine-runtime-env.sh
++command -v vllm-rs >/dev/null
++uv venv --clear --system-site-packages /tmp/k31-dynamo-engine
++export VLLM_RS_PYTHON=/tmp/k31-dynamo-engine/bin/python
++"$VLLM_RS_PYTHON" /launch/patches/mooncake-handoff/install.py
++exec vllm-rs "$@"
+--- /dev/null
++++ experiment/engine-runtime-env.sh
+@@ -0,0 +1,22 @@
++#!/usr/bin/env bash
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Sourced by engine-entrypoint.sh and the optional image preflight.
++set -euo pipefail
++[[ "${VLLM_ENABLE_CUDA_COMPATIBILITY:-}" == 1 ]] || {
++  echo 'VLLM_ENABLE_CUDA_COMPATIBILITY must be 1 for this cu135 experiment' >&2
++  exit 1
++}
++[[ -e /usr/local/cuda/compat/libcuda.so.1 ]] || {
++  echo 'Image-provided CUDA compatibility library missing' >&2
++  exit 1
++}
++# This must precede the first Python process: our custom Docker entrypoint
++# bypasses the image's normal CUDA compatibility setup.
++export LD_LIBRARY_PATH="/usr/local/cuda/compat${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
++TRITON_PTXAS_BLACKWELL_PATH=$(python3 -c 'from importlib.util import find_spec; from pathlib import Path; print(Path(next(iter(find_spec("triton").submodule_search_locations))) / "backends/nvidia/bin/ptxas-blackwell")')
++export TRITON_PTXAS_BLACKWELL_PATH
++[[ -x "$TRITON_PTXAS_BLACKWELL_PATH" ]] || {
++  echo "Bundled Blackwell ptxas is not executable: $TRITON_PTXAS_BLACKWELL_PATH" >&2
++  exit 1
++}
+--- /dev/null
++++ experiment/dynamo-entrypoint.sh
+@@ -0,0 +1,12 @@
++#!/usr/bin/env bash
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Runs only inside a NEW experiment frontend/sidecar container.
++# No vLLM extra, dependency resolution, source patch, or base-image rebuild.
++set -euo pipefail
++uv venv --clear --system-site-packages /tmp/dynamo-venv
++# The base image's UV_OVERRIDE adds NCCL constraints without wheel hashes.
++# This no-deps install contains only the two independently hashed Dynamo wheels.
++env -u UV_OVERRIDE uv pip install --python /tmp/dynamo-venv/bin/python \
++  --no-deps --no-index --require-hashes -r /launch/dynamo-requirements-offline.txt
++exec /tmp/dynamo-venv/bin/python "$@"
+--- /dev/null
++++ experiment/sidecar-prefill-92.sh
+@@ -0,0 +1,84 @@
++#!/usr/bin/env bash
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Generated by ops/generate_launch.py.
++set -euo pipefail
++directory=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
++
++command=(
++  'docker'
++  'run'
++  '-d'
++  '--name'
++  'kimi31-b300-1p1d-dyn-20261203-sidecar-prefill-92'
++  '--pull'
++  'never'
++  '--platform'
++  'linux/amd64'
++  '--network'
++  'host'
++  '--ipc'
++  'private'
++  '--runtime'
++  'runc'
++  '--restart'
++  'unless-stopped'
++  '--cpuset-cpus'
++  '48-55,176-183'
++  '--cpuset-mems'
++  '0'
++  '--ulimit'
++  'nofile=1048576:1048576'
++  '--env'
++  'NVIDIA_VISIBLE_DEVICES=void'
++  '--log-driver'
++  'local'
++  '--log-opt'
++  'max-file=5'
++  '--log-opt'
++  'max-size=128m'
++  '--label'
++  'ai.infra.release=experiment-b300-1p1d-dynamo-20261203'
++  '--label'
++  'ai.infra.role=sidecar-prefill-92'
++  '--mount'
++  'type=bind,src=/data2/bench/eng-xinhao/vllm-pd/kimi3.1/experiment-b300-1p1d-dynamo-20261203,dst=/launch,readonly'
++  '--env-file'
++  '/data2/bench/eng-xinhao/vllm-pd/kimi3.1/experiment-b300-1p1d-dynamo-20261203/dynamo.env'
++  '--env'
++  'DYN_SYSTEM_PORT=29580'
++  '--mount'
++  'type=bind,src=/data/models/Kimi-K3.1-Pro,dst=/model,readonly'
++  '--workdir'
++  '/launch'
++  '--entrypoint'
++  '/bin/bash'
++  'sha256:a86b02fd42b62d1ebc1804f96e276b3b46999addba44b615ec083548cd7ee2d9'
++  '/launch/dynamo-entrypoint.sh'
++  '-m'
++  'dynamo.vllm.sidecar'
++  '--grpc-endpoint'
++  '127.0.0.1:40580'
++  '--grpc-startup-deadline-secs'
++  '9000'
++  '--namespace'
++  'kimi31-b300-1p1d-dyn-20261203'
++  '--disaggregation-mode'
++  'prefill'
++  '--dyn-tool-call-parser'
++  'kimi_k3'
++  '--dyn-reasoning-parser'
++  'kimi_k3'
++  '--component'
++  'prefill'
++)
++
++case "${1:---dry-run}" in
++  --dry-run) printf '%q ' "${command[@]}"; printf '\n' ;;
++  --check) exec python3 "$directory/launch.py" sidecar-prefill-92 --check ;;
++  --execute)
++    python3 "$directory/launch.py" sidecar-prefill-92 --prepare
++    exec "${command[@]}"
++    ;;
++  *) printf 'Usage %s [--dry-run|--check|--execute]\n' "$0" >&2; exit 2 ;;
++esac
+--- /dev/null
++++ experiment/sidecar-decode-93.sh
+@@ -0,0 +1,82 @@
++#!/usr/bin/env bash
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Generated by ops/generate_launch.py.
++set -euo pipefail
++directory=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
++
++command=(
++  'docker'
++  'run'
++  '-d'
++  '--name'
++  'kimi31-b300-1p1d-dyn-20261203-sidecar-decode-93'
++  '--pull'
++  'never'
++  '--platform'
++  'linux/amd64'
++  '--network'
++  'host'
++  '--ipc'
++  'private'
++  '--runtime'
++  'runc'
++  '--restart'
++  'unless-stopped'
++  '--cpuset-cpus'
++  '48-55,176-183'
++  '--cpuset-mems'
++  '0'
++  '--ulimit'
++  'nofile=1048576:1048576'
++  '--env'
++  'NVIDIA_VISIBLE_DEVICES=void'
++  '--log-driver'
++  'local'
++  '--log-opt'
++  'max-file=5'
++  '--log-opt'
++  'max-size=128m'
++  '--label'
++  'ai.infra.release=experiment-b300-1p1d-dynamo-20261203'
++  '--label'
++  'ai.infra.role=sidecar-decode-93'
++  '--mount'
++  'type=bind,src=/data2/bench/eng-xinhao/vllm-pd/kimi3.1/experiment-b300-1p1d-dynamo-20261203,dst=/launch,readonly'
++  '--env-file'
++  '/data2/bench/eng-xinhao/vllm-pd/kimi3.1/experiment-b300-1p1d-dynamo-20261203/dynamo.env'
++  '--env'
++  'DYN_SYSTEM_PORT=29581'
++  '--mount'
++  'type=bind,src=/data/models/Kimi-K3.1-Pro,dst=/model,readonly'
++  '--workdir'
++  '/launch'
++  '--entrypoint'
++  '/bin/bash'
++  'sha256:a86b02fd42b62d1ebc1804f96e276b3b46999addba44b615ec083548cd7ee2d9'
++  '/launch/dynamo-entrypoint.sh'
++  '-m'
++  'dynamo.vllm.sidecar'
++  '--grpc-endpoint'
++  '127.0.0.1:40581'
++  '--grpc-startup-deadline-secs'
++  '9000'
++  '--namespace'
++  'kimi31-b300-1p1d-dyn-20261203'
++  '--disaggregation-mode'
++  'decode'
++  '--dyn-tool-call-parser'
++  'kimi_k3'
++  '--dyn-reasoning-parser'
++  'kimi_k3'
++)
++
++case "${1:---dry-run}" in
++  --dry-run) printf '%q ' "${command[@]}"; printf '\n' ;;
++  --check) exec python3 "$directory/launch.py" sidecar-decode-93 --check ;;
++  --execute)
++    python3 "$directory/launch.py" sidecar-decode-93 --prepare
++    exec "${command[@]}"
++    ;;
++  *) printf 'Usage %s [--dry-run|--check|--execute]\n' "$0" >&2; exit 2 ;;
++esac

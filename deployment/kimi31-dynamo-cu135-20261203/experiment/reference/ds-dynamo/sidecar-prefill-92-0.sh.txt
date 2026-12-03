@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $# -eq 0 ]] || { echo "This fixed command accepts no arguments" >&2; exit 2; }
+source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/dynamo-common.sh"
+launch_dynamo dsv41-b300-92-93-4p2-1d8-dyn-20261202-sidecar-prefill-92-0 "$EXPERIMENT_VLLM_IMAGE_ID" "$EXPERIMENT_VLLM_IMAGE_ID" 11.14.0.92 /data2/models/DeepSeek-V4.1-Flash-1017 29010 \
+  -m dynamo.vllm.sidecar \
+  --grpc-endpoint 127.0.0.1:38010 \
+  --grpc-startup-deadline-secs 9000 \
+  --namespace dsv41-b300-92-93-4p2-1d8-dyn-20261202 \
+  --disaggregation-mode prefill --component prefill \
+  --dyn-tool-call-parser deepseek_v41 \
+  --dyn-reasoning-parser deepseek_v41

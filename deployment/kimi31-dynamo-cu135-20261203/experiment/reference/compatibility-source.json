@@ -1,0 +1,21 @@
+{
+  "scope": "Local exact-commit source inspection and bundled wheel strings; no runtime imports or GPU execution",
+  "vllm_commit": "062c9fa9c04d3d9aed13571ddd62a1f113c8f6e4",
+  "vllm_sources": {
+    "native_grpc": "rust/src/cmd/src/cli.rs:1438",
+    "kimi_renderer_cli": "rust/src/cmd/src/cli/tests.rs:2125",
+    "nixl_push": "vllm/distributed/kv_transfer/kv_connector/v1/nixl/push_worker.py",
+    "nixl_dcp_ssm": "vllm/distributed/kv_transfer/kv_connector/v1/nixl/tp_mapping.py",
+    "nixl_head_sharded_draft": "vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py"
+  },
+  "dynamo_wheel": "ai_dynamo_runtime-1.6.0.dev20261010-cp310-abi3-manylinux_2_28_x86_64.whl",
+  "dynamo_wheel_sha256": "776edbd21a5855ef8f863a2b862ea4d423ff1843013412c4eac60aa78570b5fb",
+  "observed_binary_source_paths": [
+    "dynamo-renderer-6.0.0/src/kimi_k3.rs",
+    "dynamo-parsers-v2-0.7.17/src/unified/kimi_k3.rs",
+    "dynamo-parsers-9.2.7/src/tool_calling/xtml/kimi_k3_parser.rs"
+  ],
+  "runtime_acceptance": "pending",
+  "superseded": true,
+  "note": "Historical inspection of the earlier production image; superseded for active PD transport by validation/mooncake-handoff.json."
+}

@@ -1,0 +1,30 @@
+{
+  "status": "passed",
+  "scope": "Local CPU source CLI and empty-layout connector scheduler handoff with TP8/DCP8; no model runner, image, GPU or data-plane execution",
+  "source_revision": "1b7ddf0ef7cf16fe6fd4e6adc7c2a7f596518e84",
+  "overlay_sha256": "378cd3611004465d1bc8b8005e715056e76df68831a4baf363970bb0d72fb954",
+  "rows": [
+    {
+      "node": "92",
+      "engine_args": "passed",
+      "scheduler": {
+        "role": "kv_producer",
+        "tp": 8,
+        "dcp": 8,
+        "constructor": "passed",
+        "request_handoff": "passed"
+      }
+    },
+    {
+      "node": "93",
+      "engine_args": "passed",
+      "scheduler": {
+        "role": "kv_consumer",
+        "tp": 8,
+        "dcp": 8,
+        "constructor": "passed"
+      }
+    }
+  ],
+  "overlay_installer": "base install, repeat verification and mismatched-source rejection passed"
+}

@@ -1,0 +1,388 @@
+{
+  "release": "b300-57-92-90-93-2p2d-k31mc-pd-new",
+  "container_deployment_dir": "/data2/bench/eng-xinhao/vllm-pd/kimi3.1/b300-57-92-90-93-2p2d-k31mc-pd-new",
+  "restart_policy": "unless-stopped",
+  "router_node": "92",
+  "network_defaults": {
+    "interface": "enp232s0f0np0",
+    "rdma": {
+      "14": "mlx5_0",
+      "12": "mlx5_6",
+      "16": "mlx5_8",
+      "10": "mlx5_10",
+      "1": "mlx5_12",
+      "7": "mlx5_14",
+      "3": "mlx5_18",
+      "5": "mlx5_20"
+    }
+  },
+  "nodes": {
+    "57": {
+      "role": "prefill",
+      "model_root": "/data1/models",
+      "interface": "enp115s0f0np0",
+      "rdma": {
+        "14": "mlx5_21",
+        "12": "mlx5_17",
+        "16": "mlx5_23",
+        "10": "mlx5_11",
+        "1": "mlx5_0",
+        "7": "mlx5_8",
+        "3": "mlx5_2",
+        "5": "mlx5_6"
+      },
+      "model_image_id": "sha256:34a0636ef1a524165e9de0224ca2136823c24d4aa99b81135fdec9df238057a5",
+      "owner_image": "sha256:b78c2b64f02d32c7150f70b4c897524a7ccc365f975b969bc03c0c710259726f",
+      "disk_reserve_gib": 128,
+      "owners": {
+        "0": {
+          "numa": 0,
+          "cpus": "24-31,152-159",
+          "rails": [
+            1,
+            3
+          ],
+          "disk": "/data1",
+          "l2_gib": 544,
+          "l3_gib": 224,
+          "storage_root": "/data1/bench/eng-xinhao/b300-57-92-90-93-2p2d-k31mc-pd-new/owner-57-0"
+        },
+        "1": {
+          "numa": 1,
+          "cpus": "56-63,184-191",
+          "rails": [
+            7,
+            5
+          ],
+          "disk": "/data2",
+          "l2_gib": 544,
+          "l3_gib": 592,
+          "storage_root": "/data2/bench/eng-xinhao/b300-57-92-90-93-2p2d-k31mc-pd-new/owner-57-1"
+        },
+        "3": {
+          "numa": 3,
+          "cpus": "120-127,248-255",
+          "rails": [
+            14,
+            16
+          ],
+          "disk": "/data1",
+          "l2_gib": 544,
+          "l3_gib": 224,
+          "storage_root": "/data1/bench/eng-xinhao/b300-57-92-90-93-2p2d-k31mc-pd-new/owner-57-3"
+        },
+        "4": {
+          "numa": 2,
+          "cpus": "88-95,216-223",
+          "rails": [
+            12,
+            10
+          ],
+          "disk": "/data3",
+          "disk_uuid": "fed3b36c-163e-4a20-87ba-8bf004d68456",
+          "disk_serial": "PHCP545102FW7P6CGN",
+          "l2_gib": 16,
+          "l3_gib": 6912,
+          "storage_root": "/data3/bench/eng-xinhao/b300-57-92-90-93-2p2d-k31mc-pd-new/owner-57-4"
+        },
+        "5": {
+          "numa": 2,
+          "cpus": "80-87,208-215",
+          "rails": [
+            10,
+            12
+          ],
+          "disk": "/data4",
+          "disk_uuid": "ba4d5e03-6726-4071-81cb-9d204b3b7ee1",
+          "disk_serial": "PHCP545200GZ7P6CGN",
+          "l2_gib": 16,
+          "l3_gib": 6912,
+          "storage_root": "/data4/bench/eng-xinhao/b300-57-92-90-93-2p2d-k31mc-pd-new/owner-57-5"
+        }
+      },
+      "runtime_dir": "/data2/bench/eng-xinhao/vllm-pd/kimi3.1/b300-57-92-90-93-2p2d-k31mc-pd-new/runtime/prefill-57",
+      "model_container": "kimi31-r7-capacity-prefill-57"
+    },
+    "92": {
+      "role": "prefill",
+      "owner_image": "sha256:a2071779007d3e9d17c59afc4555eb0afa471f437858cd849026122e81add9fa",
+      "disk_reserve_gib": 192,
+      "owners": {
+        "0": {
+          "numa": 0,
+          "cpus": "32-39,160-167",
+          "rails": [
+            14,
+            12
+          ],
+          "disk": "/data",
+          "l2_gib": 496,
+          "l3_gib": 1568,
+          "name": "kimi31-1p1d-pure-pd-owner-92-0",
+          "storage_root": "/data/bench/eng-xinhao/b300-92-93-1p1d-pure-pd/owner-0"
+        },
+        "1": {
+          "numa": 0,
+          "cpus": "40-47,168-175",
+          "rails": [
+            16,
+            10
+          ],
+          "disk": "/data2",
+          "l2_gib": 496,
+          "l3_gib": 2560,
+          "name": "kimi31-1p1d-pure-pd-owner-92-1",
+          "storage_root": "/data2/bench/eng-xinhao/b300-92-93-1p1d-pure-pd/owner-1"
+        },
+        "2": {
+          "numa": 1,
+          "cpus": "96-103,224-231",
+          "rails": [
+            1,
+            7
+          ],
+          "disk": "/data3",
+          "l2_gib": 560,
+          "l3_gib": 2984,
+          "name": "kimi31-1p1d-pure-pd-owner-92-2",
+          "storage_root": "/data3/bench/eng-xinhao/b300-92-93-1p1d-pure-pd/owner-2"
+        },
+        "3": {
+          "numa": 1,
+          "cpus": "104-111,232-239",
+          "rails": [
+            3,
+            5
+          ],
+          "disk": "/data4",
+          "l2_gib": 560,
+          "l3_gib": 3376,
+          "name": "kimi31-1p1d-pure-pd-owner-92-3",
+          "storage_root": "/data4/bench/eng-xinhao/b300-92-93-1p1d-pure-pd/owner-3"
+        },
+        "4": {
+          "numa": 0,
+          "cpus": "56-63,184-191",
+          "rails": [
+            12,
+            10
+          ],
+          "disk": "/data5",
+          "disk_uuid": "f4c40002-f057-4cba-9a87-7cbfe7db0b09",
+          "disk_serial": "PHCP545200GB7P6CGN",
+          "l2_gib": 16,
+          "l3_gib": 6912,
+          "storage_root": "/data5/bench/eng-xinhao/b300-57-92-90-93-2p2d-k31mc-pd-new/owner-92-4"
+        },
+        "5": {
+          "numa": 0,
+          "cpus": "24-31,152-159",
+          "rails": [
+            10,
+            12
+          ],
+          "disk": "/data6",
+          "disk_uuid": "339d5877-4f66-4134-8d50-c9a62d0236af",
+          "disk_serial": "PHCP545200KA7P6CGN",
+          "l2_gib": 16,
+          "l3_gib": 6912,
+          "storage_root": "/data6/bench/eng-xinhao/b300-57-92-90-93-2p2d-k31mc-pd-new/owner-92-5"
+        }
+      },
+      "runtime_dir": "/data2/bench/eng-xinhao/vllm-pd/kimi3.1/b300-92-93-1p1d-k31mc-pd-new/runtime/prefill-92",
+      "model_image_id": "sha256:0d889d03cf86a4ea9115ebac08cfce50ddd78788076f4cb1de61c169aa2b3c5d",
+      "model_container": "kimi31-r7-capacity-prefill-92"
+    },
+    "90": {
+      "role": "decode",
+      "owner_image": "sha256:7499b963a8ad69f2c20c5127b3a338bdd7297c7c0517be0f70e35f7d58140784",
+      "disk_reserve_gib": 192,
+      "owners": {
+        "0": {
+          "numa": 0,
+          "cpus": "32-39,160-167",
+          "rails": [
+            14,
+            12
+          ],
+          "disk": "/data",
+          "l2_gib": 576,
+          "l3_gib": 1920,
+          "storage_root": "/data/bench/eng-xinhao/b300-57-92-90-93-2p2d-k31mc-pd-new/owner-90-0"
+        },
+        "1": {
+          "numa": 0,
+          "cpus": "40-47,168-175",
+          "rails": [
+            16,
+            10
+          ],
+          "disk": "/data2",
+          "l2_gib": 576,
+          "l3_gib": 2504,
+          "storage_root": "/data2/bench/eng-xinhao/b300-57-92-90-93-2p2d-k31mc-pd-new/owner-90-1"
+        },
+        "2": {
+          "numa": 1,
+          "cpus": "96-103,224-231",
+          "rails": [
+            1,
+            7
+          ],
+          "disk": "/data3",
+          "l2_gib": 576,
+          "l3_gib": 3376,
+          "storage_root": "/data3/bench/eng-xinhao/b300-57-92-90-93-2p2d-k31mc-pd-new/owner-90-2"
+        },
+        "3": {
+          "numa": 1,
+          "cpus": "104-111,232-239",
+          "rails": [
+            3,
+            5
+          ],
+          "disk": "/data4",
+          "l2_gib": 576,
+          "l3_gib": 3376,
+          "storage_root": "/data4/bench/eng-xinhao/b300-57-92-90-93-2p2d-k31mc-pd-new/owner-90-3"
+        },
+        "4": {
+          "numa": 0,
+          "cpus": "56-63,184-191",
+          "rails": [
+            12,
+            10
+          ],
+          "disk": "/data5",
+          "disk_uuid": "b0a7d939-7038-4949-88d9-65ea6f7eef38",
+          "disk_serial": "PHCP545201MM7P6CGN",
+          "l2_gib": 16,
+          "l3_gib": 6912,
+          "storage_root": "/data5/bench/eng-xinhao/b300-57-92-90-93-2p2d-k31mc-pd-new/owner-90-4"
+        },
+        "5": {
+          "numa": 0,
+          "cpus": "24-31,152-159",
+          "rails": [
+            10,
+            12
+          ],
+          "disk": "/data6",
+          "disk_uuid": "3bb839f2-0902-4301-9d36-482a90e94535",
+          "disk_serial": "PHCP545103R97P6CGN",
+          "l2_gib": 16,
+          "l3_gib": 6912,
+          "storage_root": "/data6/bench/eng-xinhao/b300-57-92-90-93-2p2d-k31mc-pd-new/owner-90-5"
+        }
+      },
+      "runtime_dir": "/data2/bench/eng-xinhao/vllm-pd/kimi3.1/b300-57-92-90-93-2p2d-k31mc-pd-new/runtime/decode-90",
+      "model_image_id": "sha256:c5bef7a94909d376741d2ca2fc001a4bc16ad3d42a56a64b2742c243aee6f3bf",
+      "model_container": "kimi31-r7-capacity-decode-90"
+    },
+    "93": {
+      "role": "decode",
+      "owner_image": "sha256:27ed3f34dbe3f231482eff23b1cdc6e4e2b624bfa4b10d1c5205194d8dd589b1",
+      "disk_reserve_gib": 192,
+      "owners": {
+        "0": {
+          "numa": 0,
+          "cpus": "32-39,160-167",
+          "rails": [
+            14,
+            12
+          ],
+          "disk": "/data",
+          "l2_gib": 448,
+          "l3_gib": 1920,
+          "name": "kimi31-1p1d-pure-pd-owner-93-0",
+          "storage_root": "/data/bench/eng-xinhao/b300-92-93-1p1d-pure-pd/owner-0"
+        },
+        "1": {
+          "numa": 0,
+          "cpus": "40-47,168-175",
+          "rails": [
+            16,
+            10
+          ],
+          "disk": "/data2",
+          "l2_gib": 448,
+          "l3_gib": 2352,
+          "name": "kimi31-1p1d-pure-pd-owner-93-1",
+          "storage_root": "/data2/bench/eng-xinhao/b300-92-93-1p1d-pure-pd/owner-1"
+        },
+        "2": {
+          "numa": 1,
+          "cpus": "96-103,224-231",
+          "rails": [
+            1,
+            7
+          ],
+          "disk": "/data3",
+          "l2_gib": 432,
+          "l3_gib": 3376,
+          "name": "kimi31-1p1d-pure-pd-owner-93-2",
+          "storage_root": "/data3/bench/eng-xinhao/b300-92-93-1p1d-pure-pd/owner-2"
+        },
+        "3": {
+          "numa": 1,
+          "cpus": "104-111,232-239",
+          "rails": [
+            3,
+            5
+          ],
+          "disk": "/data4",
+          "l2_gib": 432,
+          "l3_gib": 3376,
+          "name": "kimi31-1p1d-pure-pd-owner-93-3",
+          "storage_root": "/data4/bench/eng-xinhao/b300-92-93-1p1d-pure-pd/owner-3"
+        },
+        "4": {
+          "numa": 0,
+          "cpus": "56-63,184-191",
+          "rails": [
+            12,
+            10
+          ],
+          "disk": "/data5",
+          "disk_uuid": "fa3a7b9d-d5dc-4f64-a4a5-19810e51a286",
+          "disk_serial": "PHCP545202657P6CGN",
+          "l2_gib": 16,
+          "l3_gib": 6912,
+          "storage_root": "/data5/bench/eng-xinhao/b300-57-92-90-93-2p2d-k31mc-pd-new/owner-93-4"
+        },
+        "5": {
+          "numa": 0,
+          "cpus": "24-31,152-159",
+          "rails": [
+            10,
+            12
+          ],
+          "disk": "/data6",
+          "disk_uuid": "c5f7a06d-1a53-48bd-9310-d17ea5d72b56",
+          "disk_serial": "PHCP545200HY7P6CGN",
+          "l2_gib": 16,
+          "l3_gib": 6912,
+          "storage_root": "/data6/bench/eng-xinhao/b300-57-92-90-93-2p2d-k31mc-pd-new/owner-93-5"
+        }
+      },
+      "runtime_dir": "/data2/bench/eng-xinhao/vllm-pd/kimi3.1/b300-92-93-1p1d-k31mc-pd-new/runtime/decode-93",
+      "model_image_id": "sha256:b709a7f326d35892bba01c3090c4fff07cab21b51b5bbcc6b598ca97f7263bc5",
+      "model_container": "kimi31-r7-capacity-decode-93"
+    }
+  },
+  "models": {
+    "target": "Kimi-K3.1-Pro",
+    "draft": "Kimi-K3.1-Pro-DSpark/e4e6e6261e9f8b6d5f249f9627eb6b109d762d5f",
+    "target_config_sha256": "d95037631e3f23bf527a9f476f25209b231b46853a84877b9c56d5672b8d1202",
+    "draft_config_sha256": "9f1317c5767d909b7a558a28e67b0ae418e512925eb26ca9c615217283bbb9c0",
+    "target_index_sha256": "6500b553254ae3955e19bbf93d8cf3eee17101df4430493b33ce44d8ea1e2925",
+    "target_weights_bytes": 1561293160568,
+    "draft_weights_bytes": 4959959810
+  },
+  "store": {
+    "cache_prefix": "kimi31-k31mc-2p2d-shared-4347fbb2e-gqa-e4e6e626-20261120",
+    "master": "11.5.0.92:51561",
+    "metrics": "http://127.0.0.1:20503/metrics"
+  },
+  "install_dir": "/data2/bench/eng-xinhao/vllm-pd/kimi3.1/releases/20261125-r7-capacity-p16k-l3x8/production-b300-2p2d-20261120"
+}

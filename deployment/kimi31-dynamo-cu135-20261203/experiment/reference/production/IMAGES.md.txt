@@ -1,0 +1,58 @@
+# 运行镜像与离线部署
+
+当前完整部署为 P57/P92、D90/D93。各角色在原生产镜像上覆盖相同的 4 个 Python 文件，保留 CUDA、依赖、模型启动参数和既有接口适配，不重新编译 GPU 扩展。各节点的基础镜像 ID 不同，因此分别保留对应的增量镜像；如需复制到同平台的新节点，可直接导出并导入已验收的完整镜像，无需重新构建。
+
+| 角色 | 部署范围 | 固定镜像 ID |
+|---|---|---|
+| prefill-57 | 当前生产 | `sha256:34a0636ef1a524165e9de0224ca2136823c24d4aa99b81135fdec9df238057a5` |
+| prefill-92 | 当前生产 | `sha256:0d889d03cf86a4ea9115ebac08cfce50ddd78788076f4cb1de61c169aa2b3c5d` |
+| decode-90 | 当前生产 | `sha256:c5bef7a94909d376741d2ca2fc001a4bc16ad3d42a56a64b2742c243aee6f3bf` |
+| decode-93 | 当前生产 | `sha256:b709a7f326d35892bba01c3090c4fff07cab21b51b5bbcc6b598ca97f7263bc5` |
+
+P92/D93 直接复用已经核验的生产候选镜像，其 24 个运行时文件摘要与本包清单一致。P57/D90 的本地标签分别为 `local/k31-production:r9-dcp-062c9fa9c-p57`、`local/k31-production:r9-dcp-062c9fa9c-d90`；四节点启动脚本均固定镜像 ID。P92/D93 保留历史构建标签，版本核验以本包的镜像 ID 和运行时文件摘要为准。
+
+## Router 与 Store
+
+Router 与 Store 镜像沿用生产配置。当前四节点的 23 个 Store owners 均接入生产，Master 及 Router 在 92。
+
+| 节点 | 角色 | 预置引用 | 镜像 ID |
+|---|---|---|---|
+| 92 | router-pd | `local/k31-production:r8-router-61327e9` | `sha256:c9e1e1fa5c0add7fbec4428f12af6db1d5335ea5a7e67a1486b3b6a1ff66a662` |
+| 92 | Master | 按右列 ID | `sha256:5a259407d16d003765361f98e9178c83915dc615287f37d525efdb4012642f21` |
+| 57 | Store owner | 按右列 ID | `sha256:b78c2b64f02d32c7150f70b4c897524a7ccc365f975b969bc03c0c710259726f` |
+| 92 | Store owner | 按右列 ID | `sha256:a2071779007d3e9d17c59afc4555eb0afa471f437858cd849026122e81add9fa` |
+| 90 | Store owner | 按右列 ID | `sha256:7499b963a8ad69f2c20c5127b3a338bdd7297c7c0517be0f70e35f7d58140784` |
+| 93 | Store owner | 按右列 ID | `sha256:27ed3f34dbe3f231482eff23b1cdc6e4e2b624bfa4b10d1c5205194d8dd589b1` |
+
+## 复制完整镜像
+
+在镜像源节点导出，经运维网络传到同平台目标节点后导入。以 P57 镜像为例：
+
+```bash
+sudo docker save -o /tmp/k31-r9-p57.tar local/k31-production:r9-dcp-062c9fa9c-p57
+# 将归档传到目标节点后执行
+sudo docker load -i /tmp/k31-r9-p57.tar
+sudo docker image inspect --format '{{.Id}}' local/k31-production:r9-dcp-062c9fa9c-p57
+```
+
+读回 ID 必须与表中一致，导入不会重新编译。当前四节点均已预置，不需要再做这一步。
+
+## 源码与增量重建
+
+生产分支 `deploy/b300-kimi31-production` 提交为 `062c9fa9c04d3d9aed13571ddd62a1f113c8f6e4`，直接基于 `13429a16cab5ac1ef145bbf1a4e90349d0d21c9e`，包含既有 Responses developer 适配。源码已推送仓库。运行时差异见 [代码补丁](images/vllm/source-062c9fa9c.patch)，构建基镜像和 24 个文件校验摘要见 [引擎清单](images/vllm/manifest.json)。其中 20 个前端文件与原生产一致，4 个文件调整临时缓冲区的分配宽度。
+
+已有已验收完整镜像时，优先直接导入。只有需要从旧生产镜像重新生成时，使用以下离线增量构建命令（P57 示例）：
+
+```bash
+mkdir -p /tmp/k31-r9-build
+tar -xzf images/vllm/build-context-062c9fa9c.tgz -C /tmp/k31-r9-build
+DOCKER_BUILDKIT=0 docker build --network=none --pull=false \
+  --build-arg BASE_IMAGE=sha256:9a7fc2fb159eeccab77c70f743f21fa75d87826205b90d729d015abf210c4393 \
+  -t local/k31-r9-rebuild:prefill57 /tmp/k31-r9-build
+```
+
+其他角色使用清单中各自的基础镜像。构建安装器核对修改前后的文件摘要；独立重建可能因 Docker 元数据产生不同 image ID。上线以已验收的固定镜像为准。Router 源码、二进制和 Dockerfile 继续使用 [Router 清单](images/router/manifest.json) 中的 `61327e977a`。
+
+## 模型挂载
+
+57 从 `/data1/models` 读取模型，90、92、93 从 `/data/models` 读取。主模型为 `Kimi-K3.1-Pro`，draft 为 `Kimi-K3.1-Pro-DSpark/e4e6e6261e9f8b6d5f249f9627eb6b109d762d5f`。配置摘要、预期字节数及挂载见 [topology.json](topology.json)。
