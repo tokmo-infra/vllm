@@ -1,0 +1,28 @@
+{
+  "selected_date": "2026-12-03",
+  "timezone": "Asia/Shanghai",
+  "image_ref": "vllm/vllm-openai:cu135-nightly-1b7ddf0ef7cf16fe6fd4e6adc7c2a7f596518e84@sha256:12e5e121e7f8a2cc036001c2d651328b8c49c64db3458f1ee05dd6c151cbfc58",
+  "manifest_digest": "sha256:12e5e121e7f8a2cc036001c2d651328b8c49c64db3458f1ee05dd6c151cbfc58",
+  "image_id": "sha256:a86b02fd42b62d1ebc1804f96e276b3b46999addba44b615ec083548cd7ee2d9",
+  "source_revision": "1b7ddf0ef7cf16fe6fd4e6adc7c2a7f596518e84",
+  "platform": "linux/amd64",
+  "tag_last_updated_utc": "2026-12-02T07:23:08.302854Z",
+  "cuda": "13.5.0",
+  "python_build_version": "3.14",
+  "torch_build_pin": "2.16.0.dev20261116+cu135",
+  "nixl_build_pin": "1.5.2",
+  "mooncake_build_pin": "0.3.14",
+  "selection": "Latest published generic cu135 nightly at inspection; same pinned image as DS experiment.",
+  "rejected_candidate": {
+    "tag": "kimi-k31-x86_64-cu135-1ef4684",
+    "revision": "1ef46849415314895491719962caac88166f08e4",
+    "reason": "Published more recently, but built from the Kimi PP-hybrid branch (build metadata), Python 3.12, older cu134 Torch nightly pins and source-built Triton; not the generic nightly/DS dependency baseline."
+  },
+  "evidence_directory": "reference/image-selection-20261203",
+  "runtime_packages_verified": false,
+  "gpu_validation": "not_run",
+  "patch_policy": "none; official image with default MooncakeStore retention",
+  "build_status": "official_image_no_custom_build",
+  "repository": "https://github.com/tokmo-infra/vllm",
+  "branch": "experiment/b300-kimi31-dynamo-cu135-20261203"
+}
