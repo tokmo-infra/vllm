@@ -1,0 +1,8 @@
+--- a/d-worker.py
++++ b/d-worker.py
+@@ -1765,0 +1766 @@
++        short_l3 = os.environ.get("QWEN38_DRAFT_SHORT_STORE_L3") == "1"
+@@ -1767 +1768,2 @@
+-            store_config.enable_offload or store_config.mode != "standalone-store"
++            store_config.mode != "standalone-store"
++            or (store_config.enable_offload and (self._draft_store_suffix or not short_l3))

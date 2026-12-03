@@ -86,7 +86,10 @@ verify shapes for the actual configured width and CAP48 workspace. Do not
 report auto as an N24-only or previously measured run. Only main MoEs are
 selected; draft/shared experts and stock fallback stay unchanged.
 Do not pass prefill PYTHONPATH or bind-mount old per-file D overrides into
-CAP48; that would bypass the role root. For MTP3 the verify width is 4. See the deployment guide for other K.
+CAP48; that would bypass the role root. The
+[4P+8D short-store/L3 profile](../../../docs/deployment/qwen38-4p8d-c170.md)
+mounts its separately verified Store worker into the CAP48 role root. For MTP3
+the verify width is 4. See the deployment guide for other K.
 
 - CAP48 requires a compatible local SM120 DEP group. ABI3 checks rank/device
   identity, local host and CUDA peer capabilities and validates actual IPC

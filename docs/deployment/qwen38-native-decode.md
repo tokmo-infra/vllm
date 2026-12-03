@@ -1,5 +1,8 @@
 # Qwen3.8 Flash NVFP4：短页与 Decode MoE 部署
 
+两实例 DEP2（共 4 卡 P）与单实例 DEP8（8 卡 D）的保留部署，见
+[4P+8D DFlash2 / L3 复现](qwen38-4p8d-c170.md)。
+
 同一镜像提供 P、原版 D 和优化 D 三条路径。主模型 KV 使用 NVFP4。DFlash2 的 FP8 草稿使用短滑窗页；MTP3 使用内置草稿头。切换草稿方法时，给 P、D 设置新的共享 Store 命名空间。
 
 ## 构建和启动

@@ -1,0 +1,33 @@
+--- a/p-scheduler.py
++++ b/p-scheduler.py
+@@ -765,16 +765,2 @@
+-        # `long_prefill_token_threshold` exists to stop a long prefill from
+-        # starving other requests of the token budget. When it is the only
+-        # request there is nobody to starve, so let it use the whole budget.
+-        num_running, num_waiting = self.get_request_counts()
+-        num_eligible_reqs = num_running + num_waiting
+-        long_prefill_token_threshold = (
+-            self.scheduler_config.long_prefill_token_threshold
+-            if num_eligible_reqs > 1
+-            else 0
+-        )
+-        if long_prefill_token_threshold > 0 and self.adaptive_long_prefill_threshold:
+-            # Floor the cap at a fair share of the input budget so it never
+-            # cuts a request below max_num_batched_tokens / num requests.
+-            long_prefill_token_threshold = max(
+-                long_prefill_token_threshold, input_budget // num_eligible_reqs
+-            )
++        # Keep the configured per-request cap even on a lone P request.
++        long_prefill_token_threshold = self.scheduler_config.long_prefill_token_threshold
+@@ -1650,0 +1637,11 @@
++        if (
++            total_num_scheduled_tokens == long_prefill_token_threshold
++            and len(num_scheduled_tokens) == 1
++            and not getattr(self, "_strict_single_prefill_cap_observed", False)
++            and sum(self.get_request_counts()) == 1
++        ):
++            self._strict_single_prefill_cap_observed = True
++            logger.info(
++                "Single eligible P request scheduled %d tokens (cap=%d)",
++                total_num_scheduled_tokens, long_prefill_token_threshold,
++            )
