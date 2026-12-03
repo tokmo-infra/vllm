@@ -42,6 +42,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--write-report", action="store_true")
     args = parser.parse_args()
+    original_bytes = (ROOT / "reference/model-config.json.txt").read_bytes()
+    require(
+        hashlib.sha256(original_bytes).hexdigest()
+        == launch.MODELS["target_config_sha256"],
+        "Control metadata source must match the engine model",
+    )
+    original = json.loads(original_bytes)
+    control = json.loads((ROOT / "control-plane-model-config.json").read_text())
+    require(
+        original["model_type"] == "kimi_k31"
+        and control == original | {"model_type": "kimi_k3"},
+        "Only the control-plane tokenizer model-type alias may differ",
+    )
     counts = {
         "json_files": 0,
         "python_files": 0,
@@ -163,6 +176,10 @@ def main():
         before = flags(old_args[old_args.index("serve") + 2 :])
         new_args = launch.TEMPLATES[role]["docker"]
         after = flags([v for v in new_args[new_args.index("serve") + 2 :] if v != "--"])
+        require(
+            after["--data-parallel-address"] == "127.0.0.1",
+            "DP1 native/Python handshake must use the same loopback address",
+        )
         # Tool and reasoning parsing move to Dynamo; engine parsers are none.
         allowed = (
             changed | removed | migrated | {"--tool-call-parser", "--reasoning-parser"}
@@ -364,6 +381,8 @@ def main():
         for index, owner in cfg["owners"].items():
             previous = old["owners"][str(index)]
             for key, value in previous.items():
+                if key == "l2_gib" and node == "92" and int(index) < 4:
+                    value = 192
                 if key not in ("name", "storage_root"):
                     require(owner[key] == value, f"Owner {node}/{index} changed {key}")
             require(
@@ -380,7 +399,7 @@ def main():
         require(all(1024 < p < 65536 for p in ports), "Invalid port")
         node_ports[node] = sorted(ports)
     require(
-        (owners, l2, l3) == (12, 3936, 49160), "Store totals differ from selected nodes"
+        (owners, l2, l3) == (12, 2592, 49160), "Store totals differ from selected nodes"
     )
     names = [cmd[cmd.index("--name") + 1] for cmd in commands.values()]
     require(

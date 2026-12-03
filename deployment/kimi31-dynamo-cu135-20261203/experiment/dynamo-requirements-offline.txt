@@ -1,2 +1,2 @@
-/launch/wheels/ai_dynamo-1.6.0.dev20261010-py3-none-any.whl --hash=sha256:0c49b49d0874d2b99743c21744d847cfd4761de1f41437719df7047238309182
-/launch/wheels/ai_dynamo_runtime-1.6.0.dev20261010-cp310-abi3-manylinux_2_28_x86_64.whl --hash=sha256:776edbd21a5855ef8f863a2b862ea4d423ff1843013412c4eac60aa78570b5fb
+ai-dynamo @ file:///launch/wheels/ai_dynamo-1.8.0.dev20261202-py3-none-any.whl --hash=sha256:0779e4f926ea08df0df33db6982eda06fbc1be6e0e57f8378ef8eb1ad49e30fd
+ai-dynamo-runtime @ file:///launch/wheels/ai_dynamo_runtime-1.8.0.dev20261202-cp311-abi3-manylinux_2_28_x86_64.whl --hash=sha256:20cff1e47e05e781d91acc644b81b4b5b485d0bae664455780be944f6dfa13da

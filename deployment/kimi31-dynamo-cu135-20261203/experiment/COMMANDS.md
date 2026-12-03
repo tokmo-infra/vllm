@@ -1,6 +1,6 @@
 # 1P1D 实验检查与启动
 
-以下为后续部署命令，本次没有执行远程部署。仅使用 92/93 两台、16 张 GPU；先安排它们的 GPU、RAM 和 SSD 资源，脚本不会自动停止现有服务。
+以下为部署和检查命令。仅使用 92/93 两台、16 张 GPU；先安排它们的 GPU、RAM 和 SSD 资源，脚本不会自动停止现有服务。
 
 ## 本地检查
 
@@ -34,6 +34,8 @@ python3 -B ops/check_image_runtime.py 93 --execute
 
 该检查先校验并安装与启动相同的 Mooncake 覆盖文件，再检查 native CLI、引擎参数、TP8/DCP8 Mooncake scheduler 初始化/握手、依赖 import 和 Dynamo CLI；不覆盖实际 RDMA/gRPC 数据传输。
 
+92 的 `/data2` 当前约 2701 GiB 可用；保留原 L3 2560 GiB，两台启动检查的磁盘余量均设为 128 GiB；93 的 `/data2` 在语料准备后约 2515 GiB 可用，保留原 L3 2352 GiB。原 DS 的独立服务停机并释放 RAM/GPU 后启动本实验。
+
 ## 启动 1P1D
 
 在 92 启动 Master 和 etcd：
@@ -54,7 +56,7 @@ sudo bash etcd.sh --execute
 (set -e; for i in 0 1 2 3 4 5; do sudo bash "store/mooncake-owner-93-$i.sh" --execute; done)
 ```
 
-在 92 执行 `python3 -B launch.py verify-store`，预期 12 owners、L2 3936 GiB、L3 49160 GiB。接着在 92/93 各启动一个模型：
+在 92 执行 `python3 -B launch.py verify-store`，预期 12 owners、L2 2592 GiB、L3 49160 GiB。接着在 92/93 各启动一个模型：
 
 ```bash
 # 92：Prefill
@@ -96,3 +98,9 @@ curl --noproxy '*' -fsS http://192.168.17.92:39620/v1/chat/completions \
 `X-Dynamo-Session-ID` 可用于 Dynamo 路由亲和；默认 KV offload 不依赖此头或 session_latest journal。
 
 进一步验证长请求、KDA/draft KV、冷/热/换盐、L2/L3 restore、流式和工具；视频不测。确认吞吐与 cached-token 指标的实际含义，性能分母使用 **16 GPU**，记录数据集、并发和会话数。本目录没有继承生产或 DS 历史性能结论。
+
+## 当前压测操作
+
+先完成 `python3 ops/accept_service.py`（92）和容器内 `performance/c160-a240-swe768-20261203/check_corpus_requests.py`（93），再在 92 执行 `python3 ops/clear_benchmark_cache.py --run-number N`。将两份验收及新冷重置回执同步到 93 后，执行 `sudo python3 ops/start_benchmark.py --run-number N`。必须使用新 run number，不覆盖旧轮次；启动器核对语料/客户端/请求 builder 摘要及 10 分钟内的冷重置。
+
+在 93 执行 `python3 ops/report_minute.py --run-number 2 --minutes 10` 生成互不重叠的临时两表报告；正式统计用 `--formal`。第 1 轮失败证据保留，第 2 轮为修正请求字段后的负载。前端 metrics 为 `http://11.5.0.92:39620/metrics`，P/D 与前端由客户端每 5 秒采集；Store Master 只监听 92 loopback，按实机快照核对配额。

@@ -121,7 +121,12 @@ CHECK_STRINGS = {
         allowed_pattern=re.compile(r"^\s*import\s+regex(\s*|\s+as\s+re\s*)$"),
         allowed_files={
             "setup.py",
+            # Host-side deployment and reporting use only the standard library.
             "deployment/kimi31-dynamo-cu135-20261203/experiment/launch.py",
+            "deployment/kimi31-dynamo-cu135-20261203/experiment/ops/accept_service.py",
+            "deployment/kimi31-dynamo-cu135-20261203/experiment/ops/clear_benchmark_cache.py",
+            "deployment/kimi31-dynamo-cu135-20261203/experiment/performance/c160-a240-swe768-20261203/analyze_run.py",
+            "deployment/kimi31-dynamo-cu135-20261203/experiment/performance/c160-a240-swe768-20261203/analyze_1p1d.py",
         },
     ),
     "triton": ForbiddenString(

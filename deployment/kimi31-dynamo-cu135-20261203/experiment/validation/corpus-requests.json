@@ -1,0 +1,102 @@
+{
+  "passed": true,
+  "requests": [
+    {
+      "session_index": 0,
+      "turn_index": 0,
+      "body_sha256": "1486befc657ecb660931551cab7fd164fe62193ca9cbbf4e627b80302a40de83",
+      "fields": [
+        "cache_salt",
+        "chat_template_kwargs",
+        "max_tokens",
+        "messages",
+        "model",
+        "reasoning_effort",
+        "stream",
+        "stream_options",
+        "temperature",
+        "tools"
+      ],
+      "body_bytes": 6810,
+      "seconds": 0.887615442276001,
+      "usage": {
+        "prompt_tokens": 1666,
+        "completion_tokens": 129,
+        "total_tokens": 1795,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 37
+        }
+      }
+    },
+    {
+      "session_index": 0,
+      "turn_index": 3,
+      "body_sha256": "5c65a7ae455b2ff8c9b1ecfb3f917b9c701d592370d19c45cc95e86112198a7f",
+      "fields": [
+        "cache_salt",
+        "chat_template_kwargs",
+        "max_tokens",
+        "messages",
+        "model",
+        "reasoning_effort",
+        "stream",
+        "stream_options",
+        "temperature",
+        "tools"
+      ],
+      "body_bytes": 24517,
+      "seconds": 0.9337313175201416,
+      "usage": {
+        "prompt_tokens": 6082,
+        "completion_tokens": 114,
+        "total_tokens": 6196,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 54
+        }
+      }
+    },
+    {
+      "session_index": 767,
+      "turn_index": 0,
+      "body_sha256": "c137cbea0c639fe905087b9e536e297c1bc9d3d45cc28c291a9fdd93599e1257",
+      "fields": [
+        "cache_salt",
+        "chat_template_kwargs",
+        "max_tokens",
+        "messages",
+        "model",
+        "reasoning_effort",
+        "stream",
+        "stream_options",
+        "temperature",
+        "tools"
+      ],
+      "body_bytes": 5734,
+      "seconds": 0.9256038665771484,
+      "usage": {
+        "prompt_tokens": 1337,
+        "completion_tokens": 106,
+        "total_tokens": 1443,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 50
+        }
+      }
+    }
+  ],
+  "started_at": 1796288960.3399282,
+  "checked_at": 1796288963.090857,
+  "source_sha256": {
+    "benchmark.yaml": "736a30d8a8d679a51b791fdb1334d1f00c0d2b6e072aa0d9b2145cc6e11c9b76",
+    "compact_benchmark.py": "f7cc9da835757d0adc3d422503e9ec86b7926045a390b8e78bf7b2e990e0cf20",
+    "benchmark_dynamo.py": "b0a9813f21434aa9c8eb84eb2edeaa22ff38a95143563faef755f9e9a539bec8"
+  }
+}

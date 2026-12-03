@@ -6,7 +6,7 @@
 vllm/vllm-openai:cu135-nightly-1b7ddf0ef7cf16fe6fd4e6adc7c2a7f596518e84@sha256:12e5e121e7f8a2cc036001c2d651328b8c49c64db3458f1ee05dd6c151cbfc58
 ```
 
-基础镜像 Docker image ID 为 `sha256:a86b02fd42b62d1ebc1804f96e276b3b46999addba44b615ec083548cd7ee2d9`。manifest digest 与 image ID 是不同对象；注册表回执位于 `reference/image-selection-20261203/`。构建元数据为 CUDA 13.5、Python 3.14、Torch `2.16.0.dev20261116+cu135`、Mooncake 0.3.14；容器内依赖尚待验证。
+基础镜像 Docker image ID 为 `sha256:a86b02fd42b62d1ebc1804f96e276b3b46999addba44b615ec083548cd7ee2d9`。manifest digest 与 image ID 是不同对象；注册表回执位于 `reference/image-selection-20261203/`。构建元数据为 CUDA 13.5、Python 3.14、Torch `2.16.0.dev20261116+cu135`、Mooncake 0.3.14；两台容器内依赖已验证，见 validation/image-runtime-92.json 和 image-runtime-93.json。
 
 ## 源码与应用方式
 
@@ -24,6 +24,6 @@ docker pull --platform linux/amd64 vllm/vllm-openai:cu135-nightly-1b7ddf0ef7cf16
 
 Dynamo frontend、两个 native sidecar、etcd 使用同一官方镜像，以 CPU 模式运行，不安装引擎握手覆盖文件。Store Master 和 92/93 owners 沿用生产 image ID。
 
-Dynamo 离线 wheel 固定 `1.6.0.dev20261010`，ai-dynamo / ai-dynamo-runtime 摘要为 `0c49b49d0874d2b99743c21744d847cfd4761de1f41437719df7047238309182` / `776edbd21a5855ef8f863a2b862ea4d423ff1843013412c4eac60aa78570b5fb`。etcd 3.5.21 摘要为 `75510f25ad5de09e368fba1aef0d3a4ee963567cb2a2ee6db125ada8244b0e07`。安装继续使用 `--no-deps --no-index --require-hashes`。
+Dynamo 离线 wheel 固定 `1.8.0.dev20261202`，ai-dynamo / ai-dynamo-runtime 摘要为 `0779e4f926ea08df0df33db6982eda06fbc1be6e0e57f8378ef8eb1ad49e30fd` / `20cff1e47e05e781d91acc644b81b4b5b485d0bae664455780be944f6dfa13da`。etcd 3.5.21 摘要为 `75510f25ad5de09e368fba1aef0d3a4ee963567cb2a2ee6db125ada8244b0e07`。安装继续使用 `--no-deps --no-index --require-hashes`。
 
-CPU-only 容器预检和真实启动均应用同一覆盖文件。当前仅完成本地源码检查与单元测试；未执行镜像、GPU RDMA、gRPC 端到端或性能验收。
+CPU-only 容器预检和真实启动均应用同一覆盖文件。镜像、GPU RDMA、gRPC 端到端、工具与 SSE 已验收；性能测试进行中。当前 wheel 的 URL、发布时间与 SHA256 见 reference/dynamo-wheel-lock.json。旧 DS wheel 锁保留为历史参考，不用于当前安装。

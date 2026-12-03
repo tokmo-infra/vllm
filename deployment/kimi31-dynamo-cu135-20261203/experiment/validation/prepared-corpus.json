@@ -1,0 +1,16 @@
+{
+  "path": "/data2/perf/perf-benchmark/datasets/swe/swe-maxtpm-130k-candidate.jsonl",
+  "bytes": 10346249119,
+  "sha256": "a46c083bd31701857bff40e70e1faffa955c0fa77abb358c59e8ea67676a1365",
+  "split": "train[:768]",
+  "seed": 42,
+  "selector": "all",
+  "sessions": 768,
+  "turns": 67716,
+  "prepared_key": "389f584b4af59d0b1c8674434d41bb15d04644939fa1520f2dc493285f2c155a",
+  "prepared_manifest_sha256": "c5f84be0b1b44cfb4329c802166fd3a9e76a94a28fd2d7421d9fde476b11452c",
+  "prepared_path": "/data2/bench/eng-xinhao/vllm-pd/kimi3.1/experiment-b300-1p1d-dynamo-20261203/state/benchmark-cache/prepared/389f584b4af59d0b1c8674434d41bb15d04644939fa1520f2dc493285f2c155a",
+  "status": "verified",
+  "checked_at": 1796285507.5881722,
+  "inference_requests": 0
+}

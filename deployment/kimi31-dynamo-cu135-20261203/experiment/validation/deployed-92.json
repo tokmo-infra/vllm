@@ -1,0 +1,41 @@
+{
+  "checked_at": 1796289309.8205564,
+  "node": "92",
+  "containers": [
+    {
+      "name": "/kimi31-b300-1p1d-dyn-20261203-prefill-92",
+      "id": "ee5ac9b8260373c74d569d289ad646f5ffe14623364c3a01b0c937443406b267",
+      "image_id": "sha256:a86b02fd42b62d1ebc1804f96e276b3b46999addba44b615ec083548cd7ee2d9",
+      "started_at": "2026-12-03T08:18:59.219763883Z",
+      "running": true
+    },
+    {
+      "name": "/kimi31-b300-1p1d-dyn-20261203-sidecar-prefill-92",
+      "id": "22ecab93783990f29f93e51ecd5eb5e7c8116d55df2af02b6ce346c7b19ef3c6",
+      "image_id": "sha256:a86b02fd42b62d1ebc1804f96e276b3b46999addba44b615ec083548cd7ee2d9",
+      "started_at": "2026-12-03T08:56:10.825068379Z",
+      "running": true
+    },
+    {
+      "name": "/kimi31-b300-1p1d-dyn-20261203-frontend",
+      "id": "f1d2f8d79b80b4e3fb5ee07b911b08f669539c01273de9eeebc5a48544d74ebb",
+      "image_id": "sha256:a86b02fd42b62d1ebc1804f96e276b3b46999addba44b615ec083548cd7ee2d9",
+      "started_at": "2026-12-03T09:10:46.869369725Z",
+      "running": true
+    },
+    {
+      "name": "/kimi31-r7-capacity-full",
+      "id": "54ba03b014db4e609dce6423328d2cf0755b8df3b5d93cf958a31c3dab56bb48",
+      "image_id": "sha256:c9e1e1fa5c0add7fbec4428f12af6db1d5335ea5a7e67a1486b3b6a1ff66a662",
+      "started_at": "2026-12-02T09:53:51.554764657Z",
+      "running": true
+    },
+    {
+      "name": "/kimi31-1p1d-pure-pd-master-92",
+      "id": "fc25407ff427ef9e089bc2b9d6f8b990e609f947acf6548cdd6b1fb1fbb9315e",
+      "image_id": "sha256:5a259407d16d003765361f98e9178c83915dc615287f37d525efdb4012642f21",
+      "started_at": "2026-11-19T04:17:15.168127488Z",
+      "running": true
+    }
+  ]
+}

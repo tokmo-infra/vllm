@@ -9,12 +9,13 @@
    "restart_policy": "unless-stopped",
    "router_node": "92",
    "network_defaults": {
-@@ -17,92 +17,6 @@
+@@ -17,122 +17,36 @@
      }
    },
    "nodes": {
 -    "57": {
--      "role": "prefill",
++    "92": {
+       "role": "prefill",
 -      "model_root": "/data1/models",
 -      "interface": "enp115s0f0np0",
 -      "rdma": {
@@ -29,10 +30,11 @@
 -      },
 -      "model_image_id": "sha256:34a0636ef1a524165e9de0224ca2136823c24d4aa99b81135fdec9df238057a5",
 -      "owner_image": "sha256:b78c2b64f02d32c7150f70b4c897524a7ccc365f975b969bc03c0c710259726f",
--      "disk_reserve_gib": 128,
--      "owners": {
--        "0": {
--          "numa": 0,
++      "owner_image": "sha256:a2071779007d3e9d17c59afc4555eb0afa471f437858cd849026122e81add9fa",
+       "disk_reserve_gib": 128,
+       "owners": {
+         "0": {
+           "numa": 0,
 -          "cpus": "24-31,152-159",
 -          "rails": [
 -            1,
@@ -42,15 +44,30 @@
 -          "l2_gib": 544,
 -          "l3_gib": 224,
 -          "storage_root": "/data1/bench/eng-xinhao/b300-57-92-90-93-2p2d-k31mc-pd-new/owner-57-0"
--        },
--        "1": {
++          "cpus": "32-39,160-167",
++          "rails": [
++            14,
++            12
++          ],
++          "disk": "/data",
++          "l2_gib": 192,
++          "l3_gib": 1568,
++          "name": "kimi31-b300-1p1d-dyn-20261203-owner-92-0",
++          "storage_root": "/data/bench/eng-xinhao/experiment-b300-1p1d-dynamo-20261203/owner-92-0"
+         },
+         "1": {
 -          "numa": 1,
 -          "cpus": "56-63,184-191",
 -          "rails": [
 -            7,
 -            5
--          ],
--          "disk": "/data2",
++          "numa": 0,
++          "cpus": "40-47,168-175",
++          "rails": [
++            16,
++            10
+           ],
+           "disk": "/data2",
 -          "l2_gib": 544,
 -          "l3_gib": 592,
 -          "storage_root": "/data2/bench/eng-xinhao/b300-57-92-90-93-2p2d-k31mc-pd-new/owner-57-1"
@@ -99,23 +116,34 @@
 -      "runtime_dir": "/data2/bench/eng-xinhao/vllm-pd/kimi3.1/b300-57-92-90-93-2p2d-k31mc-pd-new/runtime/prefill-57",
 -      "model_container": "kimi31-r7-capacity-prefill-57"
 -    },
-     "92": {
-       "role": "prefill",
-       "owner_image": "sha256:a2071779007d3e9d17c59afc4555eb0afa471f437858cd849026122e81add9fa",
-@@ -118,8 +32,8 @@
-           "disk": "/data",
-           "l2_gib": 496,
-           "l3_gib": 1568,
+-    "92": {
+-      "role": "prefill",
+-      "owner_image": "sha256:a2071779007d3e9d17c59afc4555eb0afa471f437858cd849026122e81add9fa",
+-      "disk_reserve_gib": 192,
+-      "owners": {
+-        "0": {
+-          "numa": 0,
+-          "cpus": "32-39,160-167",
+-          "rails": [
+-            14,
+-            12
+-          ],
+-          "disk": "/data",
+-          "l2_gib": 496,
+-          "l3_gib": 1568,
 -          "name": "kimi31-1p1d-pure-pd-owner-92-0",
 -          "storage_root": "/data/bench/eng-xinhao/b300-92-93-1p1d-pure-pd/owner-0"
-+          "name": "kimi31-b300-1p1d-dyn-20261203-owner-92-0",
-+          "storage_root": "/data/bench/eng-xinhao/experiment-b300-1p1d-dynamo-20261203/owner-92-0"
-         },
-         "1": {
-           "numa": 0,
-@@ -131,8 +45,8 @@
-           "disk": "/data2",
-           "l2_gib": 496,
+-        },
+-        "1": {
+-          "numa": 0,
+-          "cpus": "40-47,168-175",
+-          "rails": [
+-            16,
+-            10
+-          ],
+-          "disk": "/data2",
+-          "l2_gib": 496,
++          "l2_gib": 192,
            "l3_gib": 2560,
 -          "name": "kimi31-1p1d-pure-pd-owner-92-1",
 -          "storage_root": "/data2/bench/eng-xinhao/b300-92-93-1p1d-pure-pd/owner-1"
@@ -124,9 +152,12 @@
          },
          "2": {
            "numa": 1,
-@@ -144,8 +58,8 @@
+@@ -142,10 +56,10 @@
+             7
+           ],
            "disk": "/data3",
-           "l2_gib": 560,
+-          "l2_gib": 560,
++          "l2_gib": 192,
            "l3_gib": 2984,
 -          "name": "kimi31-1p1d-pure-pd-owner-92-2",
 -          "storage_root": "/data3/bench/eng-xinhao/b300-92-93-1p1d-pure-pd/owner-2"
@@ -135,9 +166,12 @@
          },
          "3": {
            "numa": 1,
-@@ -157,8 +71,8 @@
+@@ -155,10 +69,10 @@
+             5
+           ],
            "disk": "/data4",
-           "l2_gib": 560,
+-          "l2_gib": 560,
++          "l2_gib": 192,
            "l3_gib": 3376,
 -          "name": "kimi31-1p1d-pure-pd-owner-92-3",
 -          "storage_root": "/data4/bench/eng-xinhao/b300-92-93-1p1d-pure-pd/owner-3"
@@ -156,7 +190,7 @@
          },
          "5": {
            "numa": 0,
-@@ -186,98 +101,14 @@
+@@ -186,103 +101,19 @@
            "disk_serial": "PHCP545200KA7P6CGN",
            "l2_gib": 16,
            "l3_gib": 6912,
@@ -261,6 +295,12 @@
      },
      "93": {
        "role": "decode",
+       "owner_image": "sha256:27ed3f34dbe3f231482eff23b1cdc6e4e2b624bfa4b10d1c5205194d8dd589b1",
+-      "disk_reserve_gib": 192,
++      "disk_reserve_gib": 128,
+       "owners": {
+         "0": {
+           "numa": 0,
 @@ -294,8 +125,8 @@
            "disk": "/data",
            "l2_gib": 448,
@@ -334,7 +374,7 @@
      }
    },
    "models": {
-@@ -380,9 +214,80 @@
+@@ -380,9 +214,81 @@
      "draft_weights_bytes": 4959959810
    },
    "store": {
@@ -379,10 +419,11 @@
 +  "control_plane": {
 +    "image_id": "sha256:a86b02fd42b62d1ebc1804f96e276b3b46999addba44b615ec083548cd7ee2d9",
 +    "image_ref": "vllm/vllm-openai:cu135-nightly-1b7ddf0ef7cf16fe6fd4e6adc7c2a7f596518e84@sha256:12e5e121e7f8a2cc036001c2d651328b8c49c64db3458f1ee05dd6c151cbfc58",
-+    "dynamo_version": "1.6.0.dev20261010",
++    "dynamo_version": "1.8.0.dev20261202",
 +    "etcd_version": "3.5.21",
 +    "etcd_binary_sha256": "75510f25ad5de09e368fba1aef0d3a4ee963567cb2a2ee6db125ada8244b0e07",
-+    "source_revision": "1b7ddf0ef7cf16fe6fd4e6adc7c2a7f596518e84"
++    "source_revision": "1b7ddf0ef7cf16fe6fd4e6adc7c2a7f596518e84",
++    "wheel_lock": "reference/dynamo-wheel-lock.json"
 +  },
 +  "engine_image": {
 +    "selected_date": "2026-12-03",
@@ -405,8 +446,8 @@
 +      "reason": "Published more recently, but built from the Kimi PP-hybrid branch (build metadata), Python 3.12, older cu134 Torch nightly pins and source-built Triton; not the generic nightly/DS dependency baseline."
 +    },
 +    "evidence_directory": "reference/image-selection-20261203",
-+    "runtime_packages_verified": false,
-+    "gpu_validation": "not_run",
++    "runtime_packages_verified": true,
++    "gpu_validation": "passed: native PD inference, tools, streaming, GPU-reset Store reload",
 +    "patch_policy": "verified Python overlay for Mooncake native-sidecar request handoff; default MooncakeStore retention",
 +    "build_status": "official_image_with_verified_python_overlay",
 +    "repository": "https://github.com/tokmo-infra/vllm",
@@ -566,7 +607,7 @@
 +      "--data-parallel-size-local",
 +      "1",
 +      "--data-parallel-address",
-+      "${ip}",
++      "127.0.0.1",
 +      "--data-parallel-rpc-port",
 +      "${dp_rpc_port}",
 +      "--stream-interval",
@@ -852,7 +893,7 @@
 +      "--data-parallel-size-local",
 +      "1",
 +      "--data-parallel-address",
-+      "${ip}",
++      "127.0.0.1",
 +      "--data-parallel-rpc-port",
 +      "${dp_rpc_port}",
 +      "--stream-interval",
@@ -1451,7 +1492,7 @@
 +  '--data-parallel-size-local'
 +  '1'
 +  '--data-parallel-address'
-+  '11.5.0.92'
++  '127.0.0.1'
 +  '--data-parallel-rpc-port'
 +  '49360'
 +  '--stream-interval'
@@ -1913,7 +1954,7 @@
 +  '--data-parallel-size-local'
 +  '1'
 +  '--data-parallel-address'
-+  '11.5.0.93'
++  '127.0.0.1'
 +  '--data-parallel-rpc-port'
 +  '49361'
 +  '--stream-interval'
@@ -2018,7 +2059,7 @@
      ;;
 --- production/router-pd.sh
 +++ experiment/router.sh
-@@ -1,123 +1,75 @@
+@@ -1,123 +1,77 @@
  #!/usr/bin/env bash
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
@@ -2174,6 +2215,8 @@
 +  'DYN_SYSTEM_PORT=29620'
 +  '--mount'
 +  'type=bind,src=/data/models/Kimi-K3.1-Pro,dst=/model,readonly'
++  '--mount'
++  'type=bind,src=/data2/bench/eng-xinhao/vllm-pd/kimi3.1/experiment-b300-1p1d-dynamo-20261203/control-plane-model-config.json,dst=/model/config.json,readonly'
 +  '--workdir'
 +  '/launch'
 +  '--entrypoint'
@@ -2475,7 +2518,7 @@
 --- /dev/null
 +++ experiment/dynamo.env
 @@ -0,0 +1,18 @@
-+# Pinned DS reference control plane; isolated K3.1 namespace and etcd.
++# Pinned Dynamo 20261202 wheels; DS tokenizer-cache settings; isolated K3.1 etcd.
 +DYN_NAMESPACE=kimi31-b300-1p1d-dyn-20261203
 +DYN_DISCOVERY_BACKEND=etcd
 +ETCD_ENDPOINTS=http://192.168.17.92:53379
@@ -2631,7 +2674,7 @@
 +exec /tmp/dynamo-venv/bin/python "$@"
 --- /dev/null
 +++ experiment/sidecar-prefill-92.sh
-@@ -0,0 +1,84 @@
+@@ -0,0 +1,86 @@
 +#!/usr/bin/env bash
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
@@ -2683,6 +2726,8 @@
 +  'DYN_SYSTEM_PORT=29580'
 +  '--mount'
 +  'type=bind,src=/data/models/Kimi-K3.1-Pro,dst=/model,readonly'
++  '--mount'
++  'type=bind,src=/data2/bench/eng-xinhao/vllm-pd/kimi3.1/experiment-b300-1p1d-dynamo-20261203/control-plane-model-config.json,dst=/model/config.json,readonly'
 +  '--workdir'
 +  '/launch'
 +  '--entrypoint'
@@ -2718,7 +2763,7 @@
 +esac
 --- /dev/null
 +++ experiment/sidecar-decode-93.sh
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,84 @@
 +#!/usr/bin/env bash
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
@@ -2770,6 +2815,8 @@
 +  'DYN_SYSTEM_PORT=29581'
 +  '--mount'
 +  'type=bind,src=/data/models/Kimi-K3.1-Pro,dst=/model,readonly'
++  '--mount'
++  'type=bind,src=/data2/bench/eng-xinhao/vllm-pd/kimi3.1/experiment-b300-1p1d-dynamo-20261203/control-plane-model-config.json,dst=/model/config.json,readonly'
 +  '--workdir'
 +  '/launch'
 +  '--entrypoint'

@@ -1,0 +1,61 @@
+{
+  "started_at": 1796285172.4079864,
+  "release": "experiment-b300-92-93-4p2-1d8-dspark-eplb-dynamo-20261202",
+  "containers": [
+    {
+      "name": "/dsv41-b300-92-93-4p2-1d8-dyn-20261202-decode-93",
+      "id": "e07c5075120020bae65976686e4ecec054c1db88585f91e0e810a7d02397f1f3"
+    },
+    {
+      "name": "/dsv41-b300-92-93-4p2-1d8-dyn-20261202-mooncake-owner-93-5",
+      "id": "1483e54080f77f568e9ca21fcc4a54a81a40e01f9e5970733bb47896d131eb9a"
+    },
+    {
+      "name": "/dsv41-b300-92-93-4p2-1d8-dyn-20261202-mooncake-owner-93-4",
+      "id": "01a316693ebdde0d338595ed5a507fa42b4e115b35f27b8dbd42d5dc683e89c7"
+    },
+    {
+      "name": "/dsv41-b300-92-93-4p2-1d8-dyn-20261202-mooncake-owner-93-3",
+      "id": "91356965b29cef9591c67dbbab826d3383b3002c55967c5f4a55280b9f005669"
+    },
+    {
+      "name": "/dsv41-b300-92-93-4p2-1d8-dyn-20261202-mooncake-owner-93-2",
+      "id": "8cd4265bc0e33b74927bcbe3b0efd3bd7c08d43fe833a5aa3399a783b1db521f"
+    },
+    {
+      "name": "/dsv41-b300-92-93-4p2-1d8-dyn-20261202-mooncake-owner-93-1",
+      "id": "4e8d98988ec1c9ee0f269818ea1d535b419cbd19bb436dc1ed26d79125b38d2f"
+    },
+    {
+      "name": "/dsv41-b300-92-93-4p2-1d8-dyn-20261202-mooncake-owner-93-0",
+      "id": "cacaeb4f167abdd163723c2f66ef4655ba518bc58f0bc3c10d756c35dc9bc888"
+    },
+    {
+      "name": "/dsv41-b300-92-93-4p2-1d8-dyn-20261202-sidecar-decode-93",
+      "id": "0442f829695abbb3eb9a63efddfbc5e649a49db749847f231c0eb351b613db50"
+    }
+  ],
+  "actions": [
+    {
+      "stopped": [
+        "dsv41-b300-92-93-4p2-1d8-dyn-20261202-decode-93",
+        "dsv41-b300-92-93-4p2-1d8-dyn-20261202-sidecar-decode-93"
+      ],
+      "at": 1796285182.535438
+    },
+    {
+      "stopped": [
+        "dsv41-b300-92-93-4p2-1d8-dyn-20261202-mooncake-owner-93-5",
+        "dsv41-b300-92-93-4p2-1d8-dyn-20261202-mooncake-owner-93-4",
+        "dsv41-b300-92-93-4p2-1d8-dyn-20261202-mooncake-owner-93-3",
+        "dsv41-b300-92-93-4p2-1d8-dyn-20261202-mooncake-owner-93-2",
+        "dsv41-b300-92-93-4p2-1d8-dyn-20261202-mooncake-owner-93-1",
+        "dsv41-b300-92-93-4p2-1d8-dyn-20261202-mooncake-owner-93-0"
+      ],
+      "at": 1796285225.6669133
+    }
+  ],
+  "finished_at": 1796285225.6672301,
+  "status": "stopped",
+  "remaining_running": ""
+}

@@ -3,3 +3,6 @@
 state/
 __pycache__/
 *.pyc
+performance/**/result/
+performance/**/benchmark-run-*.json
+performance/**/reporting-state.json

@@ -1,0 +1,20 @@
+[
+  {
+    "package": "ai-dynamo",
+    "version": "1.8.0.dev20261202",
+    "filename": "ai_dynamo-1.8.0.dev20261202-py3-none-any.whl",
+    "sha256": "0779e4f926ea08df0df33db6982eda06fbc1be6e0e57f8378ef8eb1ad49e30fd",
+    "bytes": 5495613,
+    "url": "https://files.pythonhosted.org/packages/83/b0/622ea9e3619a710ca82e9c0c8d699561f7ef207f064fb62bcb95f799fc46/ai_dynamo-1.8.0.dev20261202-py3-none-any.whl",
+    "upload_time": "2026-12-02T10:27:34.518137Z"
+  },
+  {
+    "package": "ai-dynamo-runtime",
+    "version": "1.8.0.dev20261202",
+    "filename": "ai_dynamo_runtime-1.8.0.dev20261202-cp311-abi3-manylinux_2_28_x86_64.whl",
+    "sha256": "20cff1e47e05e781d91acc644b81b4b5b485d0bae664455780be944f6dfa13da",
+    "bytes": 94095075,
+    "url": "https://files.pythonhosted.org/packages/f6/e2/c4bd7b55c197c9a37dcc7da1ccda5e97a36b4ddfb52cdd4c81a2d001bae0/ai_dynamo_runtime-1.8.0.dev20261202-cp311-abi3-manylinux_2_28_x86_64.whl",
+    "upload_time": "2026-12-02T10:29:07.056856Z"
+  }
+]

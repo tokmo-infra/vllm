@@ -1,0 +1,16 @@
+{
+  "passed": true,
+  "ds_build_request_ast_equal_except_endpoint": true,
+  "same_session_stable": true,
+  "different_sessions_distinct": true,
+  "warmup_cycle_trial_separated": true,
+  "request_parameters_unchanged": true,
+  "cache_salt_unchanged": true,
+  "existing_headers_preserved": true,
+  "inference_requests": 0,
+  "verified_in_running_benchmark_container": "kimi31-dynamo-20261203-c160-a240-swe768-r002",
+  "ds_source": "notes/vllm-pd/dsv41-flash/experiment-b300-92-93-4p2-1d8-dspark-eplb-dynamo-20261202/ops/benchmark_dynamo.py",
+  "ds_sha256": "d26759385c9041e9546e102beaa230b4eef3be7e54b21d27a686f947faaa2bd5",
+  "kimi_sha256": "b0a9813f21434aa9c8eb84eb2edeaa22ff38a95143563faef755f9e9a539bec8",
+  "affinity_ttl_seconds": 14400
+}

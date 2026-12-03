@@ -49,6 +49,8 @@ command=(
   'DYN_SYSTEM_PORT=29580'
   '--mount'
   'type=bind,src=/data/models/Kimi-K3.1-Pro,dst=/model,readonly'
+  '--mount'
+  'type=bind,src=/data2/bench/eng-xinhao/vllm-pd/kimi3.1/experiment-b300-1p1d-dynamo-20261203/control-plane-model-config.json,dst=/model/config.json,readonly'
   '--workdir'
   '/launch'
   '--entrypoint'

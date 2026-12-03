@@ -1,6 +1,6 @@
 # Kimi K3.1 Pro · B300 1P1D Dynamo + vLLM 实验
 
-配置基于 `../production-b300-2p2d-20261120` R9.1，Dynamo 参考 DS 的 2026-12-02 实验。**本目录启动 P92 + D93，共 16 张 B300；已完成本地静态检查，使用固定官方镜像加校验过的 Mooncake 握手覆盖文件，未部署或压测。**
+配置基于 `../production-b300-2p2d-20261120` R9.1，Dynamo 参考 DS 的 2026-12-02 实验。**本目录启动 P92 + D93，共 16 张 B300；已部署并替换原 DS 实验，普通/流式/工具调用及 Mooncake Store 回载验收通过。C160/A240 SWE768 正在进行，最终结果以本轮回执为准。**
 
 链路：客户端 → Dynamo frontend → Dynamo native sidecar → vllm-rs gRPC → vLLM engine。P→D 用 MooncakeConnector RDMA，P 的外部 KV offload 继续用 MooncakeStore。视频暂不实现。
 
@@ -13,9 +13,9 @@
 | 92 | Prefill | TP8 / DCP8 / DP1 / PP1 / EP | 0–7 | 39580 / 40580 | 29580 |
 | 93 | Decode | TP8 / DCP8 / DP1 / PP1 / EP | 0–7 | 39581 / 40581 | 29581 |
 
-入口计划为 `http://192.168.17.92:39620/v1`，业务网为 `http://11.11.0.92:39620/v1`，模型名 `kimi-k3.1-pro`。frontend、etcd 和 Mooncake Master 在 92。etcd 端口 53379/53380，Master RPC `11.5.0.92:52561`。
+入口为 `http://192.168.17.92:39620/v1`，业务网为 `http://11.11.0.92:39620/v1`，模型名 `kimi-k3.1-pro`。frontend、etcd 和 Mooncake Master 在 92。etcd 端口 53379/53380，Master RPC `11.5.0.92:52561`。
 
-2 个 engine + 2 个 sidecar + frontend + etcd + Master + 12 个 owner，共 19 个容器。Store 只保留 92/93 上原有的各 6 个 owner 配额：L2 3,936 GiB，L3 49,160 GiB。独立 namespace、cache prefix、runtime 和 SSD 路径；生产目录不变。
+2 个 engine + 2 个 sidecar + frontend + etcd + Master + 12 个 owner，共 19 个容器。Store 沿用 92/93 当前 DS 的各 6 个 owner 配额（L2：92 为 800 GiB，93 为 1,792 GiB）：L2 2,592 GiB，L3 49,160 GiB。独立 namespace、cache prefix、runtime 和 SSD 路径；生产目录不变。
 
 ## 保持的计算参数
 
@@ -41,11 +41,11 @@ P 保留 `lookup_async=true`、`load_async=true`、`lookup_timeout_s=30.0`、sel
 
 ## 分词与运行边界
 
-Dynamo 固定 DS 的 `1.6.0.dev20261010` wheel、fastokens、8,000,000,000-byte tokenizer cache；路由亲和 TTL 为 14,400 秒。Dynamo 使用 kimi_k3 reasoning/tool parser，vllm-rs parser 为 none。
+Dynamo 固定官方 `1.8.0.dev20261202` wheel；fastokens、8,000,000,000-byte tokenizer cache 沿用 DS；路由亲和 TTL 为 14,400 秒。Dynamo 使用 kimi_k3 reasoning/tool parser，vllm-rs parser 为 none。
 
-本地校验包括 19 条命令 dry-run、29 份基线快照、镜像来源摘要、P/D 源码 CLI 解析。无需重编 Rust/CUDA 或构建新镜像；engine-entrypoint 会先校验并安装 Python 覆盖文件。尚未进行容器 CLI、GPU、Mooncake RDMA 或推理性能验收。旧生产三协议、图片、usage 等结果不能直接沿用；视频不在本轮范围。
+本地校验包括 19 条命令 dry-run、29 份基线快照、镜像来源摘要、P/D 源码 CLI 解析。无需重编 Rust/CUDA 或构建新镜像；engine-entrypoint 会先校验并安装 Python 覆盖文件。两台容器 CLI 与 TP8/DCP8 初始化通过，16 张 GPU 已就绪，真实请求已验证 Mooncake P→D。清空 GPU 缓存后，28,771-token 请求从 Store 复用 28,672 token，客户端 cached_tokens 与 P 侧外部计数一致。旧生产三协议、图片、usage 等结果不能直接沿用；视频不在本轮范围。
 
-`topology.json` 和 `launch-templates.json` 生成启动脚本，默认 dry-run。后续部署步骤见 COMMANDS；不会自动停生产服务。包内 wheels/bin 为 DS 固定资产副本，reference 为历史证据，SHA256SUMS 为本次文件摘要。
+`topology.json` 和 `launch-templates.json` 生成启动脚本，默认 dry-run。后续部署步骤见 COMMANDS；不会自动停生产服务。包内 wheels 为本轮固定版本，bin 为 DS 的 etcd 固定资产副本，reference 为历史证据，SHA256SUMS 为本次文件摘要。
 
 ## Mooncake 与 native sidecar 交接
 
@@ -53,4 +53,14 @@ P 的 `request_handoff_bootstrap_address=11.5.0.92:49600` 开启握手适配：P
 
 D 通过 bootstrap 查询 P 的 8 个 TP worker；实际 KV 由 P 通过 Mooncake TransferEngine 写入 D，不经过 Store Master 或 SSD。`VLLM_MOONCAKE_CONNECTOR_TIMEOUT=30`、abort timeout 600 秒与 Store lookup 30 秒是不同的超时。bootstrap 端口固定为 49600，TE/ZMQ worker 端口动态分配，节点间需互通。
 
-此前 NIXL push 配置与 DCP8 不兼容：固定源码在 connector 构造时拒绝 DCP > 1，旧参数解析检查遗漏了这一层。本轮 CPU 预检新增实际 Mooncake scheduler 构造；GPU 数据面仍待实测。覆盖文件和安装器在 `patches/mooncake-handoff/`，默认在引擎容器可写层应用，重复启动校验后复用；基础镜像和主机源码不被修改。
+此前 NIXL push 配置与 DCP8 不兼容：固定源码在 connector 构造时拒绝 DCP > 1，旧参数解析检查遗漏了这一层。本轮 CPU 预检新增实际 Mooncake scheduler 构造；GPU 数据面与工具/SSE 请求已通过实测。覆盖文件和安装器在 `patches/mooncake-handoff/`，默认在引擎容器可写层应用，重复启动校验后复用；基础镜像和主机源码不被修改。
+
+## 实机修正与压测
+
+- DP1 的同机 Rust/Python 握手地址固定 `127.0.0.1`；gRPC、bootstrap、RDMA 仍用原业务地址。
+- 仅在 Dynamo 控制容器内将模型元数据的 `model_type` 从 `kimi_k31` 映射为同一 Kimi tokenizer 模式的 `kimi_k3`；引擎读取原模型配置。
+- DS 的 10 月 10 日 Dynamo wheel 拒绝 Kimi 工具使用的 visible stop token IDs。12 月 2 日官方 wheel 已通过真实工具调用；前端监控在 `39620/metrics`，Store 监控仍限定 92 的 `127.0.0.1:21503`。
+- 首轮 `run-f45047a724bf` 因压测入口遗留的 session_latest 请求字段失败：0 成功、768 个 HTTP 400，无有效性能窗口。已移除这些字段，保留 Dynamo 会话路由头，三个真实 SWE 请求通过后冷重置并启动第 2 轮。
+- 语料固定前 768 个会话、67,716 轮；C160/A240 为一组负载，正式统计从 40% 且并发达标后开始。性能报告按 `notes/vllm-pd/PERFORMANCE_OUTPUT.md` 的两表口径。
+
+证据：[功能验收](validation/service-acceptance.json)、[真实语料请求验收](validation/corpus-requests.json)、[冷重置](validation/cold-reset-run002.json)。运行数据在 `performance/c160-a240-swe768-20261203/result/`，不提交原始语料或大体积结果。

@@ -890,6 +890,11 @@ def control_command(role):
         f"DYN_SYSTEM_PORT={system_port}",
         "--mount",
         f"type=bind,src={model_root(node) / MODELS['target']},dst=/model,readonly",
+        "--mount",
+        (
+            f"type=bind,src={DEPLOYMENT}/control-plane-model-config.json,"
+            "dst=/model/config.json,readonly"
+        ),
         "--workdir",
         "/launch",
         "--entrypoint",
@@ -901,9 +906,7 @@ def control_command(role):
 
 
 def verify_control_assets():
-    lock = json.loads(
-        (ROOT / "reference/ds-dynamo/reference__dynamo-wheel-lock.json.txt").read_text()
-    )
+    lock = json.loads((ROOT / PLAN["control_plane"]["wheel_lock"]).read_text())
     for entry in lock:
         path = ROOT / "wheels" / entry["filename"]
         require(
@@ -940,6 +943,15 @@ def prepare_control(role, execute):
     require(
         (model_root(node) / MODELS["target"] / "config.json").is_file(),
         f"Model configuration missing on {node}",
+    )
+    original = json.loads(
+        (model_root(node) / MODELS["target"] / "config.json").read_text()
+    )
+    control = json.loads((ROOT / "control-plane-model-config.json").read_text())
+    require(
+        original["model_type"] == "kimi_k31"
+        and control == original | {"model_type": "kimi_k3"},
+        "Control metadata must only alias the tokenizer's model type",
     )
     if role == "router":
         require_free_ports(PLAN["ports"]["frontend"], PLAN["ports"]["frontend_system"])

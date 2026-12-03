@@ -2,8 +2,8 @@
   "status": "passed",
   "scope": "local static validation only; no remote or GPU execution",
   "counts": {
-    "json_files": 23,
-    "python_files": 8,
+    "json_files": 42,
+    "python_files": 23,
     "shell_files": 22,
     "dry_run_commands": 19,
     "baseline_snapshots": 29
@@ -12,7 +12,7 @@
   "planned_engine_count": 2,
   "planned_store": {
     "owners": 12,
-    "l2_gib": 3936,
+    "l2_gib": 2592,
     "l3_gib": 49160
   },
   "preserved_engine_flags": {

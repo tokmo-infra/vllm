@@ -15,8 +15,9 @@ import os
 import shlex
 import subprocess
 import sys
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -27,10 +28,8 @@ def check_scheduler_handoff(engine_args):
     from vllm import SamplingParams
     from vllm.config import (
         CacheConfig,
-        DeviceConfig,
         KVTransferConfig,
         ParallelConfig,
-        VllmConfig,
     )
     from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
     from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector import (  # noqa: E501
@@ -43,10 +42,12 @@ def check_scheduler_handoff(engine_args):
     if kv.kv_connector == "MultiConnector":
         kv = KVTransferConfig(**kv.kv_connector_extra_config["connectors"][0])
     launch.require(kv.kv_connector == "MooncakeConnector", "Unexpected PD connector")
-    config = VllmConfig(
-        device_config=DeviceConfig("cpu"),
+    # Only the scheduler is exercised; a CPU engine requires a separate build.
+    config = SimpleNamespace(
+        model_config=None,
         cache_config=CacheConfig(block_size=32),
         kv_transfer_config=kv,
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
     )
     # Probe the connector's GPU parallelism without constructing a model runner.
     config.parallel_config = ParallelConfig(
@@ -193,7 +194,13 @@ def main():
     ]
     worker = launch.worker_command(args.node)
     for i, item in enumerate(worker):
-        if item == "--env":
+        if (
+            item == "--env"
+            or item == "--mount"
+            and any(
+                f"dst={path},readonly" in worker[i + 1] for path in ("/model", "/draft")
+            )
+        ):
             command.extend((item, worker[i + 1]))
     setup = (
         "set -euo pipefail; source /launch/engine-runtime-env.sh; "
@@ -211,10 +218,12 @@ def main():
     image_id = launch.require_image(
         image, launch.PLAN["engine_image"]["source_revision"]
     )
-    result = subprocess.run(command, capture_output=True, text=True, timeout=720)
+    result = subprocess.run(
+        command, check=False, capture_output=True, text=True, timeout=720
+    )
     report = {
         "status": "passed" if result.returncode == 0 else "failed",
-        "checked_at_utc": datetime.now(UTC).isoformat(),
+        "checked_at_utc": datetime.now(timezone.utc).isoformat(),  # noqa: UP017
         "image_ref": image,
         "image_id": image_id,
         "node": args.node,

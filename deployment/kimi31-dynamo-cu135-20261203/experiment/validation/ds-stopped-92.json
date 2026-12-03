@@ -1,0 +1,101 @@
+{
+  "started_at": 1796285206.7522771,
+  "release": "experiment-b300-92-93-4p2-1d8-dspark-eplb-dynamo-20261202",
+  "containers": [
+    {
+      "name": "/dsv41-b300-92-93-4p2-1d8-dyn-20261202-mooncake-owner-92-3",
+      "id": "be12fdfef2bc212810398193b57e96bd85628d119c1899ba76f8e5648d54b34a"
+    },
+    {
+      "name": "/dsv41-b300-92-93-4p2-1d8-dyn-20261202-mooncake-owner-92-2",
+      "id": "fea3daf8f819e707f07fb2913fcf3771097094e9fe68e04b011b5cd2c408e068"
+    },
+    {
+      "name": "/dsv41-b300-92-93-4p2-1d8-dyn-20261202-mooncake-owner-92-1",
+      "id": "0fda964b8a2106dc2d6fb6ac1785594b5b67a980f9c4acb748a3edb9baa69e8b"
+    },
+    {
+      "name": "/dsv41-b300-92-93-4p2-1d8-dyn-20261202-mooncake-owner-92-0",
+      "id": "8767dcb14fb08cfd42689649259e50deeed0ccb51c9489e61ab9a001fa8a1e8f"
+    },
+    {
+      "name": "/dsv41-b300-92-93-4p2-1d8-dyn-20261202-prefill-92-3",
+      "id": "82e611b6917754dd140ddffbdf04233df1844ca291a5f3b5072af78f45fbe3a7"
+    },
+    {
+      "name": "/dsv41-b300-92-93-4p2-1d8-dyn-20261202-prefill-92-2",
+      "id": "95bfa532771f40b62749840f3218f0ec540ae2a9154fe88c0a4a4e06baaefa34"
+    },
+    {
+      "name": "/dsv41-b300-92-93-4p2-1d8-dyn-20261202-prefill-92-1",
+      "id": "3b0cb39a55c5092347d9492b406e6f680590724e4180cc6ff34f817898dc203d"
+    },
+    {
+      "name": "/dsv41-b300-92-93-4p2-1d8-dyn-20261202-prefill-92-0",
+      "id": "f9e6271e374e2c9ada05fc115e58b95ef14d4daacb2db158d458db93d2dbe298"
+    },
+    {
+      "name": "/dsv41-b300-92-93-4p2-1d8-dyn-20261202-sidecar-prefill-92-3",
+      "id": "5479388a6147b8d17e9b222d466c9c555b963884c600d0ccd528ab082162d1b6"
+    },
+    {
+      "name": "/dsv41-b300-92-93-4p2-1d8-dyn-20261202-sidecar-prefill-92-2",
+      "id": "b5c1b6f996d17708b2c496e6b4653468860b1db8ee3763efae42d34803056e75"
+    },
+    {
+      "name": "/dsv41-b300-92-93-4p2-1d8-dyn-20261202-sidecar-prefill-92-1",
+      "id": "51f7de9da3bfebb33abe1df606f50906466427fd597f050e68a23a89e628a15a"
+    },
+    {
+      "name": "/dsv41-b300-92-93-4p2-1d8-dyn-20261202-sidecar-prefill-92-0",
+      "id": "7a291c5435bd249abc36db82681f627fbb4c3c93b174a7b2082ca6f0ac1cb83f"
+    },
+    {
+      "name": "/dsv41-b300-92-93-4p2-1d8-dyn-20261202-mooncake-owner-92-5",
+      "id": "e47fd8dd1c52ba41590bf1363b399bbf589acfe4db735fe242493c06a484f08d"
+    },
+    {
+      "name": "/dsv41-b300-92-93-4p2-1d8-dyn-20261202-mooncake-owner-92-4",
+      "id": "935f3a80184d7880b71beecdab9b4ce982510d8a6d9397eddc1161eaad15fdf4"
+    },
+    {
+      "name": "/dsv41-b300-92-93-4p2-1d8-dyn-20261202-mooncake-master-92",
+      "id": "5b071fe275cb9d98d81e9af1704636e6b613a3f76be8fa7708c7367e9689bb8b"
+    },
+    {
+      "name": "/dsv41-b300-92-93-4p2-1d8-dyn-20261202-etcd",
+      "id": "c992068d0335129918c4c9b6db026d3eae297ea493cae845d9012879a21a915c"
+    }
+  ],
+  "actions": [
+    {
+      "stopped": [
+        "dsv41-b300-92-93-4p2-1d8-dyn-20261202-prefill-92-3",
+        "dsv41-b300-92-93-4p2-1d8-dyn-20261202-prefill-92-2",
+        "dsv41-b300-92-93-4p2-1d8-dyn-20261202-prefill-92-1",
+        "dsv41-b300-92-93-4p2-1d8-dyn-20261202-prefill-92-0",
+        "dsv41-b300-92-93-4p2-1d8-dyn-20261202-sidecar-prefill-92-3",
+        "dsv41-b300-92-93-4p2-1d8-dyn-20261202-sidecar-prefill-92-2",
+        "dsv41-b300-92-93-4p2-1d8-dyn-20261202-sidecar-prefill-92-1",
+        "dsv41-b300-92-93-4p2-1d8-dyn-20261202-sidecar-prefill-92-0"
+      ],
+      "at": 1796285242.2985704
+    },
+    {
+      "stopped": [
+        "dsv41-b300-92-93-4p2-1d8-dyn-20261202-mooncake-owner-92-3",
+        "dsv41-b300-92-93-4p2-1d8-dyn-20261202-mooncake-owner-92-2",
+        "dsv41-b300-92-93-4p2-1d8-dyn-20261202-mooncake-owner-92-1",
+        "dsv41-b300-92-93-4p2-1d8-dyn-20261202-mooncake-owner-92-0",
+        "dsv41-b300-92-93-4p2-1d8-dyn-20261202-mooncake-owner-92-5",
+        "dsv41-b300-92-93-4p2-1d8-dyn-20261202-mooncake-owner-92-4",
+        "dsv41-b300-92-93-4p2-1d8-dyn-20261202-mooncake-master-92",
+        "dsv41-b300-92-93-4p2-1d8-dyn-20261202-etcd"
+      ],
+      "at": 1796285286.3558986
+    }
+  ],
+  "finished_at": 1796285286.3563185,
+  "status": "stopped",
+  "remaining_running": "kimi31-b300-1p1d-dyn-20261203-master-92\nkimi31-r7-capacity-full\nkimi31-1p1d-pure-pd-master-92\n"
+}

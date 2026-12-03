@@ -1,0 +1,20 @@
+{
+  "checked_at": 1796289275.8719585,
+  "node": "93",
+  "containers": [
+    {
+      "name": "/kimi31-b300-1p1d-dyn-20261203-decode-93",
+      "id": "af67f3d6aa0ecff1a28d9bad806bd2b2508d38227dff227b80afe808882206b2",
+      "image_id": "sha256:a86b02fd42b62d1ebc1804f96e276b3b46999addba44b615ec083548cd7ee2d9",
+      "started_at": "2026-12-03T08:18:24.747694947Z",
+      "running": true
+    },
+    {
+      "name": "/kimi31-b300-1p1d-dyn-20261203-sidecar-decode-93",
+      "id": "feb60a130e604244633014aa8544e6f39dfd1f6a80f805e8d80b4d196b8af0f1",
+      "image_id": "sha256:a86b02fd42b62d1ebc1804f96e276b3b46999addba44b615ec083548cd7ee2d9",
+      "started_at": "2026-12-03T08:55:31.508571431Z",
+      "running": true
+    }
+  ]
+}

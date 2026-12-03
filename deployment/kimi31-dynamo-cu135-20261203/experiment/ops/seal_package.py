@@ -63,7 +63,7 @@ def main():
         if (
             not path.is_file()
             or path.name == "SHA256SUMS"
-            or any(part in ("state", "__pycache__") for part in rel.parts)
+            or any(part in ("state", "result", "__pycache__") for part in rel.parts)
             or path.suffix == ".pyc"
         ):
             continue
@@ -71,7 +71,7 @@ def main():
             f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {rel.as_posix()}\n"
         )
     (ROOT / "SHA256SUMS").write_text("".join(entries))
-    print(f"Sealed {len(entries)} files; no runtime deployment performed.")
+    print(f"Sealed {len(entries)} package files; runtime state and results excluded.")
 
 
 if __name__ == "__main__":

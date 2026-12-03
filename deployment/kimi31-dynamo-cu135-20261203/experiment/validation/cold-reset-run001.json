@@ -1,0 +1,47 @@
+{
+  "status": "cleared",
+  "started_at": 1796288593.9011505,
+  "actions": [
+    {
+      "node": "92",
+      "external": false,
+      "result": {
+        "success": true
+      }
+    },
+    {
+      "node": "93",
+      "external": false,
+      "result": {
+        "success": true
+      }
+    },
+    {
+      "node": "92",
+      "external": true,
+      "result": {
+        "success": true
+      }
+    }
+  ],
+  "idle": {
+    "92": [
+      "0",
+      "0"
+    ],
+    "93": [
+      "0",
+      "0"
+    ]
+  },
+  "passed": true,
+  "checked_at": 1796288596.47389,
+  "l2_gib": 2592,
+  "l3_gib": 49160,
+  "store_counters": {
+    "master_allocated_bytes": 0.0,
+    "master_allocated_file_size_bytes": 0.0,
+    "master_key_count": 0.0
+  },
+  "frontend_restarted": "kimi31-b300-1p1d-dyn-20261203-frontend"
+}

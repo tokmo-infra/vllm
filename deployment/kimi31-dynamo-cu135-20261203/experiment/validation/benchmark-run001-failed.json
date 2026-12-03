@@ -1,0 +1,237 @@
+{
+  "container_id": "721f132efea0040e92cc0610f4aa5e0c18c6d7be30bcdebc878d84e3fd6753f0",
+  "container": "kimi31-dynamo-20261203-c160-a240-swe768-r001",
+  "image": "sha256:bd8a5d7a8774800c92d714c0c226b32c1863f929150f36efd610aebcd12a335d",
+  "concurrency": 160,
+  "active_sessions": 240,
+  "p_ranks": 8,
+  "d_ranks": 8,
+  "router": "http://11.5.0.92:39620",
+  "client": "b300-93",
+  "client_commit": "3233e5c417957245216d94814c5d92f87aba3619",
+  "reference_turns": 67716,
+  "formal_start_terminal_turn": 27087,
+  "dataset": {
+    "path": "/data2/perf/perf-benchmark/datasets/swe/swe-maxtpm-130k-candidate.jsonl",
+    "bytes": 10346249119,
+    "sha256": "a46c083bd31701857bff40e70e1faffa955c0fa77abb358c59e8ea67676a1365",
+    "split": "train[:768]",
+    "seed": 42,
+    "selector": "all",
+    "sessions": 768,
+    "turns": 67716,
+    "prepared_key": "389f584b4af59d0b1c8674434d41bb15d04644939fa1520f2dc493285f2c155a",
+    "prepared_manifest_sha256": "c5f84be0b1b44cfb4329c802166fd3a9e76a94a28fd2d7421d9fde476b11452c",
+    "prepared_path": "/data2/bench/eng-xinhao/vllm-pd/kimi3.1/experiment-b300-1p1d-dynamo-20261203/state/benchmark-cache/prepared/389f584b4af59d0b1c8674434d41bb15d04644939fa1520f2dc493285f2c155a",
+    "status": "verified",
+    "checked_at": 1796285507.5881722,
+    "inference_requests": 0
+  },
+  "service_acceptance": {
+    "passed": true,
+    "base": "http://11.5.0.92:39620",
+    "started_at": 1796288532.9551616,
+    "requests": [
+      {
+        "name": "short",
+        "seconds": 0.27546072006225586,
+        "usage": {
+          "prompt_tokens": 99,
+          "completion_tokens": 42,
+          "total_tokens": 141,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 37
+          }
+        }
+      },
+      {
+        "name": "stream",
+        "seconds": 0.5806865692138672,
+        "usage": {
+          "prompt_tokens": 94,
+          "completion_tokens": 110,
+          "total_tokens": 204,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 93
+          }
+        }
+      },
+      {
+        "name": "tool-history",
+        "seconds": 0.28939080238342285,
+        "usage": {
+          "prompt_tokens": 246,
+          "completion_tokens": 43,
+          "total_tokens": 289,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 29
+          }
+        }
+      },
+      {
+        "name": "tool-call",
+        "seconds": 0.758967399597168,
+        "usage": {
+          "prompt_tokens": 168,
+          "completion_tokens": 116,
+          "total_tokens": 284,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 86
+          }
+        }
+      },
+      {
+        "name": "long-cold",
+        "seconds": 1.1443910598754883,
+        "usage": {
+          "prompt_tokens": 28771,
+          "completion_tokens": 32,
+          "total_tokens": 28803,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 32
+          }
+        }
+      },
+      {
+        "name": "long-store-warm",
+        "seconds": 0.4272019863128662,
+        "usage": {
+          "prompt_tokens": 28771,
+          "completion_tokens": 32,
+          "total_tokens": 28803,
+          "prompt_tokens_details": {
+            "cached_tokens": 28672
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 32
+          }
+        }
+      }
+    ],
+    "store_reload": {
+      "external_tokens": 28672.0,
+      "usage_cached_tokens": 28672,
+      "gpu_cache_reset": true
+    },
+    "checked_at": 1796288536.4454055,
+    "rank_denominator": 16
+  },
+  "cold_reset": {
+    "status": "cleared",
+    "started_at": 1796288593.9011505,
+    "actions": [
+      {
+        "node": "92",
+        "external": false,
+        "result": {
+          "success": true
+        }
+      },
+      {
+        "node": "93",
+        "external": false,
+        "result": {
+          "success": true
+        }
+      },
+      {
+        "node": "92",
+        "external": true,
+        "result": {
+          "success": true
+        }
+      }
+    ],
+    "idle": {
+      "92": [
+        "0",
+        "0"
+      ],
+      "93": [
+        "0",
+        "0"
+      ]
+    },
+    "passed": true,
+    "checked_at": 1796288596.47389,
+    "l2_gib": 2592,
+    "l3_gib": 49160,
+    "store_counters": {
+      "master_allocated_bytes": 0.0,
+      "master_allocated_file_size_bytes": 0.0,
+      "master_key_count": 0.0
+    },
+    "frontend_restarted": "kimi31-b300-1p1d-dyn-20261203-frontend"
+  },
+  "accepted_store": {
+    "owners": 12,
+    "l2_gib": 2592,
+    "l3_gib": 49160
+  },
+  "command": [
+    "docker",
+    "create",
+    "--name",
+    "kimi31-dynamo-20261203-c160-a240-swe768-r001",
+    "--pull=never",
+    "--runtime=runc",
+    "--network=host",
+    "--memory=64g",
+    "--cpuset-cpus=64-95,192-223",
+    "--user=1005:1005",
+    "--group-add=2004",
+    "--cap-drop=ALL",
+    "--security-opt=no-new-privileges",
+    "--restart=no",
+    "--mount=type=bind,src=/data2,dst=/data2",
+    "--mount=type=bind,src=/data,dst=/data,readonly",
+    "--workdir",
+    "/data2/bench/eng-xinhao/vllm-pd/kimi3.1/experiment-b300-1p1d-dynamo-20261203/performance/c160-a240-swe768-20261203",
+    "--env",
+    "NO_PROXY=*",
+    "--env",
+    "no_proxy=*",
+    "--env",
+    "PYTHONPATH=/data2/perf/perf-benchmark",
+    "--env",
+    "PYTHONUNBUFFERED=1",
+    "--env",
+    "PYTHONDONTWRITEBYTECODE=1",
+    "--env",
+    "HF_HOME=/data2/bench/eng-xinhao/vllm-pd/kimi3.1/experiment-b300-1p1d-dynamo-20261203/state/benchmark-cache/hf",
+    "--env",
+    "PERF_BENCHMARK_PREPARED_CACHE=/data2/bench/eng-xinhao/vllm-pd/kimi3.1/experiment-b300-1p1d-dynamo-20261203/state/benchmark-cache/prepared",
+    "--env",
+    "HF_DATASETS_CACHE=/data2/bench/eng-xinhao/vllm-pd/kimi3.1/experiment-b300-1p1d-dynamo-20261203/state/benchmark-cache/datasets",
+    "--env",
+    "XDG_CACHE_HOME=/data2/bench/eng-xinhao/vllm-pd/kimi3.1/experiment-b300-1p1d-dynamo-20261203/state/benchmark-cache",
+    "--entrypoint",
+    "/data2/perf/perf-benchmark/.venv/bin/python",
+    "sha256:bd8a5d7a8774800c92d714c0c226b32c1863f929150f36efd610aebcd12a335d",
+    "/data2/bench/eng-xinhao/vllm-pd/kimi3.1/experiment-b300-1p1d-dynamo-20261203/performance/c160-a240-swe768-20261203/benchmark_dynamo.py",
+    "run",
+    "/data2/bench/eng-xinhao/vllm-pd/kimi3.1/experiment-b300-1p1d-dynamo-20261203/performance/c160-a240-swe768-20261203/benchmark-run-001.json"
+  ],
+  "created_at": 1796288610.338395,
+  "session_header": "stable SHA256(cache_salt, session.id, session.ordinal)",
+  "observer_pid": 2093223,
+  "state": "failed",
+  "started_at": 1796288610.4534216,
+  "run_id": "run-f45047a724bf",
+  "diagnosis": "Inherited session_latest body fields rejected by Dynamo; 768 failed, zero succeeded"
+}

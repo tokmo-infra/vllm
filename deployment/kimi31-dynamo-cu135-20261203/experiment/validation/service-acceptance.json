@@ -1,0 +1,104 @@
+{
+  "passed": true,
+  "base": "http://11.5.0.92:39620",
+  "started_at": 1796288532.9551616,
+  "requests": [
+    {
+      "name": "short",
+      "seconds": 0.27546072006225586,
+      "usage": {
+        "prompt_tokens": 99,
+        "completion_tokens": 42,
+        "total_tokens": 141,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 37
+        }
+      }
+    },
+    {
+      "name": "stream",
+      "seconds": 0.5806865692138672,
+      "usage": {
+        "prompt_tokens": 94,
+        "completion_tokens": 110,
+        "total_tokens": 204,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 93
+        }
+      }
+    },
+    {
+      "name": "tool-history",
+      "seconds": 0.28939080238342285,
+      "usage": {
+        "prompt_tokens": 246,
+        "completion_tokens": 43,
+        "total_tokens": 289,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 29
+        }
+      }
+    },
+    {
+      "name": "tool-call",
+      "seconds": 0.758967399597168,
+      "usage": {
+        "prompt_tokens": 168,
+        "completion_tokens": 116,
+        "total_tokens": 284,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 86
+        }
+      }
+    },
+    {
+      "name": "long-cold",
+      "seconds": 1.1443910598754883,
+      "usage": {
+        "prompt_tokens": 28771,
+        "completion_tokens": 32,
+        "total_tokens": 28803,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 32
+        }
+      }
+    },
+    {
+      "name": "long-store-warm",
+      "seconds": 0.4272019863128662,
+      "usage": {
+        "prompt_tokens": 28771,
+        "completion_tokens": 32,
+        "total_tokens": 28803,
+        "prompt_tokens_details": {
+          "cached_tokens": 28672
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 32
+        }
+      }
+    }
+  ],
+  "store_reload": {
+    "external_tokens": 28672.0,
+    "usage_cached_tokens": 28672,
+    "gpu_cache_reset": true
+  },
+  "checked_at": 1796288536.4454055,
+  "rank_denominator": 16
+}

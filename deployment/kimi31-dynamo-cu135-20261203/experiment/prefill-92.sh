@@ -179,7 +179,7 @@ command=(
   '--data-parallel-size-local'
   '1'
   '--data-parallel-address'
-  '11.5.0.92'
+  '127.0.0.1'
   '--data-parallel-rpc-port'
   '49360'
   '--stream-interval'

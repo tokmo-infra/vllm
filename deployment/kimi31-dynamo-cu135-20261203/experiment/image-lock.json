@@ -19,8 +19,8 @@
     "reason": "Published more recently, but built from the Kimi PP-hybrid branch (build metadata), Python 3.12, older cu134 Torch nightly pins and source-built Triton; not the generic nightly/DS dependency baseline."
   },
   "evidence_directory": "reference/image-selection-20261203",
-  "runtime_packages_verified": false,
-  "gpu_validation": "not_run",
+  "runtime_packages_verified": true,
+  "gpu_validation": "passed: native PD inference, tools, streaming, GPU-reset Store reload",
   "patch_policy": "verified Python overlay for Mooncake native-sidecar request handoff; default MooncakeStore retention",
   "build_status": "official_image_with_verified_python_overlay",
   "repository": "https://github.com/tokmo-infra/vllm",
