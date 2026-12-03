@@ -11,7 +11,8 @@ P 和 D 共用同一个镜像，通过角色选择对应的实测 Python 源码�
 在 Linux amd64 构建机，从本分支仓库根目录执行。两条路线都需要原验收用的
 `flashinfer_python-0.7.5+1658f0bf-py3-none-any.whl`，脚本会校验 SHA-256。
 它基于 FlashInfer `1658f0bf02b65fe9a71862286f6da546d0fce890`，包含 SM120
-QSA NVFP4 读写支持。请从原实验制品库获取这个 wheel 和对应的模型权重。
+QSA NVFP4 读写支持。[FlashInfer 源码构建](../../docs/deployment/qwen38-flashinfer-source.md)
+列出打包步骤和验证方式；本节两条镜像构建路线仍以实测 wheel 的哈希为准。
 
 **通过源码构建**（需要 Docker Buildx，从原 nightly 对应源码构建 CUDA 扩展）：
 

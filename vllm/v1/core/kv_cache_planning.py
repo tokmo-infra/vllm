@@ -3,6 +3,7 @@
 """KV cache planning: grouping, sizing, and memory-fit logic."""
 
 import math
+import os
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import replace
@@ -30,6 +31,7 @@ from vllm.v1.kv_cache_interface import (
     HiddenStateCacheSpec,
     HiSparseHotSpec,
     KVCacheConfig,
+    KVCacheGroupRole,
     KVCacheGroupSpec,
     KVCacheLayout,
     KVCacheSpec,
@@ -1474,6 +1476,138 @@ def _project_kv_cache_groups_to_worker(
     return projected_groups
 
 
+def _try_pack_recurrent_pairs(
+    config: VllmConfig,
+    builder: KVCacheConfigBuilder,
+    worker_specs: list[dict[str, KVCacheSpec]],
+    available_memory: list[int],
+    stock: list[KVCacheGroupSpec],
+) -> list[KVCacheGroupSpec]:
+    """One initialization-time trial; never change spec shapes or page cadence."""
+    cache, parallel, model = config.cache_config, config.parallel_config, config.model_config
+    page = cache.block_size
+    if (
+        type(builder) is not DefaultKVCacheConfigBuilder
+        or model.supports_kv_cache_grouping
+        or not model.original_max_model_len or model.original_max_model_len < 0
+        or not config.use_v2_model_runner
+        or config.kv_transfer_config is not None
+        or config.attention_config.hisparse_config is not None
+        or cache.num_gpu_blocks_override is not None
+        or cache.mamba_cache_mode != "align"
+        or not page or cache.prefix_match_unit not in (None, page)
+        or any(size != 1 for size in (
+            parallel.tensor_parallel_size, parallel.pipeline_parallel_size,
+            parallel.decode_context_parallel_size, parallel.prefill_context_parallel_size,
+        ))
+        or qwen38_draft_split.enabled() or qwen38_draft_split.gdn_pack_enabled()
+        or os.environ.get("QWEN38_DRAFT_SHORT_STORE") == "1"
+        or not stock or not worker_specs or not available_memory
+        or len(worker_specs) != len(available_memory)
+    ):
+        return stock
+
+    layout = cache.get_resolved_kv_cache_layout()
+    if not layout.is_block_outermost or not layout.is_block_compact:
+        return stock
+    if any(g.is_eagle_group or g.host_resident or not g.enable_kv_transfer
+           or g.role is not KVCacheGroupRole.DEFAULT for g in stock):
+        return stock
+    specs = {name: _get_per_layer_spec(g, name) for g in stock for name in g.layer_names}
+    allowed = (FullAttentionSpec, MLAAttentionSpec, CircularBufferSpec, SlidingWindowSpec, MambaSpec)
+    if (
+        len(specs) != sum(len(g.layer_names) for g in stock)
+        or any(spec != specs for spec in worker_specs)
+        or any(type(s) not in allowed or not s.has_layer_views for s in specs.values())
+        or any(s.block_size != page if s.prefix_cacheable else page % s.block_size != 0
+               for s in specs.values())
+        or not any(type(s) is MambaSpec for s in specs.values())
+        or not any(type(s) in (FullAttentionSpec, MLAAttentionSpec) for s in specs.values())
+    ):
+        return stock
+
+    budget = min(available_memory)  # actual shared rank limit, not bytes/layer
+    old_stride = _get_kv_cache_bytes_per_block(stock, layout)
+    if any(not isinstance(s, MambaSpec) and s.page_size_bytes >= old_stride
+           for s in specs.values()):
+        # No attention page may lose a formerly dense physical block stride;
+        # a backend might have subdivided that dense block into kernel pages.
+        return stock
+    singles: dict[MambaSpec, list[int]] = defaultdict(list)
+    multi = set()
+    for i, g in enumerate(stock):
+        s = specs[g.layer_names[0]]
+        if type(s) is not MambaSpec:
+            continue
+        if len(g.layer_names) != 1:
+            multi.update(specs[n] for n in g.layer_names)
+        elif s.mamba_cache_mode == "align" and s.page_size_bytes == s.real_page_size_bytes:
+            singles[s].append(i)
+    replacements, dropped = {}, set()
+    for s, indices in singles.items():
+        # Only pair truly identical singleton states. No existing multi-state
+        # group, attention group, raw scratch, metadata policy, or layer is altered.
+        if s in multi or not (old_stride < 2 * s.page_size_bytes
+                              and 200 * s.page_size_bytes <= 102 * old_stride):
+            continue
+        for a, b in zip(indices[::2], indices[1::2]):
+            names = stock[a].layer_names + stock[b].layer_names
+            replacements[a] = replace(
+                stock[a], layer_names=names,
+                kv_cache_spec=UniformTypeKVCacheSpecs(page, {n: s for n in names}),
+            )
+            dropped.add(b)
+    if not dropped:
+        return stock
+    trial = [replacements.get(i, g) for i, g in enumerate(stock) if i not in dropped]
+    try:
+        _check_exact_partition(trial, specs)
+        stride = _get_kv_cache_bytes_per_block(trial, layout)
+        if stride * 100 > old_stride * 102:  # charge actual padded stride
+            return stock
+        before = _max_memory_usage_bytes_from_groups(builder, config, stock)
+        after = _max_memory_usage_bytes_from_groups(builder, config, trial)
+        # Native ID plan and native context cost, hold one null ID back. Use
+        # integer cross multiplication for >=2% usable concurrency improvement.
+        old_n, new_n = budget // old_stride - 1, budget // stride - 1
+        if (before > old_n * old_stride or after > new_n * stride
+                or after >= before
+                or 100 * new_n * (before // old_stride) < 102 * old_n * (after // stride)):
+            return stock
+        _check_recurrent_pair_placement(builder, config, trial, stride)
+    except (AssertionError, ValueError) as exc:
+        logger.warning("Recurrent pair packing declined: %s", exc)
+        return stock
+    logger.info("Recurrent pair packing: groups %d -> %d, stride %d -> %d B, "
+                "usable IDs %d -> %d, native max-context bytes %d -> %d",
+                len(stock), len(trial), old_stride, stride, old_n, new_n, before, after)
+    return trial
+
+
+def _check_recurrent_pair_placement(
+    builder: KVCacheConfigBuilder, config: VllmConfig,
+    groups: list[KVCacheGroupSpec], stride: int,
+) -> None:
+    # Metadata only. Cross-group overlays are intentional: one global ID has
+    # one owner. Prove within-group and adjacent-ID intervals are disjoint.
+    probe = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=2)
+    by_name = {name: t for t in probe.kv_cache_tensors for name in t.layers}
+    for g in groups:
+        spans = []
+        for name in g.layer_names:
+            t, s = by_name[name], _get_per_layer_spec(g, name)
+            start = t.offset + t.layers.index(name) * t.layer_stride
+            stop = start + s.page_size_bytes
+            if (t.host_resident or t.size != 2 * stride or t.block_stride != stride
+                    or t.layer_stride < s.page_size_bytes or not 0 <= start < stop <= stride
+                    or start % 16 or stride % 16 or stride % s.get_block_stride_alignment()):
+                raise ValueError(f"invalid placement for {name}")
+            spans.append((start, stop))
+        spans.sort()
+        if any(a[1] > b[0] for a, b in zip(spans, spans[1:])):
+            raise ValueError("two layers overlap within one block ID")
+
+
 def get_kv_cache_configs(
     vllm_config: VllmConfig,
     kv_cache_specs: list[dict[str, KVCacheSpec]],
@@ -1514,6 +1648,11 @@ def get_kv_cache_configs(
     from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
 
     builder = get_kv_cache_config_builder(vllm_config)
+
+    if os.environ.get("VLLM_EXPERIMENTAL_KV_ANCHOR_PACK") == "1":
+        global_kv_cache_groups = _try_pack_recurrent_pairs(
+            vllm_config, builder, kv_cache_specs, available_memory, global_kv_cache_groups
+        )
 
     if qwen38_draft_split.enabled():
         layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
@@ -1617,7 +1756,6 @@ def get_kv_cache_configs(
             min_num_blocks,
         )
 
-    import os
     if os.environ.get('QWEN38_DRAFT_SHORT_STORE') == '1':
         from vllm.v1.core.a019_short_pages.backing import quotas
         plans = [quotas(c, vllm_config) for c in kv_cache_configs]
