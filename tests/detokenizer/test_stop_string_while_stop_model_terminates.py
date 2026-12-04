@@ -25,11 +25,14 @@ class _DummyDetokenizer(BaseIncrementalDetokenizer):
         return chr(next_token_id)
 
 
-def _make_request(stop, include_stop_str_in_output: bool, min_tokens: int = 0):
+def _make_request(
+    stop, include_stop_str_in_output: bool, min_tokens: int = 0, marker=None
+):
     params = SamplingParams(
         stop=stop,
         include_stop_str_in_output=include_stop_str_in_output,
         min_tokens=min_tokens,
+        stop_after_token_ids=marker,
     )
     # Keep other fields minimal for unit test purposes.
     req = EngineCoreRequest(
@@ -44,6 +47,28 @@ def _make_request(stop, include_stop_str_in_output: bool, min_tokens: int = 0):
         data_parallel_rank=None,
     )
     return req
+
+
+@pytest.mark.parametrize("split", [0, 4, 6, 7, 8, 9])
+def test_stop_ignores_reasoning_and_marker_boundary(split, include_stop_str_in_output):
+    request = _make_request(
+        ["END", ">A"], include_stop_str_in_output, marker=list(map(ord, "<R>"))
+    )
+    detok = _DummyDetokenizer(request)
+    tokens = list(map(ord, "END!<R>AENDtrailing"))
+    assert detok.update(tokens[:split], False) is None
+    assert detok.update(tokens[split:], False) == "END"
+    expected = "END!<R>A" + ("END" if include_stop_str_in_output else "")
+    assert detok.get_next_output_text(finished=True, delta=False) == expected
+    assert detok.output_token_ids == tokens[:11]
+
+
+def test_stop_does_not_end_unfinished_reasoning():
+    request = _make_request(["END"], False, marker=list(map(ord, "<R>")))
+    detok = _DummyDetokenizer(request)
+    assert detok.update(list(map(ord, "END!<")), False) is None
+    assert detok.update(list(map(ord, "R")), False) is None
+    assert detok.get_next_output_text(finished=True, delta=False) == "END!<R"
 
 
 def test_stop_string_while_stop_token_terminates(include_stop_str_in_output: bool):

@@ -32,6 +32,7 @@ from vllm.entrypoints.generate.base.serving import (
     build_per_request_timing_metrics,
 )
 from vllm.entrypoints.mcp.tool_server import ToolServer
+from vllm.entrypoints.openai.chat_completion import deepseek_v41
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.entrypoints.openai.responses.context import (
     ConversationContext,
@@ -461,6 +462,10 @@ class OpenAIServingResponses(GenerateBaseServing):
                 ).token_ids
                 if prompt_token_ids is not None:
                     response_parser.set_prompt_token_ids(prompt_token_ids)
+                if deepseek_v41.is_flash(model_name):
+                    deepseek_v41.prepare_stop(
+                        sampling_params, tokenizer, response_parser, prompt_token_ids
+                    )
 
             context: ConversationContext
             function_tool_names = extract_function_tool_names(request.tools)

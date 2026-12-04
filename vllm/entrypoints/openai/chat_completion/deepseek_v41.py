@@ -3,13 +3,18 @@
 """DeepSeek V4.1 Flash wire contract for the public Chat Completions endpoint."""
 
 from collections.abc import AsyncIterator
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionRequest,
     ChatCompletionStreamResponse,
 )
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
+
+if TYPE_CHECKING:
+    from vllm.parser.abstract_parser import Parser
+    from vllm.sampling_params import SamplingParams
+    from vllm.tokenizers import TokenizerLike
 
 
 def is_flash(model: str) -> bool:
@@ -45,6 +50,23 @@ def prepare_request(request: ChatCompletionRequest) -> None:
         # parser then discards, sometimes leaving a whitespace-only answer.
         request.tools = None
     request._deepseek_chat = True
+
+
+def prepare_stop(
+    params: "SamplingParams",
+    tokenizer: "TokenizerLike",
+    parser: "Parser | None",
+    prompt_token_ids: list[int] | None,
+) -> None:
+    if (
+        params.stop
+        and parser is not None
+        and parser.reasoning_parser is not None
+        and not parser.is_reasoning_end(prompt_token_ids or [])
+    ):
+        params.stop_after_token_ids = tokenizer.encode(
+            "</think>", add_special_tokens=False
+        )
 
 
 def wire_fields(

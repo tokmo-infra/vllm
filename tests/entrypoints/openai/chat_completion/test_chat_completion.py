@@ -13,6 +13,90 @@ from tests.utils import RemoteOpenAIServer
 MODEL_NAME = "Qwen/Qwen2.5-1.5B-Instruct"
 
 
+def test_deepseek_stop_preserves_reasoning():
+    """Exercise the DeepSeek HTTP contract with small real thinking weights."""
+    import json
+
+    import httpx
+
+    name = "deepseek-v4.1-flash-1017"
+    args = [
+        "--served-model-name",
+        name,
+        "--reasoning-parser",
+        "deepseek_v41",
+        "--max-model-len",
+        "2048",
+        "--enforce-eager",
+        "--gpu-memory-utilization",
+        "0.1",
+    ]
+    with (
+        RemoteOpenAIServer(
+            "Qwen/Qwen3-0.6B", args, env_dict={"VLLM_USE_RUST_FRONTEND": "0"}
+        ) as server,
+        httpx.Client(timeout=120) as client,
+    ):
+        for thinking in (True, False):
+            expected = None
+            for stream in (False, True):
+                body = {
+                    "model": name,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": (
+                                "Copy precisely the following string verbatim, "
+                                "with no added spaces, quotes or commentary: "
+                                "ALPHA|HALT|OMEGA"
+                            ),
+                        }
+                    ],
+                    "max_tokens": 1024,
+                    "temperature": 0,
+                    "seed": 0,
+                    "thinking": {"type": "enabled" if thinking else "disabled"},
+                    "stop": [" ", "|HALT|"],
+                    "stream": stream,
+                }
+                if expected is None:
+                    control = client.post(
+                        server.url_for("v1", "chat", "completions"),
+                        json={**body, "stop": None, "stream": False},
+                    )
+                    control.raise_for_status()
+                    text = control.json()["choices"][0]["message"]["content"]
+                    expected = text.split("|HALT|", 1)[0]
+                    assert expected.strip() == "ALPHA"
+                response = client.post(
+                    server.url_for("v1", "chat", "completions"), json=body
+                )
+                response.raise_for_status()
+                if stream:
+                    frames = [
+                        line[6:]
+                        for line in response.iter_lines()
+                        if line.startswith("data: ")
+                    ]
+                    assert frames.pop() == "[DONE]"
+                    choices = [
+                        c
+                        for frame in frames
+                        for c in json.loads(frame).get("choices", [])
+                    ]
+                    parts = [c["delta"] for c in choices]
+                    assert [
+                        c["finish_reason"] for c in choices if c.get("finish_reason")
+                    ] == ["stop"]
+                else:
+                    choice = response.json()["choices"][0]
+                    assert choice["finish_reason"] == "stop"
+                    parts = [choice["message"]]
+                assert "".join(p.get("content") or "" for p in parts) == expected
+                reasoning = "".join(p.get("reasoning_content") or "" for p in parts)
+                assert bool(reasoning) == thinking
+
+
 def test_deepseek_chat_wire_contract():
     # Only HTTP admission and serialization depend on the served protocol name.
     # Small weights suffice to exercise the actual streaming endpoint.

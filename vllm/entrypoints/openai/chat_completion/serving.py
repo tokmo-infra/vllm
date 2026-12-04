@@ -369,6 +369,10 @@ class OpenAIServingChat(GenerateBaseServing):
                     max_tokens,
                     self.default_sampling_params,
                 )
+                if deepseek_v41.is_flash(model_name):
+                    deepseek_v41.prepare_stop(
+                        sampling_params, tokenizer, parser, prompt_token_ids
+                    )
 
             self._log_inputs(
                 sub_request_id,

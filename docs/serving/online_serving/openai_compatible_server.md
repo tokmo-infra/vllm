@@ -40,6 +40,8 @@ When serving `deepseek-v4.1-flash` or `deepseek-v4.1-flash-1017`, Chat Completio
 
 When thinking is disabled, both `reasoning` and `reasoning_content` are omitted from response messages and streaming deltas, including when their values would otherwise be null or empty. Use `thinking: {"type": "disabled"}` or `reasoning_effort: "none"`; an explicit `thinking` setting takes precedence over `reasoning_effort`.
 
+Custom `stop` strings match the answer after reasoning ends. A stop string mentioned in the reasoning does not terminate generation or suppress the answer. This applies to both JSON and streaming output; when thinking is disabled, stop matching starts immediately.
+
 ## Completions API
 
 In your terminal, you can [install](../../getting_started/installation/README.md) vLLM, then start the server with the [`vllm serve`](../../configuration/serve_args.md) command. (You can also use our [Docker](../../deployment/docker.md) image.)
