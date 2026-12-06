@@ -1016,7 +1016,7 @@ async def test_chat_full_generator_gives_each_choice_parser_the_prompt():
     assert prompts == [[7, 8], [7, 8]]
 
 
-@pytest.mark.parametrize("ttl", ["5m", "1h", "30m", "2h"])
+@pytest.mark.parametrize("ttl", ["5m", "1h"])
 def test_k31_chat_cache_options(ttl):
     request = ChatCompletionRequest(
         model="kimi-k3.1-pro",
@@ -1025,6 +1025,32 @@ def test_k31_chat_cache_options(ttl):
     )
     validate_k31_request(request, None)
     assert request.model_dump()["prompt_cache_options"]["ttl"] == ttl
+
+
+@pytest.mark.parametrize(
+    "options", [{"ttl": "30m"}, {"ttl": "2h"}, {"mode": "explicit"}]
+)
+def test_k31_chat_rejects_cache_options_without_an_official_tier(options):
+    with pytest.raises(ValueError, match="ttl|mode"):
+        ChatCompletionRequest(
+            model="kimi-k3.1-pro",
+            messages=[{"role": "user", "content": "hello"}],
+            prompt_cache_options=options,
+        )
+
+
+@pytest.mark.parametrize("options", [None, {}, {"mode": "implicit"}, {"ttl": "1h"}])
+def test_k31_chat_cache_omission_selects_five_minutes(options):
+    request = ChatCompletionRequest(
+        model="kimi-k3.1-pro",
+        messages=[{"role": "user", "content": "hello"}],
+        **({} if options is None else {"prompt_cache_options": options}),
+    )
+    params = request.to_sampling_params(32, {})
+    assert params.extra_args is not None
+    assert params.extra_args["k31_requested_cache_ttl"] == (options or {}).get(
+        "ttl", "5m"
+    )
 
 
 @pytest.mark.asyncio

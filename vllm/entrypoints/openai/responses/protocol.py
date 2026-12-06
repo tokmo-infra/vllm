@@ -485,9 +485,10 @@ class ResponsesRequest(OpenAIBaseModel):
     @field_validator("prompt_cache_options", mode="before")
     @classmethod
     def _parse_cache_options(cls, value: object, info: ValidationInfo) -> object:
-        if value is None or is_k31_model_name(info.data.get("model")):
-            # K31 accepts its native options as well as the existing Responses schema.
+        if value is None:
             return value
+        if is_k31_model_name(info.data.get("model")):
+            return K31PromptCacheOptions.model_validate(value)
         return PromptCacheOptionsParam.model_validate(value)
 
     @field_validator("prompt_cache_retention", mode="before")
@@ -635,7 +636,12 @@ class ResponsesRequest(OpenAIBaseModel):
         if isinstance(stop, str):
             stop = [stop]
 
-        extra_args: dict[str, Any] = self.vllm_xargs if self.vllm_xargs else {}
+        extra_args: dict[str, Any] = dict(self.vllm_xargs or {})
+        if is_k31_model_name(self.model):
+            options = self.prompt_cache_options
+            extra_args["k31_requested_cache_ttl"] = getattr(options, "ttl", "5m")
+        else:
+            extra_args.pop("k31_requested_cache_ttl", None)
         if self.kv_transfer_params:
             extra_args["kv_transfer_params"] = self.kv_transfer_params
         if self.ec_transfer_params:

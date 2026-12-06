@@ -250,7 +250,11 @@ class KVCacheManager:
 
     def prefix_cache_lookup_enabled(self, request: Request) -> bool:
         """Whether a local prefix cache lookup may be run for this request."""
-        return self.enable_caching and request.prefix_cache_hit_limit != 0
+        return (
+            self.enable_caching
+            and request.prefix_cache_hit_limit != 0
+            and getattr(request, "k31_cache_read_limit", None) != 0
+        )
 
     def get_num_cached_tokens(self, request: Request) -> int:
         """How many of a request's tokens are already in the prefix cache.
@@ -270,7 +274,7 @@ class KVCacheManager:
             return 0
         # Mirrors `get_computed_blocks`: the last token is always recomputed.
         _, num_computed_tokens, _ = self.coordinator.find_longest_cache_hit(
-            request.block_hashes, request.num_tokens - 1
+            request.block_hashes, request.get_max_cache_hit_length()
         )
         return num_computed_tokens
 

@@ -187,12 +187,28 @@ including when the server uses `--enable-force-include-usage`.
 
 K3.1 Chat and Responses accept
 `prompt_cache_options={"mode":"implicit","ttl":"5m"}` or the `1h` tier.
-Responses also accepts the existing `30m` option. Chat and Messages pass
-through additional TTL strings, including `2h`. For Messages, use
-`cache_control={"type":"ephemeral","ttl":"1h"}`.
-The cache backend controls actual retention. Messages includes measured
-reasoning tokens in `usage.output_tokens_details.thinking_tokens`; a measured
-zero cache write also yields zero for both `usage.cache_creation` tiers.
+For Messages, use `cache_control={"type":"ephemeral","ttl":"1h"}` at the
+request's top level. Omission of the options or their TTL selects `5m` in all
+three protocols. K3.1 accepts only `5m` and `1h`, with implicit writes;
+the former `30m`, `2h` and explicit-mode compatibility options are rejected.
+Other models retain their own cache options.
+To enforce Kimi cache lifetimes across prefill workers, configure a shared
+Redis namespace on the prefills with `VLLM_K31_CACHE_LEASE_NAMESPACE` and
+`VLLM_K31_CACHE_LEASE_URL_FILE`. The file contains a Redis connection URL.
+Use a deployment-specific namespace, TLS and a service credential. Install
+the optional `k31-cache` extra in the serving image. Existing request
+cache salts and multimodal identities remain part of the block fingerprints.
+
+The first successful full-block publication chooses the tier. Reading a live
+prefix renews its original tier, including extensions. Expired prefixes must
+be recomputed in both GPU and Mooncake caches. Messages reports measured
+writes in `usage.cache_creation.ephemeral_5m_input_tokens` and
+`ephemeral_1h_input_tokens`. Short prompts skip the metadata service.
+If the service is unavailable, the prefill computes the prompt and omits
+unconfirmed writes from billing. Deploy the matching PD Router so decode
+workers receive the prefill's permitted read length and measured write tiers.
+Messages also reports measured reasoning in
+`usage.output_tokens_details.thinking_tokens`.
 
 #### Extra parameters
 

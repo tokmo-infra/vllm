@@ -269,13 +269,24 @@ def test_k31_responses_cache_options(options, ttl):
     assert result["prompt_cache_options"] == {"mode": "implicit", "ttl": ttl}
 
 
-@pytest.mark.parametrize(
-    "options,mode", [({"ttl": "30m"}, "implicit"), ({"mode": "explicit"}, "explicit")]
-)
-def test_k31_responses_preserves_existing_cache_options(options, mode):
-    result = _echoed_response(model="kimi-k3.1-pro", prompt_cache_options=options)
-    assert result["prompt_cache_options"]["ttl"] == "30m"
-    assert result["prompt_cache_options"]["mode"] == mode
+@pytest.mark.parametrize("options", [None, {}, {"mode": "implicit"}, {"ttl": "1h"}])
+def test_k31_responses_cache_omission_selects_five_minutes(options):
+    request = ResponsesRequest(
+        model="kimi-k3.1-pro",
+        input="hello",
+        **({} if options is None else {"prompt_cache_options": options}),
+    )
+    params = request.to_sampling_params(32)
+    assert params.extra_args is not None
+    assert params.extra_args["k31_requested_cache_ttl"] == (options or {}).get(
+        "ttl", "5m"
+    )
+
+
+@pytest.mark.parametrize("options", [{"ttl": "30m"}, {"mode": "explicit"}])
+def test_k31_responses_rejects_cache_options_without_an_official_tier(options):
+    with pytest.raises(ValidationError, match="prompt_cache_options"):
+        _echoed_response(model="kimi-k3.1-pro", prompt_cache_options=options)
 
 
 def test_k31_responses_rejects_unknown_cache_options():

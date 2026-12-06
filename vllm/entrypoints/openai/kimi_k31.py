@@ -110,7 +110,8 @@ def normalize_k31_chat_request(data: dict[str, Any]) -> tuple[dict[str, Any], in
             or data.get("structured_outputs")
         ):
             raise VLLMValidationError(
-                "Partial continuation with structured output constraints is not supported",
+                "Partial continuation with structured output constraints "
+                "is not supported",
                 parameter="response_format",
             )
         if inventory and data.get("tool_choice", "auto") != "none":
@@ -147,7 +148,7 @@ class K31PromptCacheOptions(BaseModel):
 
 class K31MessageCacheControl(BaseModel):
     type: Literal["ephemeral"]
-    ttl: str = "5m"
+    ttl: Literal["5m", "1h"] = "5m"
 
 
 def validate_k31_request(
