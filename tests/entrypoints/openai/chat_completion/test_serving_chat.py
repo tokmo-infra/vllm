@@ -1040,17 +1040,14 @@ def test_k31_chat_rejects_cache_options_without_an_official_tier(options):
 
 
 @pytest.mark.parametrize("options", [None, {}, {"mode": "implicit"}, {"ttl": "1h"}])
-def test_k31_chat_cache_omission_selects_five_minutes(options):
+def test_k31_chat_cache_options_do_not_enable_engine_leases(options):
     request = ChatCompletionRequest(
         model="kimi-k3.1-pro",
         messages=[{"role": "user", "content": "hello"}],
         **({} if options is None else {"prompt_cache_options": options}),
     )
     params = request.to_sampling_params(32, {})
-    assert params.extra_args is not None
-    assert params.extra_args["k31_requested_cache_ttl"] == (options or {}).get(
-        "ttl", "5m"
-    )
+    assert "k31_requested_cache_ttl" not in (params.extra_args or {})
 
 
 @pytest.mark.asyncio

@@ -1787,7 +1787,7 @@ def test_k31_messages_rejects_cache_options_without_an_official_tier():
 @pytest.mark.parametrize(
     "control", [None, {"type": "ephemeral"}, {"type": "ephemeral", "ttl": "1h"}]
 )
-def test_k31_messages_cache_omission_selects_five_minutes(control):
+def test_k31_messages_cache_options_do_not_enable_engine_leases(control):
     request = AnthropicMessagesRequest(
         model="kimi-k3.1-pro",
         max_tokens=32,
@@ -1795,10 +1795,7 @@ def test_k31_messages_cache_omission_selects_five_minutes(control):
         cache_control=control,
     )
     params = _convert(request).to_sampling_params(32, {})
-    assert params.extra_args is not None
-    assert params.extra_args["k31_requested_cache_ttl"] == (control or {}).get(
-        "ttl", "5m"
-    )
+    assert "k31_requested_cache_ttl" not in (params.extra_args or {})
 
 
 def test_other_models_ignore_top_level_cache_control():

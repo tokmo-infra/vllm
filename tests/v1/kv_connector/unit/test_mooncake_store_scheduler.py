@@ -1088,11 +1088,9 @@ def test_failed_store_receive_recomputes_without_repeating_lookup(store_load, fa
     assert scheduler.get_num_new_matched_tokens(request, 0) == (32, True)
 
 
-@pytest.mark.parametrize("limit,lookup_length", [(16, 17), (32, 33), (48, 48)])
-def test_k31_lease_boundary_is_not_the_store_request_sampling_token(
-    limit, lookup_length
-):
-    """A live lease ends before the prompt; Store may reuse its final block."""
+@pytest.mark.parametrize("limit", [0, 16, 32, 48])
+def test_removed_k31_lease_cannot_block_available_store_cache(limit):
+    """Stale lease metadata must not force a queued request to recompute."""
     config = VllmConfig(
         device_config=DeviceConfig(device="cpu"),
         cache_config=CacheConfig(block_size=16),
@@ -1114,7 +1112,7 @@ def test_k31_lease_boundary_is_not_the_store_request_sampling_token(
             )
         ],
     )
-    lookup = _StubLookupClient(hit_tokens=min(limit, 32))
+    lookup = _StubLookupClient(hit_tokens=32)
     with patch(
         "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store."
         "scheduler.LookupKeyClient",
@@ -1130,12 +1128,12 @@ def test_k31_lease_boundary_is_not_the_store_request_sampling_token(
     )
     request.k31_cache_read_limit = limit
     scheduler.start_lookup_prefetch(request)
-    assert lookup.prefetched == [(request.request_id, lookup_length)]
-    assert scheduler.get_num_new_matched_tokens(request, 0) == (min(limit, 32), True)
-    assert lookup.num_tokens == [lookup_length]
+    assert lookup.prefetched == [(request.request_id, 48)]
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (32, True)
+    assert lookup.num_tokens == [48]
     request.k31_cache_read_limit = 0
-    assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
-    assert lookup.num_tokens == [lookup_length]
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (32, True)
+    assert lookup.num_tokens == [48, 48]
 
 
 def _make_admission_request(request_id="req-0"):

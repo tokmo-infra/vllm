@@ -270,17 +270,14 @@ def test_k31_responses_cache_options(options, ttl):
 
 
 @pytest.mark.parametrize("options", [None, {}, {"mode": "implicit"}, {"ttl": "1h"}])
-def test_k31_responses_cache_omission_selects_five_minutes(options):
+def test_k31_responses_cache_options_do_not_enable_engine_leases(options):
     request = ResponsesRequest(
         model="kimi-k3.1-pro",
         input="hello",
         **({} if options is None else {"prompt_cache_options": options}),
     )
     params = request.to_sampling_params(32)
-    assert params.extra_args is not None
-    assert params.extra_args["k31_requested_cache_ttl"] == (options or {}).get(
-        "ttl", "5m"
-    )
+    assert "k31_requested_cache_ttl" not in (params.extra_args or {})
 
 
 @pytest.mark.parametrize("options", [{"ttl": "30m"}, {"mode": "explicit"}])
