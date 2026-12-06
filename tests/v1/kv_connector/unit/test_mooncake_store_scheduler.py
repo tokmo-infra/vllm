@@ -8,6 +8,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from vllm.config import CacheConfig, DeviceConfig, KVTransferConfig, VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.coordinator import (
     MooncakeStoreCoordinator,
 )
@@ -25,10 +26,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.scheduler impor
     MooncakeStoreScheduler,
     _partial_tail_non_mamba_puts,
 )
+from vllm.sampling_params import SamplingParams
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
-from vllm.v1.core.sched.output import KVConnectorBlockState
+from vllm.v1.core.sched.output import KVConnectorBlockState, SchedulerOutput
 from vllm.v1.kv_cache_interface import (
     CircularBufferSpec,
     FullAttentionSpec,
@@ -36,7 +38,8 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroupSpec,
     MambaSpec,
 )
-from vllm.v1.request import RequestStatus
+from vllm.v1.outputs import KVConnectorOutput
+from vllm.v1.request import Request, RequestStatus
 
 
 def _make_bare_scheduler(
@@ -53,6 +56,8 @@ def _make_bare_scheduler(
     scheduler.save_decode_cache = save_decode_cache
     scheduler.enable_kv_events = False
     scheduler.lookup_async = False
+    scheduler.load_async = True
+    scheduler.retention_config = None
     scheduler.client = _StubLookupClient(hit_tokens=0)
     scheduler.enable_lookup = True
     scheduler._capacity_only = False
@@ -63,6 +68,8 @@ def _make_bare_scheduler(
     scheduler._store_group_ids = (0,)
     scheduler._store_group_id_by_kv_cache_group_id = {0: 0, 1: 1}
     scheduler.load_specs = {}
+    scheduler._pending_async_store_loads = set()
+    scheduler._bypass_store_reads = set()
     scheduler._unfinished_request_ids = {"req-0"}
     scheduler._unfinished_requests = {}
     scheduler._request_trackers = {}
@@ -244,8 +251,8 @@ def _preempt(scheduler: MooncakeStoreScheduler):
     return scheduler.build_connector_meta(_make_preemption_scheduler_output())
 
 
-def _make_worker_output(completed_saves: dict[int, int]) -> SimpleNamespace:
-    return SimpleNamespace(
+def _make_worker_output(completed_saves: dict[int, int]) -> KVConnectorOutput:
+    return KVConnectorOutput(
         kv_connector_worker_meta=MooncakeStoreWorkerMetadata(
             completed_saves=completed_saves
         )
@@ -1012,6 +1019,73 @@ class _StubLookupClient:
     ) -> MooncakeLookupResult:
         self.num_tokens.append(num_tokens)
         return MooncakeLookupResult(self._hit_tokens)
+
+
+@pytest.mark.parametrize(
+    "store_load,failed", [(True, True), (True, False), (False, True)]
+)
+def test_failed_store_receive_recomputes_without_repeating_lookup(store_load, failed):
+    """Only a failed load issued by Store suppresses its next lookup."""
+    config = VllmConfig(
+        device_config=DeviceConfig(device="cpu"),
+        cache_config=CacheConfig(block_size=16),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="MooncakeStoreConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"load_async": True, "lookup_async": True},
+        ),
+    )
+    cache = KVCacheConfig(
+        num_blocks=8,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                ["attention"],
+                FullAttentionSpec(
+                    block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
+                ),
+            )
+        ],
+    )
+    lookup = _StubLookupClient(hit_tokens=32)
+    with patch(
+        "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store."
+        "scheduler.LookupKeyClient",
+        return_value=lookup,
+    ):
+        scheduler = MooncakeStoreScheduler(config, cache)
+    request = Request(
+        request_id="retry",
+        prompt_token_ids=list(range(48)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        block_hashes=[b"h0", b"h1", b"h2"],
+    )
+    if store_load:
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (32, True)
+        scheduler.update_state_after_alloc(
+            request, KVCacheBlocks(([KVCacheBlock(1), KVCacheBlock(2)],)), 32
+        )
+        meta = scheduler.build_connector_meta(SchedulerOutput.make_empty())
+        assert len(meta.requests) == 1 and meta.requests[0].load_spec is not None
+    scheduler.update_connector_output(
+        KVConnectorOutput(
+            finished_recving={request.request_id},
+            failed_recving={request.request_id} if failed else set(),
+        )
+    )
+    count = len(lookup.num_tokens)
+    scheduler.start_lookup_prefetch(request)
+    bypass = store_load and failed
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (
+        (0, False) if bypass else (32, True)
+    )
+    assert len(lookup.num_tokens) == count + (not bypass)
+    assert bool(lookup.prefetched) == (not bypass)
+    finished = SchedulerOutput.make_empty()
+    finished.finished_req_ids.add(request.request_id)
+    scheduler.build_connector_meta(finished)
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (32, True)
 
 
 def _make_admission_request(request_id="req-0"):
@@ -1986,8 +2060,8 @@ def _load_tails_then_hand_off(
     offloads: list[tuple[int, int, int]],
     older_tail_boundaries: tuple[TailKeyBoundary, ...] = (),
 ) -> ReqMeta:
-    """Load a 45-token prompt's hit with ``tail_key_boundaries``, then hand off
-    ``offloads`` once the prompt is computed. Returns the hand-off store job."""
+    """Load a 45-token prompt's hit with `tail_key_boundaries`, then hand off
+    `offloads` once the prompt is computed. Returns the hand-off store job."""
     _make_pending_load_unfinished_request(
         scheduler,
         num_tokens=45,

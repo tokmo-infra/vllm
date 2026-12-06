@@ -251,6 +251,10 @@ class MooncakeStoreScheduler:
 
         # Per-request state
         self.load_specs: dict[str, LoadSpec] = {}  # to be loaded
+        # MultiConnector reports merged completions. Attribute failures only
+        # to requests for which this connector emitted an actual async load.
+        self._pending_async_store_loads: set[str] = set()
+        self._bypass_store_reads: set[str] = set()
         # Save progress starts when a request is scheduled for compute.
         self._request_trackers: dict[str, RequestTracker] = {}
         self._unfinished_requests: dict[str, tuple[Request, tuple[list[int], ...]]] = {}
@@ -280,6 +284,7 @@ class MooncakeStoreScheduler:
             not self.enable_lookup
             or not self.lookup_async
             or request.skip_reading_external_kv
+            or request.request_id in self._bypass_store_reads
             or request.num_tokens < self._lookup_align()
             or not request.block_hashes
         ):
@@ -305,7 +310,7 @@ class MooncakeStoreScheduler:
             and not self._admit_session(request)
         ):
             return None, False
-        if not self.enable_lookup:
+        if not self.enable_lookup or request.request_id in self._bypass_store_reads:
             return 0, False
         if self.retention_config is not None:
             self._release_proposed_read(self.load_specs.pop(request.request_id, None))
@@ -423,6 +428,8 @@ class MooncakeStoreScheduler:
         can_process_cached = not is_consumer or self.save_decode_cache
 
         for finished_req_id in scheduler_output.finished_req_ids:
+            self._pending_async_store_loads.discard(finished_req_id)
+            self._bypass_store_reads.discard(finished_req_id)
             self.client.discard(finished_req_id)
             self._release_proposed_read(self.load_specs.pop(finished_req_id, None))
             self._request_trackers.pop(finished_req_id, None)
@@ -608,6 +615,8 @@ class MooncakeStoreScheduler:
                 )
                 if req_meta is not None:
                     meta.add_request(req_meta)
+                    if self.load_async:
+                        self._pending_async_store_loads.add(request_id)
 
         block_state = getattr(scheduler_output, "kv_connector_block_state", None)
         if (
@@ -981,7 +990,22 @@ class MooncakeStoreScheduler:
             )
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
-        """Drop the block references of store jobs every rank has finished."""
+        """Handle Store receives and release references to completed saves."""
+        completed = self._pending_async_store_loads.intersection(
+            connector_output.finished_recving or ()
+        )
+        self._pending_async_store_loads.difference_update(completed)
+        for req_id in completed.intersection(connector_output.failed_recving):
+            # The engine's existing failure policy frees the invalid allocation
+            # before recomputing. Do not offer the same Store hit on reschedule.
+            # Leave local prefix caching and all other connectors untouched.
+            self._bypass_store_reads.add(req_id)
+            logger.warning(
+                "Mooncake Store async KV load failed; bypassing shared KV reads "
+                "for request_id=%s on reschedule",
+                req_id,
+            )
+
         meta = connector_output.kv_connector_worker_meta
         if not isinstance(meta, MooncakeStoreWorkerMetadata):
             return

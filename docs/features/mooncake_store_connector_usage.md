@@ -447,6 +447,14 @@ This bounds the scheduler's wait for prefix lookup. It does not cancel a master
 RPC already running inside the worker or apply to KV loads and saves. Store
 reset waits at most 60 seconds.
 
+When an asynchronous Store load fails, the connector bypasses further Store
+reads for that request until it finishes. With the engine's recompute failure
+policy, rescheduling recomputes the missing KV instead of repeatedly attempting
+the same failed Store hit. Local prefix caching remains available. In a
+MultiConnector deployment, this applies only to requests for which Store issued
+an actual load; failures reported solely by another connector do not disable
+Store reads.
+
 ### kv_connector_extra_config
 
 - `load_async` (bool): Enable asynchronous loading for better compute-I/O overlap. Default: `true`.
