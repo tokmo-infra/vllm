@@ -280,7 +280,12 @@ class MooncakeStoreScheduler:
     @staticmethod
     def _readable_tokens(request: Request) -> int:
         limit = getattr(request, "k31_cache_read_limit", None)
-        return request.num_tokens if limit is None else min(limit, request.num_tokens)
+        # Store reserves the request's last token for sampling. A lease boundary
+        # is reusable KV, so keep one trailing prompt token in the lookup length;
+        # _readable_hashes still excludes every block beyond the live lease.
+        return (
+            request.num_tokens if limit is None else min(limit + 1, request.num_tokens)
+        )
 
     def _readable_hashes(self, request: Request):
         limit = getattr(request, "k31_cache_read_limit", None)

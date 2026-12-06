@@ -1088,6 +1088,56 @@ def test_failed_store_receive_recomputes_without_repeating_lookup(store_load, fa
     assert scheduler.get_num_new_matched_tokens(request, 0) == (32, True)
 
 
+@pytest.mark.parametrize("limit,lookup_length", [(16, 17), (32, 33), (48, 48)])
+def test_k31_lease_boundary_is_not_the_store_request_sampling_token(
+    limit, lookup_length
+):
+    """A live lease ends before the prompt; Store may reuse its final block."""
+    config = VllmConfig(
+        device_config=DeviceConfig(device="cpu"),
+        cache_config=CacheConfig(block_size=16),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="MooncakeStoreConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"load_async": True, "lookup_async": True},
+        ),
+    )
+    cache = KVCacheConfig(
+        num_blocks=8,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                ["attention"],
+                FullAttentionSpec(
+                    block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
+                ),
+            )
+        ],
+    )
+    lookup = _StubLookupClient(hit_tokens=min(limit, 32))
+    with patch(
+        "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store."
+        "scheduler.LookupKeyClient",
+        return_value=lookup,
+    ):
+        scheduler = MooncakeStoreScheduler(config, cache)
+    request = Request(
+        request_id="lease-boundary",
+        prompt_token_ids=list(range(48)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        block_hashes=[b"h0", b"h1", b"h2"],
+    )
+    request.k31_cache_read_limit = limit
+    scheduler.start_lookup_prefetch(request)
+    assert lookup.prefetched == [(request.request_id, lookup_length)]
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (min(limit, 32), True)
+    assert lookup.num_tokens == [lookup_length]
+    request.k31_cache_read_limit = 0
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
+    assert lookup.num_tokens == [lookup_length]
+
+
 def _make_admission_request(request_id="req-0"):
     return SimpleNamespace(
         request_id=request_id,

@@ -207,6 +207,12 @@ writes in `usage.cache_creation.ephemeral_5m_input_tokens` and
 If the service is unavailable, the prefill computes the prompt and omits
 unconfirmed writes from billing. Deploy the matching PD Router so decode
 workers receive the prefill's permitted read length and measured write tiers.
+Enabling leases preserves existing Store keys and their serialized KV format.
+An older prefix without a shared TTL record is recomputed once before acquiring
+a measured lease; it is not assigned a guessed historical lifetime. Existing
+L2/L3 data remains available under the same native hashes. Store lookups keep
+the final sampling token separate from the reusable lease boundary, and failed
+Store loads retain the per-request recompute fallback.
 Messages also reports measured reasoning in
 `usage.output_tokens_details.thinking_tokens`.
 
