@@ -1,0 +1,75 @@
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/scheduler.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/scheduler.py
+@@ -215,6 +215,9 @@
+         # hit while the GET keeps failing, so they skip the store from then on
+         # and recompute locally instead of reloading in a loop.
+         self._load_failed_req_ids: set[str] = set()
++        # MultiConnector merges Store and direct P/D responses. Attribute
++        # failed receives only to actual, outstanding async Store loads.
++        self._pending_async_store_loads: set[str] = set()
+         self._finished_partial_tail_metas: dict[str, ReqMeta] = {}
+         self._finished_lookahead_metas: dict[str, ReqMeta] = {}
+         # Each pending checkpoint holds one reference per exact Mamba source.
+@@ -293,6 +296,7 @@
+             not self.enable_lookup
+             or not self.lookup_async
+             or request.skip_reading_external_kv
++            or request.request_id in self._load_failed_req_ids
+             or request.num_tokens < self._lookup_align()
+             or not request.block_hashes
+         ):
+@@ -417,6 +421,7 @@
+             self._unfinished_requests.pop(finished_req_id, None)
+             self._unfinished_request_ids.discard(finished_req_id)
+             self._load_failed_req_ids.discard(finished_req_id)
++            self._pending_async_store_loads.discard(finished_req_id)
+
+         preempted_ids = scheduler_output.preempted_req_ids or set()
+         for req_id in preempted_ids:
+@@ -572,6 +577,12 @@
+                 )
+                 if req_meta is not None:
+                     meta.add_request(req_meta)
++                    if (
++                        self.load_async
++                        and req_meta.load_spec is not None
++                        and req_meta.load_spec.can_load
++                    ):
++                        self._pending_async_store_loads.add(request_id)
+
+         block_state = getattr(scheduler_output, "kv_connector_block_state", None)
+         if (
+@@ -1007,13 +1018,26 @@
+     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
+         """Record failed loads and drop the block references of store jobs
+         every rank has finished."""
+-        # Every load error is reported per request in failed_recving, so the
+-        # block-level invalid_block_ids are not needed here. A request aborted
+-        # mid-load is cleaned up before its failure arrives; skip it so the
+-        # entry is not leaked.
+-        self._load_failed_req_ids |= (
+-            connector_output.failed_recving & self._unfinished_request_ids
+-        )
++        # Failure and all-rank drain can arrive in separate outputs.
++        # Record the former before consuming the latter; the engine still
++        # owns drain, freeing and local recompute or terminal failure.
++        if connector_output.failed_recving and self._pending_async_store_loads:
++            for req_id in connector_output.failed_recving:
++                if (
++                    req_id not in self._pending_async_store_loads
++                    or req_id in self._load_failed_req_ids
++                ):
++                    continue
++                self._load_failed_req_ids.add(req_id)
++                logger.warning(
++                    "Mooncake Store async KV load failed; bypassing shared KV reads "
++                    "for request_id=%s on reschedule",
++                    req_id,
++                )
++        if connector_output.finished_recving and self._pending_async_store_loads:
++            self._pending_async_store_loads.difference_update(
++                connector_output.finished_recving
++            )
+
+         meta = connector_output.kv_connector_worker_meta
+         if not isinstance(meta, MooncakeStoreWorkerMetadata):

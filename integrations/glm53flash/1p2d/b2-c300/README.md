@@ -27,3 +27,8 @@ python3 -B integrations/glm53flash/1p2d/b2-c300/check.py --mounts d
 4. 检查 8P/16D 就绪、P/D 同一镜像 ID、容器内 overlay SHA、三协议 streaming/usage/终态、Router 低并发分布和长前缀复用。正式复测使用独立冷缓存，C300/U450，55% 后开始计分，不能维持并发时停止；289 条为该轮终止口径，不能计入失败率。
 
 `p.patch` 和 `d.patch` 是相对各自现场前置 overlay 的最小增量；锁定后的完整文件在 `overlays/`。两份补丁均已反向再重应用并逐字节比较；CPU 调度 12 例及真实 libzmq 旧地址碰撞、128 次新 monitor 和异常清理通过。这里保存的是已验收运行身份，不承诺从分支 HEAD 或公共基镜像单独重建原 digest。
+
+## 后续部署
+
+- 共享 KV 失败降级使用 [补丁镜像](store-read-fallback/README.md)。保持原 P/D overlays 和 Router / Store 镜像不变；该镜像未参与上面的历史 C300。
+- 新建 P/D vLLM 时加入 `--override-generation-config '{"temperature":0.1}'`。已有 override JSON 则合并该键，保留其他配置。请求不传温度时使用 0.1；显式传值（包括 0）优先。历史 C300 模板和现有容器不改。
