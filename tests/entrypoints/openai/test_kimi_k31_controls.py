@@ -4,8 +4,13 @@
 
 import os
 import unittest
+from copy import deepcopy
+from typing import Any
 
-from vllm.entrypoints.anthropic.protocol import AnthropicMessagesRequest
+from vllm.entrypoints.anthropic.protocol import (
+    AnthropicCountTokensRequest,
+    AnthropicMessagesRequest,
+)
 from vllm.entrypoints.anthropic.serving import AnthropicServingMessages
 from vllm.entrypoints.generate.base.protocol import ResponseFormat
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
@@ -19,6 +24,94 @@ from vllm.sampling_params import SamplingType
 
 
 class K31Controls(unittest.TestCase):
+    def test_deferred_tools_require_reference_and_survive_serialization(self):
+        body: dict[str, Any] = {
+            "model": "kimi-k3.1-pro",
+            "messages": [{"role": "user", "content": "Weather?"}],
+            "tools": [
+                {"name": "ping", "description": "health", "input_schema": {}},
+                {
+                    "name": "get_weather",
+                    "description": "weather",
+                    "input_schema": {},
+                    "defer_loading": True,
+                },
+            ],
+        }
+
+        def convert(value, expected, request_cls=AnthropicMessagesRequest):
+            fields = (
+                {**value, "max_tokens": 128}
+                if request_cls is AnthropicMessagesRequest
+                else value
+            )
+            chat = AnthropicServingMessages.to_chat_completion_request(
+                request_cls(**fields)
+            )
+            self.assertEqual([t.function.name for t in chat.tools or []], expected)
+            self.assertEqual(
+                [t.function.name for t in chat.template_tools or []], expected
+            )
+            self.assertEqual(
+                [t["function"]["name"] for t in chat.model_dump().get("tools") or []],
+                expected,
+            )
+
+        for request_cls in (AnthropicMessagesRequest, AnthropicCountTokensRequest):
+            convert(body, ["ping"], request_cls)
+        convert({**body, "model": "other-model"}, ["ping", "get_weather"])
+        active = deepcopy(body)
+        active["messages"] += [
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": "call_ping", "name": "ping", "input": {}}
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "call_ping",
+                        "content": [
+                            {"type": "tool_reference", "tool_name": "get_weather"}
+                        ],
+                    }
+                ],
+            },
+        ]
+        convert(active, ["ping", "get_weather"])
+        active["messages"].append(
+            {
+                "role": "system",
+                "content": [
+                    {
+                        "type": "tool_removal",
+                        "tool": {"type": "tool_reference", "name": "get_weather"},
+                    }
+                ],
+            }
+        )
+        convert(active, ["ping"])
+        active["messages"].append(
+            {
+                "role": "system",
+                "content": [
+                    {
+                        "type": "tool_addition",
+                        "tool": {"type": "tool_reference", "name": "get_weather"},
+                    }
+                ],
+            }
+        )
+        convert(active, ["ping", "get_weather"])
+        invalid = deepcopy(body)
+        invalid["messages"] = active["messages"][:3]
+        invalid["tools"] = body["tools"][:1]
+        with self.assertRaisesRegex(ValueError, "not declared in tools"):
+            convert(invalid, [])
+
     def test_responses_zero_top_p_uses_greedy_sampler_and_public_metadata(self):
         request = ResponsesRequest(model="kimi-k3.1-pro", input="Reply OK.", top_p=0)
         validate_k31_request(request, "max")

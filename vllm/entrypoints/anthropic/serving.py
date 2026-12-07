@@ -52,6 +52,7 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionToolsParam,
 )
 from vllm.entrypoints.openai.chat_completion.serving import OpenAIServingChat
+from vllm.entrypoints.openai.kimi_k31 import is_k31_model_name
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.entrypoints.serve.engine.protocol import ErrorInfo, ErrorResponse, UsageInfo
 from vllm.entrypoints.serve.exception_handling.utils import sanitize_message
@@ -472,6 +473,11 @@ class AnthropicServingMessages(OpenAIServingChat):
         cls._handle_thinking(req, anthropic_request, disabled_thinking_effort)
         cls._convert_tool_choice(anthropic_request, req)
         cls._convert_tools(anthropic_request, req)
+        if is_k31_model_name(req.model):
+            # Rebuild K31's template inventory after assigning the resolved tools.
+            req = type(req).model_validate(
+                {**req.model_dump(by_alias=True), "tools": req.tools}
+            )
         return req
 
     @classmethod
@@ -857,14 +863,38 @@ class AnthropicServingMessages(OpenAIServingChat):
         longer deferred, a tool added by value is declared, and a removed tool
         is dropped.
         """
-        changes = [
-            block
-            for msg in anthropic_request.messages
-            if not isinstance(msg.content, str)
-            for block in msg.content
-            if block.type in ("tool_addition", "tool_removal")
-        ]
+        k31 = is_k31_model_name(anthropic_request.model)
+        changes = []
+        for msg in anthropic_request.messages:
+            if isinstance(msg.content, str):
+                continue
+            for block in msg.content:
+                if block.type in ("tool_addition", "tool_removal"):
+                    changes.append(block)
+                elif (
+                    k31
+                    and block.type == "tool_result"
+                    and isinstance(block.content, list)
+                ):
+                    for part in block.content:
+                        if part.get("type") == "tool_reference":
+                            changes.append(
+                                AnthropicContentBlock.model_validate(
+                                    {
+                                        "type": "tool_addition",
+                                        "tool": {
+                                            "type": "tool_reference",
+                                            "name": part.get("tool_name")
+                                            or part.get("name"),
+                                        },
+                                    }
+                                )
+                            )
         if not changes:
+            if k31 and anthropic_request.tools is not None:
+                return [
+                    tool for tool in anthropic_request.tools if not tool.defer_loading
+                ]
             return anthropic_request.tools
 
         tools = {tool.name: tool for tool in anthropic_request.tools or []}
@@ -888,7 +918,11 @@ class AnthropicServingMessages(OpenAIServingChat):
                 removed.add(name)
             else:
                 removed.discard(name)
-        return [tool for name, tool in tools.items() if name not in removed]
+        return [
+            tool
+            for name, tool in tools.items()
+            if name not in removed and (not k31 or not tool.defer_loading)
+        ]
 
     @classmethod
     def _convert_tools(

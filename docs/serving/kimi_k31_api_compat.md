@@ -1,5 +1,14 @@
 # Kimi K3.1 API compatibility
 
+## Messages deferred tools (2026-12-07)
+
+K31 Messages and count_tokens hide tools marked `defer_loading: true` until a
+tool-result `tool_reference` or system `tool_addition` activates the definition.
+Changes are applied in conversation order, so a later `tool_removal` withdraws
+an earlier reference. Unknown references are rejected. The resolved list is
+used by both the parser and the native tokenizer, including after serializing
+the converted Chat request. Non-K31 conversion retains its existing behavior.
+
 ## Tencent Responses zero top_p compatibility (2026-12-07)
 
 K31 Responses accepts `top_p: 0` and uses the sampler's greedy path. The public
