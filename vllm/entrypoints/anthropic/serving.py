@@ -934,20 +934,10 @@ class AnthropicServingMessages(OpenAIServingChat):
         """
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug("Received messages request %s", request.model_dump_json())
-        if (
-            self.is_kimi_k31
-            and request.thinking
-            and request.thinking.type
-            in (
-                "disabled",
-                "between_tools",
-            )
-        ):
-            return self.create_error_response(
-                "Kimi K3.1 always reasons", param="thinking"
-            )
         disabled_thinking_effort = (
-            await self.disabled_thinking_effort_resolver.resolve_for(request)
+            "none"
+            if self.is_kimi_k31
+            else await self.disabled_thinking_effort_resolver.resolve_for(request)
         )
         chat_req = self.to_chat_completion_request(
             request,
@@ -1378,20 +1368,10 @@ class AnthropicServingMessages(OpenAIServingChat):
         raw_request: Request | None = None,
     ) -> AnthropicCountTokensResponse | ErrorResponse:
         """Implements Anthropic's messages.count_tokens endpoint."""
-        if (
-            self.is_kimi_k31
-            and request.thinking
-            and request.thinking.type
-            in (
-                "disabled",
-                "between_tools",
-            )
-        ):
-            return self.create_error_response(
-                "Kimi K3.1 always reasons", param="thinking"
-            )
         disabled_thinking_effort = (
-            await self.disabled_thinking_effort_resolver.resolve_for(request)
+            "none"
+            if self.is_kimi_k31
+            else await self.disabled_thinking_effort_resolver.resolve_for(request)
         )
         chat_req = self.to_chat_completion_request(
             request,

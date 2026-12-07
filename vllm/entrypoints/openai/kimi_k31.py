@@ -178,14 +178,20 @@ def validate_k31_request(
         ("reasoning_effort", kwargs.get("reasoning_effort")),
         ("thinking_effort", kwargs.get("thinking_effort")),
     ):
-        if value is not None and value not in ("low", "high", "max"):
+        if (
+            value is not None
+            and value not in ("low", "high", "max")
+            and not (name == "reasoning_effort" and value == "none")
+        ):
             raise VLLMValidationError(
-                "Kimi K3.1 supports low, high and max reasoning effort",
+                "Kimi K3.1 supports none, low, high and max reasoning effort",
                 parameter=name,
                 value=value,
             )
     if (request.model_extra or {}).get("thinking") is not None or any(
-        name in kwargs and kwargs[name] is not True
+        name in kwargs and type(kwargs[name]) is not bool
         for name in ("thinking", "enable_thinking")
     ):
-        raise VLLMValidationError("Kimi K3.1 always reasons", parameter="thinking")
+        raise VLLMValidationError(
+            "Expected boolean template thinking controls", parameter="thinking"
+        )
