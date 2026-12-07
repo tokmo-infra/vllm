@@ -72,7 +72,12 @@ from vllm.entrypoints.generate.base.protocol import (
     resolve_return_mm_kwargs_alias,
     validate_cache_salt,
 )
-from vllm.entrypoints.openai.kimi_k31 import K31PromptCacheOptions, is_k31_model_name
+from vllm.entrypoints.openai.kimi_k31 import (
+    K31_SAMPLING,
+    K31PromptCacheOptions,
+    is_k31_model_name,
+    uses_k31_greedy_sampling,
+)
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
@@ -643,6 +648,11 @@ class ResponsesRequest(OpenAIBaseModel):
         if self.ec_transfer_params:
             extra_args["ec_transfer_params"] = self.ec_transfer_params
 
+        if uses_k31_greedy_sampling(self):
+            # A zero nucleus keeps only the highest-probability token. Express
+            # that through the sampler's native greedy path (top_p must be > 0).
+            temperature, top_p = 0.0, 1.0
+
         return SamplingParams.from_optional(
             temperature=temperature,
             watermarking=self.watermarking,
@@ -1049,10 +1059,12 @@ class ResponsesResponse(OpenAIBaseModel):
             parallel_tool_calls=request.parallel_tool_calls
             if request.parallel_tool_calls is not None
             else ResponsesRequest.model_fields["parallel_tool_calls"].default,
-            temperature=sampling_params.temperature,
+            temperature=K31_SAMPLING["temperature"]
+            if uses_k31_greedy_sampling(request)
+            else sampling_params.temperature,
             tool_choice=request.tool_choice,
             tools=request.tools,
-            top_p=sampling_params.top_p,
+            top_p=0.0 if uses_k31_greedy_sampling(request) else sampling_params.top_p,
             background=request.background,
             max_output_tokens=sampling_params.max_tokens,
             max_tool_calls=request.max_tool_calls,

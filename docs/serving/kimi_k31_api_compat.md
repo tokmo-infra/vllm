@@ -1,5 +1,15 @@
 # Kimi K3.1 API compatibility
 
+## Tencent Responses zero top_p compatibility (2026-12-07)
+
+K31 Responses accepts `top_p: 0` and uses the sampler's greedy path. The public
+response preserves `top_p: 0` and the K31 temperature, while the internal sampler
+uses temperature 0 and top_p 1. This changes generation, not only the response
+metadata. Other explicit sampling values retain the existing validation policy;
+Chat and other models retain their existing zero-top_p validation. Validation
+uses `tests/entrypoints/openai/test_kimi_k31_controls.py` and a candidate native
+Responses renderer with the existing decode engine.
+
 ## Responses developer instructions (2026-12-01)
 
 Kimi K3.1's `/v1/responses` accepts `role: "developer"` with string or

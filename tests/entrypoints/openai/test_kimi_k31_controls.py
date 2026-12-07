@@ -10,9 +10,41 @@ from vllm.entrypoints.anthropic.serving import AnthropicServingMessages
 from vllm.entrypoints.generate.base.protocol import ResponseFormat
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.entrypoints.openai.kimi_k31 import validate_k31_request
+from vllm.entrypoints.openai.responses.protocol import (
+    ResponsesRequest,
+    ResponsesResponse,
+)
+from vllm.exceptions import VLLMValidationError
+from vllm.sampling_params import SamplingType
 
 
 class K31Controls(unittest.TestCase):
+    def test_responses_zero_top_p_uses_greedy_sampler_and_public_metadata(self):
+        request = ResponsesRequest(model="kimi-k3.1-pro", input="Reply OK.", top_p=0)
+        validate_k31_request(request, "max")
+        params = request.to_sampling_params(128)
+        self.assertEqual(params.sampling_type, SamplingType.GREEDY)
+        self.assertEqual(params.temperature, 0)
+        self.assertEqual(params.top_p, 1)
+        response = ResponsesResponse.from_request(
+            request, params, "kimi-k3.1-pro", 0, [], "completed"
+        )
+        self.assertEqual(response.top_p, 0)
+        self.assertEqual(response.temperature, 1)
+        with self.assertRaises(VLLMValidationError):
+            validate_k31_request(
+                ChatCompletionRequest(
+                    model="kimi-k3.1-pro",
+                    messages=[{"role": "user", "content": "Reply OK."}],
+                    top_p=0,
+                ),
+                "max",
+            )
+        with self.assertRaises(VLLMValidationError):
+            ResponsesRequest(
+                model="other-model", input="OK", top_p=0
+            ).to_sampling_params(128)
+
     def test_none_is_preserved_through_chat_render_controls(self):
         request = ChatCompletionRequest(
             model="kimi-k3.1-pro",

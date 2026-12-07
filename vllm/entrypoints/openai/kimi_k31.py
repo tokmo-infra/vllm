@@ -151,6 +151,16 @@ class K31MessageCacheControl(BaseModel):
     ttl: Literal["5m", "1h"] = "5m"
 
 
+def uses_k31_greedy_sampling(request: BaseModel) -> bool:
+    from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
+
+    return (
+        isinstance(request, ResponsesRequest)
+        and is_k31_model_name(request.model)
+        and request.top_p == 0
+    )
+
+
 def validate_k31_request(
     request: "ChatCompletionRequest | ResponsesRequest",
     effort: str | None,
@@ -168,6 +178,8 @@ def validate_k31_request(
         "n": 1,
     }.items():
         value = getattr(request, name, None)
+        if name == "top_p" and uses_k31_greedy_sampling(request):
+            continue
         if value is not None and value != expected:
             raise VLLMValidationError(
                 f"Kimi K3.1 requires {name}={expected}", parameter=name, value=value
