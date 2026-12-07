@@ -15,15 +15,106 @@ from vllm.entrypoints.anthropic.serving import AnthropicServingMessages
 from vllm.entrypoints.generate.base.protocol import ResponseFormat
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.entrypoints.openai.kimi_k31 import validate_k31_request
+from vllm.entrypoints.openai.responses.kimi_k31_logprobs import KimiK31OutputLogprobs
 from vllm.entrypoints.openai.responses.protocol import (
     ResponsesRequest,
     ResponsesResponse,
 )
 from vllm.exceptions import VLLMValidationError
+from vllm.logprobs import FlatLogprobs, Logprob
 from vllm.sampling_params import SamplingType
 
 
 class K31Controls(unittest.TestCase):
+    @staticmethod
+    def byte_tokenizer():
+        from tokenizers import AddedToken, Tokenizer, decoders, models, pre_tokenizers
+        from transformers import TokenizersBackend
+
+        vocab = dict(enumerate(sorted(pre_tokenizers.ByteLevel.alphabet())))
+        backend = Tokenizer(models.BPE({v: k for k, v in vocab.items()}, []))
+        backend.pre_tokenizer = pre_tokenizers.ByteLevel(
+            add_prefix_space=False, use_regex=False
+        )
+        backend.decoder = decoders.ByteLevel()
+        tokenizer = TokenizersBackend(tokenizer_object=backend)
+        tokenizer.add_tokens(
+            [
+                AddedToken(token, special=True, normalized=False)
+                for token in ("<|open|>", "<|close|>", "<|sep|>", "<|end_of_msg|>")
+            ]
+        )
+        tokenizer.add_tokens([AddedToken("42", normalized=False)])
+        return tokenizer
+
+    def test_output_logprobs_keep_sampled_segmentation_and_top_candidates(self):
+        tokenizer = self.byte_tokenizer()
+        encode = lambda text: tokenizer.encode(text, add_special_tokens=False)
+        answer = encode("4") + encode("2")
+        self.assertNotEqual(answer, encode("42"))
+        before = encode("42<|close|>think<|sep|><|open|>response<|sep|>")
+        after = encode(
+            "<|close|>response<|sep|><|open|>tools<|sep|>42"
+            "<|close|>message<|sep|><|end_of_msg|>"
+        )
+        ids = before + answer + after
+        rows = [
+            {token: Logprob(-index / 10), 9999: Logprob(-99, rank=2)}
+            for index, token in enumerate(ids)
+        ]
+        for flat in (False, True):
+            with self.subTest(flat=flat):
+                logprobs = FlatLogprobs() if flat else []
+                logprobs.extend(rows)
+                selected = KimiK31OutputLogprobs(
+                    tokenizer, encode("<|open|>think<|sep|>")
+                )
+                selected.append(ids, logprobs)
+                selected_ids, selected_rows = selected.take("42")
+                selected.finish()
+                self.assertEqual(selected_ids, answer)
+                self.assertEqual(selected_rows, rows[len(before) : len(before) + 2])
+
+    def test_output_logprobs_wait_for_split_markers_utf8_and_text_fragments(self):
+        tokenizer = self.byte_tokenizer()
+        encode = lambda text: tokenizer.encode(text, add_special_tokens=False)
+        prefix = encode("<|close|>think<|sep|><|open|>response<|sep|>")
+        answer = encode("42你好")
+        suffix = encode("<|close|>response<|sep|><|end_of_msg|>")
+        ids = prefix + answer + suffix
+        selected = KimiK31OutputLogprobs(tokenizer)
+        for index, token in enumerate(ids):
+            selected.append([token], [{token: Logprob(-index / 10)}])
+        # A parser may expose only part of one sampled token in a delta.
+        self.assertEqual(selected.take("4"), ([], []))
+        first_ids, first_rows = selected.take("2你")
+        last_ids, last_rows = selected.take("好")
+        selected.finish()
+        self.assertEqual(first_ids + last_ids, answer)
+        self.assertEqual(
+            [row[token].logprob for token, row in zip(answer, first_rows + last_rows)],
+            [-index / 10 for index in range(len(prefix), len(prefix) + len(answer))],
+        )
+        disabled = KimiK31OutputLogprobs(tokenizer, encode("<|open|>response<|sep|>"))
+        disabled.append(answer, [{token: Logprob(-1)} for token in answer])
+        self.assertEqual(disabled.take("42你好")[0], answer)
+        disabled.finish()
+
+        incremental = KimiK31OutputLogprobs(
+            tokenizer, encode("<|open|>response<|sep|>")
+        )
+        sent = ""
+        emitted_ids = []
+        for index, token in enumerate(answer):
+            incremental.append([token], [{token: Logprob(-index)}])
+            text = tokenizer.decode(answer[: index + 1])
+            if not text.endswith("\ufffd"):
+                sampled, _ = incremental.take(text[len(sent) :])
+                emitted_ids.extend(sampled)
+                sent = text
+        incremental.finish()
+        self.assertEqual(emitted_ids, answer)
+
     def test_deferred_tools_require_reference_and_survive_serialization(self):
         body: dict[str, Any] = {
             "model": "kimi-k3.1-pro",

@@ -1,5 +1,26 @@
 # Kimi K3.1 API compatibility
 
+## Responses output text logprobs (2026-12-07)
+
+K31 Responses `include: ["message.output_text.logprobs"]` returns probabilities
+only for sampled tokens in the parsed response text. Reasoning, XTML wrappers
+and tool-call tokens are excluded. The original sampled token boundaries and
+top candidates are preserved; the parsed text is not tokenized again.
+
+JSON, streaming text deltas and the terminal streamed response use the same
+selection. Streaming keeps probability rows while the text parser holds a
+partial marker or UTF-8 sequence. Candidate alternatives can still contain
+control tokens: those are genuine alternatives at a response-text position.
+
+CPU regression tests cover flat/list probability storage, noncanonical sampled
+segmentation, consumed response prefixes, split markers and UTF-8 boundaries.
+Native validation used five real K31 generations replayed through the Responses
+HTTP route as JSON and three SSE chunk sizes (20 passing checks), with the old
+serving implementation reproducing the mixed-channel probabilities. Model text,
+sampled probabilities and top candidates were compared exactly. Validation used
+an isolated CPU frontend and the existing decode engine; no production rollout
+was performed.
+
 ## Messages deferred tools (2026-12-07)
 
 K31 Messages and count_tokens hide tools marked `defer_loading: true` until a

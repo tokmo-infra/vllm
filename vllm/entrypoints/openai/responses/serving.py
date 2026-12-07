@@ -45,6 +45,7 @@ from vllm.entrypoints.openai.responses.context import (
     SimpleContext,
 )
 from vllm.entrypoints.openai.responses.harmony import harmony_to_response_output
+from vllm.entrypoints.openai.responses.kimi_k31_logprobs import KimiK31OutputLogprobs
 from vllm.entrypoints.openai.responses.protocol import (
     InputTokensDetails,
     OutputTokensDetails,
@@ -894,6 +895,7 @@ class OpenAIServingResponses(GenerateBaseServing):
                     final_output,
                     tokenizer,
                     parser=context.response_parser,
+                    prompt_token_ids=final_res.prompt_token_ids,
                 )
 
             if request.enable_response_messages:
@@ -1058,10 +1060,16 @@ class OpenAIServingResponses(GenerateBaseServing):
         final_output: CompletionOutput,
         tokenizer: TokenizerLike,
         parser: Parser | None = None,
+        prompt_token_ids: Sequence[int] | None = None,
     ) -> list[ResponseOutputItem]:
         # Compute logprobs if requested
         logprobs = None
-        if request.is_include_output_logprobs() and final_output.logprobs:
+        filter_k31_logprobs = self.is_kimi_k31 and parser is not None
+        if (
+            request.is_include_output_logprobs()
+            and final_output.logprobs
+            and not filter_k31_logprobs
+        ):
             logprobs = self._create_response_logprobs(
                 token_ids=final_output.token_ids,
                 logprobs=final_output.logprobs,
@@ -1077,6 +1085,20 @@ class OpenAIServingResponses(GenerateBaseServing):
                 enable_auto_tools=self.enable_auto_tools,
                 model_output_token_ids=final_output.token_ids,
             )
+            if (
+                filter_k31_logprobs
+                and request.is_include_output_logprobs()
+                and request.include_reasoning
+                and final_output.logprobs
+                and content
+            ):
+                selected = KimiK31OutputLogprobs(tokenizer, prompt_token_ids or ())
+                selected.append(final_output.token_ids, final_output.logprobs)
+                token_ids, sample_logprobs = selected.take(content)
+                selected.finish()
+                logprobs = self._create_response_logprobs(
+                    token_ids, sample_logprobs, tokenizer, request.top_logprobs
+                )
             if not request.include_reasoning:
                 reasoning = None
                 logprobs = None
@@ -1254,12 +1276,19 @@ class OpenAIServingResponses(GenerateBaseServing):
         hide_stream_metadata = (
             not request.include_reasoning and context.response_parser is not None
         )
+        selected: KimiK31OutputLogprobs | None = None
+        content_delta = ""
 
         def _get_logprobs(output: CompletionOutput) -> list[Logprob]:
             if not request.is_include_output_logprobs():
                 return []
             if hide_stream_metadata:
                 return []
+            if selected is not None:
+                token_ids, sample_logprobs = selected.take(content_delta)
+                return self._create_response_logprobs(
+                    token_ids, sample_logprobs, tokenizer, request.top_logprobs
+                )
             return self._create_response_logprobs(
                 token_ids=output.token_ids,
                 logprobs=output.logprobs,
@@ -1278,6 +1307,18 @@ class OpenAIServingResponses(GenerateBaseServing):
             finish_reason = output.finish_reason
             delta_text = output.text
             delta_token_ids = as_list(output.token_ids)
+
+            if (
+                self.is_kimi_k31
+                and ctx.response_parser is not None
+                and request.is_include_output_logprobs()
+                and not hide_stream_metadata
+            ):
+                if selected is None:
+                    selected = KimiK31OutputLogprobs(
+                        tokenizer, ctx.last_output.prompt_token_ids or ()
+                    )
+                selected.append(delta_token_ids, output.logprobs or [])
 
             if ctx.response_parser:
                 delta_message = ctx.response_parser.parse_delta(
@@ -1305,9 +1346,12 @@ class OpenAIServingResponses(GenerateBaseServing):
                     for event in processor.open(target_state, tool_call):
                         yield _increment_sequence_number_and_return(event)
 
+                content_delta = dm.content or ""
                 for event in processor.emit_delta(dm, output, _get_logprobs):
                     yield _increment_sequence_number_and_return(event)
 
+        if selected is not None:
+            selected.finish()
         for event in processor.close_current(response_item_status(finish_reason)):
             yield _increment_sequence_number_and_return(event)
 
