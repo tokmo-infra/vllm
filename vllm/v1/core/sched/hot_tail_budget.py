@@ -18,10 +18,10 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     MambaManager,
 )
 from vllm.v1.kv_cache_interface import (
-    CircularBufferSpec,
-    FullAttentionSpec,
+    AttentionSpec,
     MambaSpec,
     MLAAttentionSpec,
+    get_reusable_prefix_length,
 )
 from vllm.v1.request import RequestStatus
 
@@ -88,7 +88,7 @@ def prepare(
         rid = request.request_id
         if (
             not manager.enable_caching
-            or manager.mamba_cache_mode != "align"
+            or not manager.prefix_caching
             or manager.shared_prefix_checkpoint
             or manager.req_to_blocks.get(rid)
             or rid in manager._allocated_block_reqs
@@ -100,11 +100,9 @@ def prepare(
         block = manager.block_size
         hash_block = manager.block_pool.hash_block_size
         prompt = request.num_prompt_tokens
-        limit = prompt if manager.drop_eagle_checkpoint_block else prompt - 1
-        boundary = limit // hash_block * hash_block
-        if manager.drop_eagle_checkpoint_block:
-            boundary -= hash_block
-        boundary = max(boundary, 0)
+        boundary = get_reusable_prefix_length(
+            prompt, manager.block_pool.num_hash_lookahead_tokens, hash_block
+        )
         if not (
             0 < endpoint <= boundary < prompt
             and boundary % block != 0
@@ -370,7 +368,7 @@ class HotTailBudget:
             or not scheduler.scheduler_config.async_scheduling
             or not k.enable_caching
             or c.retention_interval != 0
-            or c.num_reprefillable_tokens != 0
+            or c.block_pool.num_hash_lookahead_tokens > 1
             or scheduler.prefix_replay_tokens
             or k.mamba_shared_prefix_checkpoint
             or scheduler.is_encoder_decoder
@@ -379,24 +377,23 @@ class HotTailBudget:
         ):
             return None
         mamba, other = [], []
-        for m in c.single_type_managers:
+        for m, group in zip(c.single_type_managers, k.kv_cache_config.kv_cache_groups, strict=True):
             # Exact classes, not isinstance, class names or duck-typed layouts.
-            if type(m) is MambaManager and type(m.kv_cache_spec) is MambaSpec:
+            if type(m) is MambaManager and all(type(s) is MambaSpec for s in group.distinct_specs):
                 if (
-                    m.mamba_cache_mode != "align"
+                    not m.prefix_caching
                     or m.shared_prefix_checkpoint
                     or not m.enable_caching
                 ):
                     return None
                 mamba.append(m)
-            elif type(m) is FullAttentionManager and type(m.kv_cache_spec) in (
-                FullAttentionSpec,
-                MLAAttentionSpec,
+            elif type(m) is FullAttentionManager and all(
+                type(s) in (AttentionSpec, MLAAttentionSpec) for s in group.distinct_specs
             ):
                 other.append(("full_attention", m.block_size))
             elif (
                 type(m) is CircularBufferManager
-                and type(m.kv_cache_spec) is CircularBufferSpec
+                and all(type(s) is AttentionSpec for s in group.distinct_specs)
             ):
                 other.append(("circular", m.block_size))
             else:
@@ -537,7 +534,7 @@ class HotTailBudget:
                 local_tokens=local,
                 local_blocks=blocks is not None and any(blocks.blocks),
                 replay_tokens=scheduler.prefix_replay_tokens,
-                num_reprefillable_tokens=scheduler.kv_cache_manager.coordinator.num_reprefillable_tokens,
+                num_reprefillable_tokens=max(0, scheduler.num_hash_lookahead_tokens - 1),
                 retention_interval=scheduler.kv_cache_manager.coordinator.retention_interval,
                 other_layout=other_layout,
                 lookahead_tokens=scheduler.num_lookahead_tokens,

@@ -170,9 +170,7 @@ def bind_native(experts, layer):
     assert pack.w13_scale.data_ptr() == qc.w1_scale.data_ptr()
     assert group.world_size == mc.moe_parallel_config.ep_size
     assert group.rank_in_group == mc.moe_parallel_config.ep_rank
-    workspace_capacity = (
-        CAPACITY if os.environ.get("VLLM_GLM53_P_MTP_CONTEXT_ONLY") == "1" else 128
-    )
+    workspace_capacity = 128
     stage_value = os.environ.get("VLLM_GLM53_NVFP4_STAGE_FC2_INPUT", "0")
     if stage_value not in ("0", "1"):
         raise ValueError("VLLM_GLM53_NVFP4_STAGE_FC2_INPUT must be 0 or 1")

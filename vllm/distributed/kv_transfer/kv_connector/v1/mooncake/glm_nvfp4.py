@@ -9,19 +9,22 @@ from math import prod
 import torch
 
 from vllm.config.glm_mla_kv import GLM_NVFP4_MLA, GLM_NVFP4_ROW_BYTES
+from vllm.utils.math_utils import round_up
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
+    KVCacheGroup,
     KVCacheSpec,
     MambaSpec,
     MLAAttentionSpec,
-    UniformTypeKVCacheSpecs,
+    SparseCacheRole,
     group_kernel_blocks,
 )
 
 RECOVERSSM_PAYLOAD = "kda_recoverssm_persistent_v1"
+GLM_INDEXER_SCALE_BYTES = 4
+GLM_INDEXER_STATE_BYTES = 128 + GLM_INDEXER_SCALE_BYTES
 
 
 def uses_multiple_cache_arenas(config: KVCacheConfig) -> bool:
@@ -36,7 +39,7 @@ def uses_multiple_cache_arenas(config: KVCacheConfig) -> bool:
 
 def validate_cache_arenas(
     config: KVCacheConfig,
-    groups: Sequence[KVCacheGroupSpec],
+    groups: Sequence[KVCacheGroup],
     caches: Mapping[str, torch.Tensor | Sequence[torch.Tensor]],
 ) -> None:
     """Check that transferred views match their block-table arena's backing."""
@@ -84,14 +87,33 @@ def is_glm_nvfp4_mla(spec: KVCacheSpec) -> bool:
     return getattr(spec, "cache_dtype_str", None) == GLM_NVFP4_MLA
 
 
-def group_layer_specs(group: KVCacheGroupSpec) -> dict[str, KVCacheSpec]:
-    spec = group.kv_cache_spec
-    if isinstance(spec, UniformTypeKVCacheSpecs):
-        return {name: spec.kv_cache_specs.get(name, spec) for name in group.layer_names}
-    return dict.fromkeys(group.layer_names, spec)
+def group_layer_specs(group: KVCacheGroup) -> dict[str, KVCacheSpec]:
+    return group.kv_cache_specs
 
 
-def has_glm_nvfp4_mla(groups: Sequence[KVCacheGroupSpec]) -> bool:
+def glm_pooled_store_views(
+    group: KVCacheGroup, hash_block_size: int
+) -> dict[str, tuple[int, int]]:
+    """Return (tokens per pool, bytes per state) for aligned indexer views."""
+    specs = group_layer_specs(group)
+    if not any(is_glm_nvfp4_mla(spec) for spec in specs.values()):
+        return {}
+    return {
+        name: (spec.tokens_per_state, spec.state_content_size_bytes)
+        for name, spec in specs.items()
+        if isinstance(spec, MLAAttentionSpec)
+        and spec.cache_role == SparseCacheRole.INDEXER
+        and spec.num_heads == 1
+        and spec.dtype == torch.uint8
+        and spec.state_content_size_bytes == GLM_INDEXER_STATE_BYTES
+        and isinstance(spec.tokens_per_state, int)
+        and spec.tokens_per_state > 1
+        and spec.block_size % spec.tokens_per_state == 0
+        and hash_block_size % spec.tokens_per_state == 0
+    }
+
+
+def has_glm_nvfp4_mla(groups: Sequence[KVCacheGroup]) -> bool:
     return any(
         is_glm_nvfp4_mla(spec)
         for group in groups
@@ -108,6 +130,17 @@ def _recoverssm_persistent_bytes(spec: MambaSpec, enabled: bool) -> int | None:
                 "Four-state GDN requires an explicit KDA RecoverSSM config"
             )
         return None
+    if len(spec.shapes) == len(spec.dtypes) == 2:
+        # Current KDA keeps speculative verify records outside the KV page.
+        conv, recurrent = spec.shapes
+        if (
+            len(conv) != 2
+            or len(recurrent) != 3
+            or recurrent[1] != recurrent[2]
+            or any(dim <= 0 for shape in spec.shapes for dim in shape)
+        ):
+            raise ValueError("Unsupported KDA RecoverSSM state layout")
+        return spec.real_page_size_bytes
     if len(spec.shapes) != 4 or len(spec.dtypes) != 4:
         raise ValueError("KDA RecoverSSM requires conv, recurrent, correction and kg")
     conv, recurrent, correction, kg = spec.shapes
@@ -124,12 +157,12 @@ def _recoverssm_persistent_bytes(spec: MambaSpec, enabled: bool) -> int | None:
     ):
         raise ValueError("Unsupported KDA RecoverSSM state layout")
     return sum(
-        prod(shape) * dtype.itemsize
+        round_up(prod(shape) * dtype.itemsize, spec.state_alignment)
         for shape, dtype in zip(spec.shapes[:2], spec.dtypes[:2], strict=True)
     )
 
 
-def has_recoverssm_payload(groups: Sequence[KVCacheGroupSpec], enabled: bool) -> bool:
+def has_recoverssm_payload(groups: Sequence[KVCacheGroup], enabled: bool) -> bool:
     sizes = [
         _recoverssm_persistent_bytes(spec, enabled)
         for group in groups
@@ -141,11 +174,12 @@ def has_recoverssm_payload(groups: Sequence[KVCacheGroupSpec], enabled: bool) ->
 
 
 def glm_layout_manifest(
-    groups: Sequence[KVCacheGroupSpec], *, recoverssm: bool = False
+    groups: Sequence[KVCacheGroup], *, recoverssm: bool = False
 ) -> str:
     """Ordered block-table groups with a format signature for every layer."""
+    from vllm.v1.core.kv_cache_utils import is_mamba_prefix_caching_group
 
-    def layer_format(spec: KVCacheSpec) -> tuple:
+    def layer_format(spec: KVCacheSpec, group: KVCacheGroup) -> tuple:
         common = (type(spec).__name__, spec.block_size, spec.dcp_sharded)
         if isinstance(spec, AttentionSpec):
             return common + (
@@ -160,9 +194,10 @@ def glm_layout_manifest(
                 getattr(spec, "sliding_window", None),
             )
         if isinstance(spec, MambaSpec):
-            signature = common + (
+            signature: tuple = common + (
                 spec.mamba_type.name,
-                spec.mamba_cache_mode,
+                is_mamba_prefix_caching_group(group),
+                spec.state_alignment,
                 spec.shapes,
                 tuple(map(str, spec.dtypes)),
                 spec.tp_replicated,
@@ -177,9 +212,9 @@ def glm_layout_manifest(
         [
             (
                 group.role.value,
-                group.is_eagle_group,
+                group.prefix_replay_tokens,
                 {
-                    name: layer_format(spec)
+                    name: layer_format(spec, group)
                     for name, spec in group_layer_specs(group).items()
                 },
             )
