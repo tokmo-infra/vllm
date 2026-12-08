@@ -1,0 +1,9 @@
+# Matched to the 6000D Store runtime; refuse other bases in the build launcher.
+ARG BASE=local/glm53:store-base
+FROM ${BASE}
+COPY bin/mooncake_master bin/mooncake_client /opt/mooncake/bin/
+COPY lib/ /opt/glm53-store-lib/
+# Preserve host-driver and CUDA search directories and the original entrypoint.
+ENV LD_LIBRARY_PATH=/opt/glm53-store-lib:${LD_LIBRARY_PATH}
+COPY SHA256SUMS /opt/glm53-store-release/SHA256SUMS
+RUN cd / && sha256sum -c /opt/glm53-store-release/SHA256SUMS

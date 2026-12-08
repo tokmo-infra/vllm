@@ -1,0 +1,6 @@
+ARG BASE=local/glm53flash-k5:c300-legacybf1205a
+FROM ${BASE}
+LABEL org.tokmo.glm53.profile="b2-c300-store-lifecycle-offline-qa"
+COPY package/ /usr/local/lib/python3.14/dist-packages/
+COPY release/ /opt/glm53-c300/
+ENTRYPOINT ["python3", "-B", "/opt/glm53-c300/activate.py"]

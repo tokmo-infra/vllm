@@ -613,7 +613,9 @@ def test_tp_shared_receiving_reads_each_local_store_shard():
     from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec
 
     store = MagicMock()
-    store.batch_get_into_multi_buffers.return_value = [1, 1, 1, 1]
+    store.batch_get_into_multi_buffers.side_effect = lambda keys, addrs, sizes: list(
+        map(sum, sizes)
+    )
     db, _ = _make_tp_shared_db()
     spec = FullAttentionSpec(block_size=16, num_kv_heads=8, head_size=64, dtype=None)
     coord = mooncake_store_worker.MooncakeStoreCoordinator(
@@ -2424,19 +2426,19 @@ def test_recv_thread_reports_unsplittable_key_larger_than_budget():
 def test_recv_thread_partial_load_failure_reports_block_ids_without_hma():
     store = MagicMock()
     # First key fails, second succeeds.
-    store.batch_get_into_multi_buffers.return_value = [-1, 0]
+    store.batch_get_into_multi_buffers.return_value = [-1, 256]
     thread = _make_store_recving_thread(store)
 
     thread._handle_request(_make_load_req("req-a", [b"h0", b"h1"], token_len=32))
 
     assert thread.get_and_clear_block_ids_with_load_errors() == {0}
-    assert thread.get_and_clear_failed_requests() == set()
+    assert thread.get_and_clear_failed_requests() == {"req-a"}
     assert thread.get_and_clear_finished_requests() == {"req-a"}
 
 
 def test_recv_thread_partial_load_failure_reports_request_with_hma():
     store = MagicMock()
-    store.batch_get_into_multi_buffers.return_value = [-1, 0]
+    store.batch_get_into_multi_buffers.return_value = [-1, 256]
     thread = _make_store_recving_thread(store, is_hma_required=True)
 
     thread._handle_request(_make_load_req("req-a", [b"h0", b"h1"], token_len=32))
@@ -2608,6 +2610,7 @@ def test_glm_nvfp4_store_uses_key_span_and_keeps_fp8_layout(
     receiver._handle_request(req)
     store.batch_get_into_multi_buffers.assert_called_once()
     assert receiver.get_and_clear_finished_requests() == {"load"}
+    assert receiver.get_and_clear_failed_requests() == set()
     assert torch.equal(d_main[2, :, :boundary], p_main[1, :, :boundary])
     assert torch.count_nonzero(d_main[2, :, boundary:]) == 0
     assert torch.count_nonzero(d_raw[:, -16:]) == 0

@@ -13,6 +13,16 @@ PROFILE = HERE.parent
 REPO = PROFILE.parents[3]
 STORE = 'vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/scheduler.py'
 PATCH_SHA = '4a407b19617339ba321f547166e579daa5ba5db239fcd706545ef225d607af49'
+LIFECYCLE = PROFILE / 'store-lifecycle'
+CONNECTOR = 'vllm/distributed/kv_transfer/kv_connector/v1/'
+STORE_ROOT = CONNECTOR + 'mooncake_store/'
+COMMON_CHANGES = frozenset({
+    CONNECTOR + 'base.py', CONNECTOR + 'multi_connector.py',
+    STORE_ROOT + 'connector.py', STORE_ROOT + 'scheduler.py',
+    STORE_ROOT + 'store_service.py', STORE_ROOT + 'worker.py',
+    'vllm/v1/core/sched/scheduler.py',
+})
+P_CHANGES = frozenset({STORE_ROOT + 'worker.py', 'vllm/v1/core/sched/scheduler.py'})
 
 
 def digest(path):
@@ -35,10 +45,67 @@ def load_manifest():
     return hashes
 
 
+def load_base_native():
+    native = {}
+    for line in (HERE / 'upstream-image-native.sha256').read_text().splitlines():
+        sha, name = line.split('  ', 1)
+        parts = Path(name).parts
+        if (not re.fullmatch('[0-9a-f]{64}', sha) or not parts or parts[0] != 'vllm'
+                or '..' in parts or name in native or Path(name).as_posix() != name):
+            raise ValueError('invalid base native manifest')
+        native[name] = sha
+    if len(native) != 14 or native.keys() & load_manifest().keys():
+        raise ValueError('wrong base native inventory')
+    return native
+
+
+def load_lifecycle():
+    manifest = json.loads((LIFECYCLE / 'source-lock.json').read_text())
+    if set(manifest) != {'common', 'p'}:
+        raise ValueError('invalid lifecycle source lock')
+    for field, allowed in (('common', COMMON_CHANGES), ('p', P_CHANGES)):
+        if set(manifest[field]) != allowed or any(
+            not re.fullmatch('[a-f0-9]{64}', sha) for sha in manifest[field].values()
+        ):
+            raise ValueError(f'invalid lifecycle lock: {field}')
+    return manifest
+
+
+NATIVE = {'_store.abi3.so', 'engine.abi3.so', 'libasio.so'}
+
+
+def native_inputs(directory):
+    # Pins come from the release checkout, not the artifact directory.
+    pins = json.loads((LIFECYCLE / 'native-lock.json').read_text())
+    if set(pins) != NATIVE or not all(isinstance(v, str) and re.fullmatch('[0-9a-f]{64}', v) for v in pins.values()):
+        raise ValueError('invalid release native lock')
+    if directory.is_symlink() or {p.name for p in directory.iterdir()} != NATIVE:
+        raise ValueError('unexpected native directory contents')
+    for name, sha in pins.items():
+        src = directory / name
+        if not src.is_file() or src.is_symlink() or digest(src) != sha:
+            raise ValueError(f'native artifact mismatch: {name}')
+        with src.open('rb') as stream:
+            h = stream.read(20)
+        if h[:6] != bytes.fromhex('7f454c460201') or h[16:20] != bytes.fromhex('03003e00'):
+            raise ValueError(f'not an x86_64 ELF shared object: {name}')
+    return pins
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('destination', type=Path, help='new Docker build context')
+    parser.add_argument('--lifecycle-qa', action='store_true',
+                        help='stage the offline lifecycle candidate, not a release')
+    parser.add_argument('--lifecycle-native', type=Path, metavar='DIRECTORY',
+                        help='assemble serving context using exactly the pinned native ELFs')
     args = parser.parse_args()
+    if args.lifecycle_native is None and not args.lifecycle_qa:
+        parser.error('supply --lifecycle-native DIRECTORY for serving or --lifecycle-qa for offline checks')
+    if args.lifecycle_native and args.lifecycle_qa:
+        parser.error('choose either offline QA or native serving')
+    pins = native_inputs(args.lifecycle_native) if args.lifecycle_native else None
+    lifecycle = args.lifecycle_qa or pins is not None
     spec = importlib.util.spec_from_file_location('frozen_overlay_check', PROFILE / 'check.py')
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -47,6 +114,21 @@ def main():
     hashes[STORE] = PATCH_SHA
     if digest(PROFILE / 'store-read-fallback' / 'scheduler.py') != PATCH_SHA:
         raise ValueError('frozen Store patch does not match')
+    common, role_updates = {STORE: PATCH_SHA}, {}
+    if lifecycle:
+        candidate = load_lifecycle()
+        common, role_updates = candidate['common'], candidate['p']
+        if not common.keys() <= hashes.keys():
+            raise ValueError('lifecycle source outside base manifest')
+        if (common.keys() & lock['roles']['p'].keys()) != role_updates.keys() or (
+            common.keys() & lock['roles']['d'].keys()
+        ):
+            raise ValueError('lifecycle candidate shadows a frozen role')
+        for name, expected in role_updates.items():
+            src = LIFECYCLE / 'p-overlays' / name
+            if not src.is_file() or src.is_symlink() or digest(src) != expected:
+                raise ValueError(f'lifecycle P overlay drift: {name}')
+        hashes.update(common)
     for name, expected in hashes.items():
         src = REPO / name
         if not src.is_file() or src.is_symlink() or digest(src) != expected:
@@ -59,11 +141,32 @@ def main():
     payload = args.destination / 'release'
     payload.mkdir()
     shutil.copytree(PROFILE / 'overlays', payload / 'overlays')
-    shutil.copyfile(REPO / STORE, args.destination / 'store_scheduler.py')
+    if lifecycle:
+        for name in common:
+            target = args.destination / 'package' / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(REPO / name, target)
+        for name in role_updates:
+            shutil.copyfile(LIFECYCLE / 'p-overlays' / name, payload / 'overlays' / name)
+        lock['roles']['p'].update(role_updates)
+    else:
+        shutil.copyfile(REPO / STORE, args.destination / 'store_scheduler.py')
     shutil.copyfile(HERE / 'activate.py', payload / 'activate.py')
-    shutil.copyfile(HERE / 'Dockerfile', args.destination / 'Dockerfile')
+    dockerfile = LIFECYCLE / 'Dockerfile.qa' if args.lifecycle_qa else HERE / 'Dockerfile'
+    if pins is not None:
+        dockerfile = LIFECYCLE / 'Dockerfile.native'
+        native_dest = args.destination / 'native'
+        native_dest.mkdir()
+        for name, sha in pins.items():
+            dest = native_dest / name
+            shutil.copyfile(args.lifecycle_native / name, dest)
+            if digest(dest) != sha:
+                raise ValueError(f'native artifact changed during copy: {name}')
+    shutil.copyfile(dockerfile, args.destination / 'Dockerfile')
     (payload / 'lock.json').write_text(json.dumps({
         'base': lock['engine_image_id'], 'roles': lock['roles'], 'package': hashes,
+        'installed': sorted(common), 'offline_qa_only': args.lifecycle_qa,
+        **({'native': pins, 'base_native': load_base_native()} if pins is not None else {}),
     }, sort_keys=True, indent=2) + '\n')
     print(f'Git package verified ({len(hashes)} files); P={len(lock["roles"]["p"])} '
           f'D={len(lock["roles"]["d"])} overlays')

@@ -1015,6 +1015,9 @@ class MooncakeStoreScheduler:
             if not anchors:
                 del self._intermediate_offloads[req_id]
 
+    def has_pending_read(self, req_id: str) -> bool:
+        return req_id in self._pending_async_store_loads
+
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
         """Record failed loads and drop the block references of store jobs
         every rank has finished."""

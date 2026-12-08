@@ -23,8 +23,23 @@ def unescape_mountinfo(text):
     return re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), text)
 
 
-def reject_overrides():
+NATIVE_ROOT = Path('/opt/mooncake-abi3')
+
+
+def verify_native(pins):
+    if set(pins) != {'_store.abi3.so', 'engine.abi3.so', 'libasio.so'}:
+        raise ValueError('incomplete native release lock')
+    for name, sha in pins.items():
+        for folder in (('mooncake', 'lib') if name == 'libasio.so' else ('mooncake',)):
+            path = NATIVE_ROOT / folder / name
+            if path.is_symlink() or digest(path) != sha:
+                raise ValueError(f'native release drift: {path}')
+
+
+def reject_overrides(native=False):
     roots = (SITE / 'vllm', SITE / 'flashinfer', HERE)
+    if native:
+        roots += (NATIVE_ROOT,)
     for line in Path('/proc/self/mountinfo').read_text().splitlines():
         path = Path(unescape_mountinfo(line.split()[4]))
         if path != Path('/') and any(
@@ -64,20 +79,28 @@ def main():
         raise SystemExit('set GLM53_C300_ROLE=p|d and pass serve ... or --verify-only')
     if args[0] == '--verify-only' and len(args) != 1:
         raise SystemExit('--verify-only takes no extra arguments')
-    reject_overrides()
     lock = json.loads((HERE / 'lock.json').read_text())
+    reject_overrides(native='native' in lock)
+    if 'native' in lock:
+        verify_native(lock['native'])
+    if lock.get('offline_qa_only') and args[0] != '--verify-only':
+        raise ValueError('lifecycle QA image is not a serving release')
     entries = lock['roles'][role]
     for name, sha in entries.items():
         if digest(HERE / 'overlays' / name) != sha:
             raise ValueError(f'role overlay drift: {name}')
-    if digest(SITE / STORE) != lock['package'][STORE]:
-        raise ValueError('Store fallback is not installed')
+    common = lock.get('installed', [STORE])
+    for name in common:
+        sha = digest(SITE / name)
+        if sha != lock['package'][name] and sha != entries.get(name):
+            raise ValueError(f'expected common source not installed: {name}')
     # P/D are selected before the first import; these files never change during serving.
     for name, sha in entries.items():
         target = SITE / name
         if not target.exists() or digest(target) != sha:
             install(HERE / 'overlays' / name, target)
-    remove_bytecode(SITE / STORE)
+    for name in common:
+        remove_bytecode(SITE / name)
     if args[0] == '--verify-only':
         expected = lock['package'] | entries
         for name, sha in expected.items():

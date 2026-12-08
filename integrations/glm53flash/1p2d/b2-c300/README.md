@@ -12,7 +12,7 @@
 | Router | 旧 b697e5b05494…，P `cache_aware`（绝对/相对失衡阈值 1 / 1.1），D `round_robin`，禁重试。新源码去掉二次媒体处理，须另行构建才能替换历史镜像。 |
 | Mooncake | 固定 Store/Master 镜像 5c2b06f3d23f…；RDMA P→D + Store，L2 按 82=600 GiB、87/88 各 1024 GiB，L3 每台独立盘配额 2 TB（2×10¹² B）。保留独立分词、编译和 KV 缓存目录；不要与旧实验共享缓存 namespace。 |
 
-## 用原部署模板复现
+## 历史 C300 配置复现（非当前修复镜像部署方法）
 
 1. 从已验收节点归档或制品仓导入锁定的 engine、Store/Master 和 Router 镜像；用 `docker image inspect --format '{{.Id}}' IMAGE` 核对完整 ID。不要用旧 MTP 版的 `launch.sh` 启动这个配置。此目录不分发基础镜像、模型、生产密钥或私有启动模板。
 2. 使用同集群的 B2 启动模板（保留原 GPU/NUMA、RDMA NIC、模型目录、端口及 tokenizer cache），从受控环境注入密钥。保持 MultiConnector 的直接交接加 Store 两层配置；按锁文件核对各角色参数。先启 Master/Store，再启 P/D 和 Router。
@@ -29,6 +29,8 @@ python3 -B integrations/glm53flash/1p2d/b2-c300/check.py --mounts d
 `p.patch` 和 `d.patch` 是相对各自现场前置 overlay 的最小增量；锁定后的完整文件在 `overlays/`。两份补丁均已反向再重应用并逐字节比较；CPU 调度 12 例及真实 libzmq 旧地址碰撞、128 次新 monitor 和异常清理通过。这里保存的是已验收运行身份，不承诺从分支 HEAD 或公共基镜像单独重建原 digest。
 
 ## 后续部署
+
+当前修复叠加在上述基线上。按[生命周期修复说明](store-lifecycle/README.md)制备服务端与 vLLM 制品；下列 fallback 是历史发布，不应将其标识误当最终有效身份。
 
 - 共享 KV 失败降级使用 [补丁镜像](store-read-fallback/README.md)。保持原 P/D overlays 和 Router / Store 镜像不变；该镜像未参与上面的历史 C300。
 - 新建 P/D vLLM 时加入 `--override-generation-config '{"temperature":0.1}'`。已有 override JSON 则合并该键，保留其他配置。请求不传温度时使用 0.1；显式传值（包括 0）优先。历史 C300 模板和现有容器不改。

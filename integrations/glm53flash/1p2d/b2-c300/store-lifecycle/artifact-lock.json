@@ -1,0 +1,8 @@
+{
+  "base_engine_image": "sha256:073b4fbde0374f51926a74d21a6060f99727934cb52212fa7aa32b75eabe9c7a",
+  "base_store_image": "sha256:5c2b06f3d23fb77c61c6ace7d5de5451325f10c0eb13d72b0dccbb7509f30aa3",
+  "baseline_git": "d0a62c19a1b3fb731141b6451768656f403cebe6",
+  "engine_image": "sha256:228a1edcbb377a5c8ac8e87cfaff5c50a73485aacaa635b949521cce3d89b0fb",
+  "original_router": "sha256:b697e5b0549411953f9a23f45ad68721933d0e68af2fd6fc7e2a1dc235cfbbf3",
+  "store_image": "sha256:fb8c09e6cc11b4eb2b944cc94a637a4f558f1de544226073104eae020f98486d"
+}

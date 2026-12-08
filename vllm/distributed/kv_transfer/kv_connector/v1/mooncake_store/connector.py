@@ -209,6 +209,13 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         assert kv_cache_config is not None, "kv_cache_config is required"
         self.kv_role = vllm_config.kv_transfer_config.kv_role
         extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
+        self._recompute_failed_store_loads = (
+            extra_config.get("recompute_failed_store_loads") is True
+        )
+        if self._recompute_failed_store_loads and not extra_config.get(
+            "load_async", True
+        ):
+            raise ValueError("recompute_failed_store_loads requires async Store loads")
         if extra_config.get("store_intermediate_checkpoints") is True:
             parallel = vllm_config.parallel_config
             if (
@@ -259,14 +266,21 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         the store created is released with that handle. An engine borrowed from
         MooncakeConnector stays owned by that connector. Invoked from the
         engine's explicit shutdown path and as a backstop from `__del__`;
-        a no-op on the scheduler role, which holds no store handle.
+        and closes the scheduler role's lookup client as well.
         """
         worker = getattr(self, "connector_worker", None)
         if worker is not None:
             worker.close()
+            return
+        scheduler = getattr(self, "connector_scheduler", None)
+        if scheduler is not None:
+            scheduler.client.close()
 
     def __del__(self):
-        self.shutdown()
+        try:
+            self.shutdown()
+        except Exception:
+            logger.exception("Mooncake Store connector cleanup failed")
 
     # ============================================================
     # Scheduler-side methods
@@ -369,6 +383,14 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
             self._kv_cache_events = None
             return self.connector_scheduler.reset_store()
         return None
+
+    def can_recompute_failed_load(self, req_id: str) -> bool:
+        scheduler = self.connector_scheduler
+        return (
+            self._recompute_failed_store_loads
+            and scheduler is not None
+            and scheduler.has_pending_read(req_id)
+        )
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
         assert self.connector_scheduler is not None

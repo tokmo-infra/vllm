@@ -1,0 +1,1979 @@
+diff --git a/mooncake-integration/store/store_py.cpp b/mooncake-integration/store/store_py.cpp
+index e32efdf0821d4e64d0b626c581a34836ecc401ed..775a93879fa016c35dddbc6115035bdb8623644d 100644
+--- a/mooncake-integration/store/store_py.cpp
++++ b/mooncake-integration/store/store_py.cpp
+@@ -3250,6 +3250,21 @@ NB_MODULE(_store, m) {
+              "Health check for store connectivity. "
+              "Returns 0 if healthy, 1 if not initialized/closed, "
+              "2 if master unreachable.")
++        .def("has_guarded_classic_rdma_store_buffers",
++             [](const MooncakeStorePyWrapper& self) {
++                 return self.real_client_ && self.real_client_->client_ &&
++                        self.real_client_->client_
++                            ->HasGuardedClassicRdmaStoreBuffers();
++             })
++        .def(
++            "has_guarded_classic_rdma_store_file_reads",
++            [](const MooncakeStorePyWrapper &self) {
++                return self.real_client_ &&
++                       self.real_client_->HasGuardedClassicRdmaStoreFileReads();
++            },
++            "Whether the initialized Store supports guarded file fallback "
++            "in batch_get_into_multi_buffers. Does not attest to remote "
++            "owner capability or the availability of any key.")
+         .def("get_size",
+              [](MooncakeStorePyWrapper &self, const std::string &key) {
+                  py::gil_scoped_release release;
+diff --git a/mooncake-store/include/client_service.h b/mooncake-store/include/client_service.h
+index 3075bc95ae415211468929fdb329bb638bb7226a..b93ca51989615748efb5d2efd6916d16839b42cc 100644
+--- a/mooncake-store/include/client_service.h
++++ b/mooncake-store/include/client_service.h
+@@ -856,6 +856,12 @@ class Client {
+ 
+     [[nodiscard]] const std::string& GetProtocol() const { return protocol_; }
+ 
++    [[nodiscard]] bool HasGuardedClassicRdmaStoreBuffers() const {
++        return protocol_ == "rdma" && HasClassicTransport("rdma") &&
++               transfer_submitter_ &&
++               transfer_submitter_->guardsClassicRdmaStoreBuffers();
++    }
++
+     [[nodiscard]] bool HasClassicTransport(const std::string& protocol) const {
+         return transfer_engine_ && !transfer_engine_->isUsingTent() &&
+                transfer_engine_->getTransport(protocol) != nullptr;
+diff --git a/mooncake-store/include/offload_payload_v1.h b/mooncake-store/include/offload_payload_v1.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..4592e2194cb96e0070334961f3d135e012bba82e
+--- /dev/null
++++ b/mooncake-store/include/offload_payload_v1.h
+@@ -0,0 +1,68 @@
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++#include <string>
++#include <string_view>
++#include <utility>
++
++#include <ylt/reflection/user_reflect_macro.hpp>
++
++#include "crc_checksum.h"
++#include "tenant_id.h"
++
++namespace mooncake {
++
++// Shared wire contract. Keep this file identical across owner and worker.
++inline constexpr uint32_t kOffloadPayloadLayoutV1 = 1;
++inline constexpr uint64_t kOffloadPayloadChunkV1 = 4ULL << 20;
++inline constexpr uint64_t kOffloadPayloadMaxObjectV1 = 64ULL << 20;
++inline constexpr size_t kOffloadPayloadMaxKeyV1 = 4096;
++inline constexpr size_t kOffloadPayloadMaxTenantV1 = 256;
++
++struct OffloadPayloadRequestV1 {
++    std::pair<uint64_t, uint64_t> owner;
++    std::string tenant;
++    std::string key;
++    uint64_t object_size = 0;
++    uint64_t offset = 0;
++    uint64_t length = 0;
++    uint64_t generation =
++        0;  // Master-published bucket ID, required on every chunk
++};
++YLT_REFL(OffloadPayloadRequestV1, owner, tenant, key, object_size, offset,
++         length, generation);
++
++struct OffloadPayloadResponseV1 {
++    OffloadPayloadRequestV1 range;
++    uint32_t layout = kOffloadPayloadLayoutV1;  // logical value bytes
++    uint64_t checksum = 0;                      // CRC-64/ECMA of chunk bytes
++    std::string payload;                        // owns its serialized bytes
++};
++YLT_REFL(OffloadPayloadResponseV1, range, layout, checksum, payload);
++
++inline bool IsOffloadPayloadRequestValid(const OffloadPayloadRequestV1& req) {
++    return req.owner != decltype(req.owner){} && !req.tenant.empty() &&
++           req.tenant.size() <= kOffloadPayloadMaxTenantV1 &&
++           TenantId(req.tenant).IsValid() && !req.key.empty() &&
++           req.key.size() <= kOffloadPayloadMaxKeyV1 && req.object_size != 0 &&
++           req.object_size <= kOffloadPayloadMaxObjectV1 &&
++           req.offset < req.object_size &&
++           req.offset % kOffloadPayloadChunkV1 == 0 && req.generation != 0 &&
++           req.length ==
++               std::min(kOffloadPayloadChunkV1, req.object_size - req.offset);
++}
++
++inline bool IsOffloadPayloadResponseValid(
++    const OffloadPayloadRequestV1& req, const OffloadPayloadResponseV1& resp) {
++    const auto& got = resp.range;
++    return resp.layout == kOffloadPayloadLayoutV1 && got.owner == req.owner &&
++           got.tenant == req.tenant && got.key == req.key &&
++           got.object_size == req.object_size && got.offset == req.offset &&
++           got.length == req.length && got.generation == req.generation &&
++           resp.payload.size() == req.length &&
++           resp.checksum ==
++               ComputeCrcChecksum(resp.payload.data(), resp.payload.size());
++}
++
++}  // namespace mooncake
+diff --git a/mooncake-store/include/real_client.h b/mooncake-store/include/real_client.h
+index b095dac0acd4632d538514aa9b05fff2a4f2ca3c..b3f434ee2375f0e0b4ad1608132ebb4c09dcbab4 100644
+--- a/mooncake-store/include/real_client.h
++++ b/mooncake-store/include/real_client.h
+@@ -25,6 +25,7 @@
+ #include "pyclient.h"
+ #include "nof/nof_runtime.h"
+ #include "rpc_types.h"
++#include "offload_payload_v1.h"
+ #include "ssd_prefetcher.h"
+ #if defined(USE_SUNRISE)
+ #include "sunrise_allocator.h"
+@@ -385,6 +386,14 @@ class RealClient : public PyClient {
+ 
+     int health_check() override;
+ 
++    // Snapshot of the guarded multi-buffer file read capability, published
++    // only by successful setup. This is not a tier or peer health check.
++    [[nodiscard]] bool HasGuardedClassicRdmaStoreFileReads() const noexcept {
++        return guarded_classic_rdma_file_reads_.load(
++                   std::memory_order_acquire) &&
++               !closed_.load(std::memory_order_acquire);
++    }
++
+     /**
+      * @brief Check if an object exists
+      * @param key Key to check
+@@ -956,6 +965,10 @@ class RealClient : public PyClient {
+     batch_get_offload_object(const std::vector<std::string> &keys,
+                              const std::vector<int64_t> &sizes);
+ 
++    // Also the typed RPC signature used by guarded readers of a v1 owner.
++    async_simple::coro::Lazy<tl::expected<OffloadPayloadResponseV1, ErrorCode>>
++    read_fenced_offload_payload_v1(const OffloadPayloadRequestV1 &request);
++
+     async_simple::coro::Lazy<
+         tl::expected<BatchGetOffloadObjectResponse, ErrorCode>>
+     batch_get_offload_object_ranges(const std::vector<std::string> &keys,
+@@ -1361,6 +1374,7 @@ class RealClient : public PyClient {
+     // Reject new work once teardown begins; cleanup calls serialize to
+     // completion
+     std::atomic<bool> closed_{false};
++    std::atomic<bool> guarded_classic_rdma_file_reads_{false};
+ 
+     // Latched when teardown's NoF buffer cleanup failed: repeat teardown
+     // calls retry the cleanup and keep reporting the failure until it heals.
+@@ -1438,6 +1452,7 @@ class RealClient : public PyClient {
+ 
+     std::mutex teardown_mutex_;
+     ErrorCode storage_shutdown_error_ = ErrorCode::OK;
++    ErrorCode local_buffer_unregister_error_ = ErrorCode::OK;
+     RpcDrainGuard offload_rpc_drain_;
+     friend class RealClientShutdownTestPeer;
+     std::unique_ptr<class EmbeddedMaster> embedded_master_;
+diff --git a/mooncake-store/include/replica.h b/mooncake-store/include/replica.h
+index c3505afd79ea523e84e6c670d8b6e06fab18a99e..be5d25a789332b98a4c42728cd363e969c331af4 100644
+--- a/mooncake-store/include/replica.h
++++ b/mooncake-store/include/replica.h
+@@ -395,7 +395,10 @@ struct LocalDiskDescriptor {
+     UUID client_id;
+     uint64_t object_size = 0;
+     std::string transport_endpoint;
+-    YLT_REFL(LocalDiskDescriptor, client_id, object_size, transport_endpoint);
++    // Set only by a fenced mailbox completion; absent on legacy replicas.
++    struct_pack::compatible<uint64_t, 1> fenced_bucket_id;
++    YLT_REFL(LocalDiskDescriptor, client_id, object_size, transport_endpoint,
++             fenced_bucket_id);
+ };
+ 
+ class Replica {
+diff --git a/mooncake-store/include/replica_selection.h b/mooncake-store/include/replica_selection.h
+index 7e3e2c837d15e93f2aae5b0068be7ce423508e5c..f5eaf508db26845d29c60070f0ad1bacff212c68 100644
+--- a/mooncake-store/include/replica_selection.h
++++ b/mooncake-store/include/replica_selection.h
+@@ -123,6 +123,31 @@ inline const Replica::Descriptor *PickBestRemoteMemory(
+     return best;
+ }
+ 
++enum class ReplicaReadScope { kAny, kMemoryOnly };
++
++// File eligibility is decided by the reader, which knows whether it can hold
++// the backing buffer and wait for I/O to retire. Skip ineligible higher tiers
++// so they cannot hide a usable lower tier.
++template <typename IsEligible>
++inline const Replica::Descriptor *SelectBestFileReplica(
++    const std::vector<Replica::Descriptor> &replicas, IsEligible is_eligible) {
++    const Replica::Descriptor *best = nullptr;
++    for (const auto &r : replicas) {
++        if (r.status != ReplicaStatus::COMPLETE ||
++            !(r.is_local_disk_replica() || r.is_dfs_replica() ||
++              r.is_disk_replica()) ||
++            !is_eligible(r)) {
++            continue;
++        }
++        if (r.is_local_disk_replica() ||
++            (r.is_dfs_replica() && (!best || !best->is_local_disk_replica())) ||
++            !best) {
++            best = &r;
++        }
++    }
++    return best;
++}
++
+ // Select the best replica from a list: prefer local MEMORY, local NOF_SSD,
+ // remote MEMORY, remote NOF_SSD, LOCAL_DISK, DFS, then DISK. Master may return
+ // replicas in any order, so we always scan all replicas before deciding — this
+@@ -133,7 +158,8 @@ inline const Replica::Descriptor *PickBestRemoteMemory(
+ inline const Replica::Descriptor *SelectBestReplica(
+     const std::vector<Replica::Descriptor> &replicas,
+     const std::unordered_set<std::string> &local_endpoints,
+-    const std::vector<std::string> &preferred_hcas = {}) {
++    const std::vector<std::string> &preferred_hcas = {},
++    ReplicaReadScope scope = ReplicaReadScope::kAny) {
+     const Replica::Descriptor *local_memory = nullptr;
+     const Replica::Descriptor *local_nof = nullptr;
+     const Replica::Descriptor *first_memory = nullptr;
+@@ -154,7 +180,7 @@ inline const Replica::Descriptor *SelectBestReplica(
+             } else {
+                 if (!first_memory) first_memory = &r;
+             }
+-        } else if (r.is_nof_replica()) {
++        } else if (scope == ReplicaReadScope::kAny && r.is_nof_replica()) {
+             if (local_endpoints.count(
+                     r.get_nof_descriptor()
+                         .buffer_descriptor.transport_endpoint_)) {
+@@ -177,20 +203,10 @@ inline const Replica::Descriptor *SelectBestReplica(
+         }
+     }
+     if (first_memory) return first_memory;
++    if (scope == ReplicaReadScope::kMemoryOnly) return nullptr;
+     if (first_nof) return first_nof;
+ 
+-    const Replica::Descriptor *best = nullptr;
+-    for (const auto &r : replicas) {
+-        if (r.status != ReplicaStatus::COMPLETE) continue;
+-        if (r.is_local_disk_replica()) {
+-            best = &r;  // LOCAL_DISK always overrides DFS and DISK
+-        } else if (r.is_dfs_replica()) {
+-            if (!best || !best->is_local_disk_replica()) best = &r;
+-        } else if (r.is_disk_replica() && !best) {
+-            best = &r;
+-        }
+-    }
+-    return best;
++    return SelectBestFileReplica(replicas, [](const auto &) { return true; });
+ }
+ 
+ // Keep the original winner first for unknown destinations. Other complete
+diff --git a/mooncake-store/include/transfer_task.h b/mooncake-store/include/transfer_task.h
+index df04d4c2b4bbbd845ddd84466491f5288eefec1f..b5e8974e7238b9a7ab56cf39003944d37fd25941 100644
+--- a/mooncake-store/include/transfer_task.h
++++ b/mooncake-store/include/transfer_task.h
+@@ -303,11 +303,15 @@ class TransferEngineOperationState : public OperationState {
+ 
+     void set_result_internal(ErrorCode error_code);
+ 
++    friend class TransferSubmitter;
++    void drain_borrowed_pages_on_failure() const;
++
+     TransferEngine& engine_;
+     mooncake::tent::TransferEngine* tent_engine_;
+     BatchID batch_id_;
+     size_t batch_size_;
+-    const int64_t start_ts_;
++    int64_t start_ts_;
++    bool guard_borrowed_pages_ = false;
+ };
+ 
+ /**
+@@ -725,6 +729,10 @@ class TransferSubmitter {
+ 
+     [[nodiscard]] bool canUseLocalMemcpy(const std::string& endpoint) const;
+ 
++    [[nodiscard]] bool guardsClassicRdmaStoreBuffers() const {
++        return guard_classic_rdma_store_buffers_;
++    }
++
+     /**
+      * @brief Pure comparison helper: returns true iff both endpoints are
+      * non-empty and identical. Exposed for unit testing of the locality
+@@ -750,6 +758,7 @@ class TransferSubmitter {
+     std::unique_ptr<NofWorkerPool> nof_pool_;
+     std::unique_ptr<FilereadWorkerPool> fileread_pool_;
+     bool memcpy_enabled_;
++    bool guard_classic_rdma_store_buffers_ = false;
+     const std::string local_hostname_;
+     TransferMetric* transfer_metric_;
+ 
+diff --git a/mooncake-store/src/classic_rdma_drain.h b/mooncake-store/src/classic_rdma_drain.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..edcde63988ed55128cfd21ec83bd239c00698e63
+--- /dev/null
++++ b/mooncake-store/src/classic_rdma_drain.h
+@@ -0,0 +1,52 @@
++#pragma once
++
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <thread>
++
++#include "transport/transport.h"
++
++namespace mooncake::store_detail {
++
++enum class ClassicDrainState { kPending, kDrained, kUnsupported };
++
++// Only call with a live, exclusively owned, single-submit batch after submit
++// returned. The caller has not called freeBatchID (which may defer deletion).
++inline ClassicDrainState CheckClassicRdmaDrain(const Transport::BatchDesc& batch) {
++    // No task published: route selection rejected the batch before posting,
++    // or the submission was empty.
++    if (!batch.store_rdma_single_submit && !batch.task_list.empty()) {
++        return ClassicDrainState::kUnsupported;
++    }
++    for (const auto& task : batch.task_list) {
++        const auto state =
++            __atomic_load_n(&task.completion_state, __ATOMIC_ACQUIRE);
++        const auto slice_count =
++            __atomic_load_n(&task.slice_count, __ATOMIC_ACQUIRE);
++        if ((state & Transport::Slice::kCompletionSealBit) == 0 ||
++            (state & Transport::Slice::kCompletionDoneMask) != slice_count) {
++            return ClassicDrainState::kPending;
++        }
++    }
++    // A CQ callback pins before publishing its terminal slice. Once every
++    // published slice is terminal there can be no new pin on this batch.
++    return batch.active_completion_callbacks.load(std::memory_order_acquire) == 0
++               ? ClassicDrainState::kDrained
++               : ClassicDrainState::kPending;
++}
++
++inline ClassicDrainState WaitForClassicRdmaDrain(
++    const Transport::BatchDesc& batch,
++    std::chrono::steady_clock::time_point deadline) {
++    while (true) {
++        const auto state = CheckClassicRdmaDrain(batch);
++        if (state != ClassicDrainState::kPending ||
++            std::chrono::steady_clock::now() >= deadline) {
++            return state;
++        }
++        std::this_thread::sleep_for(std::chrono::milliseconds(1));
++    }
++}
++
++}  // namespace mooncake::store_detail
+diff --git a/mooncake-store/src/real_client.cpp b/mooncake-store/src/real_client.cpp
+index d0d1891ead0fd79eb91f1f151557465218c284cd..36b540e080a728baad8666e6bd4e4d9a62b5d6ef 100644
+--- a/mooncake-store/src/real_client.cpp
++++ b/mooncake-store/src/real_client.cpp
+@@ -9,6 +9,7 @@
+ #include <stop_token>
+ 
+ #include <gflags/gflags.h>
++#include <async_simple/coro/Collect.h>
+ #include <dlfcn.h>  // for dlsym (Python detection)
+ #include <cstdlib>  // for atexit
+ #include <cstring>
+@@ -22,6 +23,7 @@
+ #include <mutex>
+ #include <new>
+ #include <optional>
++#include <set>
+ #include <span>
+ #include <unordered_map>
+ #include <unordered_set>
+@@ -494,6 +496,185 @@ inline tl::expected<void, ErrorCode> scatter_host_to_maybe_device(
+     return {};
+ }
+ 
++// Private streams: no dependence on caller-stream ordering and no device-wide
++// sync. The caller keeps every staging owner alive until Finish (or unwind).
++class GuardedFileCopies {
++   public:
++    GuardedFileCopies() = default;
++    GuardedFileCopies(const GuardedFileCopies &) = delete;
++    GuardedFileCopies &operator=(const GuardedFileCopies &) = delete;
++    ~GuardedFileCopies() { (void)Finish(); }
++
++    tl::expected<void, ErrorCode> Submit(const std::vector<void *> &buffers,
++                                         const std::vector<size_t> &sizes,
++                                         const char *source, size_t size) {
++        const auto accelerators =
++            device::GetAcceleratorRegistry().RuntimeAccelerators();
++        size_t offset = 0;
++        for (size_t i = 0; i < buffers.size() && offset < size; ++i) {
++            const size_t bytes = std::min(sizes[i], size - offset);
++            if (bytes == 0) continue;
++            void *dst = buffers[i];
++            if (!dst) return tl::unexpected(ErrorCode::INVALID_PARAMS);
++#ifdef USE_CUDA
++            cudaPointerAttributes attributes{};
++            if (cudaPointerGetAttributes(&attributes, dst) != cudaSuccess) {
++                return tl::unexpected(ErrorCode::TRANSFER_FAIL);
++            }
++            if (attributes.type == cudaMemoryTypeDevice) {
++                if (!SubmitDevice(attributes.device, dst, source + offset,
++                                  bytes)) {
++                    return tl::unexpected(ErrorCode::TRANSFER_FAIL);
++                }
++                offset += bytes;
++                continue;
++            }
++            if (attributes.type != cudaMemoryTypeHost &&
++                attributes.type != cudaMemoryTypeUnregistered) {
++                return tl::unexpected(ErrorCode::NOT_SUPPORTED);
++            }
++#endif
++            // Never dereference a foreign accelerator pointer as host memory.
++            if (accelerators.FindDeviceForPointer(dst)) {
++                return tl::unexpected(ErrorCode::NOT_SUPPORTED);
++            }
++            std::memcpy(dst, source + offset, bytes);
++            offset += bytes;
++        }
++        if (offset != size) return tl::unexpected(ErrorCode::INVALID_PARAMS);
++        return {};
++    }
++
++    bool Finish() noexcept {
++#ifdef USE_CUDA
++        for (const auto &[device, stream] : streams_) {
++            // An async error can surface during a later submission or a
++            // device switch; neither proves the previous writes are retired.
++            if (!SelectDevice(device) ||
++                cudaStreamSynchronize(stream) != cudaSuccess) {
++                LOG(ERROR) << "Cannot retire guarded Store disk copies; "
++                              "stopping worker before buffer reuse";
++                std::_Exit(EXIT_FAILURE);
++            }
++            (void)cudaStreamDestroy(stream);
++        }
++        streams_.clear();
++        if (original_device_ >= 0) {
++            const int original = std::exchange(original_device_, -1);
++            return SelectDevice(original);
++        }
++#endif
++        return true;
++    }
++
++   private:
++#ifdef USE_CUDA
++    bool SelectDevice(int device) noexcept {
++        if (device == current_device_) return true;
++        if (cudaSetDevice(device) != cudaSuccess) {
++            current_device_ = -1;
++            return false;
++        }
++        current_device_ = device;
++        return true;
++    }
++
++    bool SubmitDevice(int device, void *dst, const void *source, size_t bytes) {
++        if (original_device_ < 0) {
++            int original = -1;
++            if (cudaGetDevice(&original) != cudaSuccess) return false;
++            original_device_ = current_device_ = original;
++        }
++        if (!SelectDevice(device)) return false;
++        auto it =
++            std::find_if(streams_.begin(), streams_.end(),
++                         [&](const auto &s) { return s.first == device; });
++        if (it == streams_.end()) {
++            // Reserve the entry before creating anything that can outlive
++            // this frame; vector growth can throw after earlier submissions.
++            streams_.emplace_back(device, nullptr);
++            it = std::prev(streams_.end());
++            if (cudaStreamCreateWithFlags(&it->second, cudaStreamNonBlocking) !=
++                cudaSuccess) {
++                streams_.pop_back();
++                return false;
++            }
++        }
++        return cudaMemcpyAsync(dst, source, bytes, cudaMemcpyHostToDevice,
++                               it->second) == cudaSuccess;
++    }
++
++    std::vector<std::pair<int, cudaStream_t>> streams_;
++    int original_device_ = -1;
++    int current_device_ = -1;
++#endif
++};
++
++async_simple::coro::Lazy<tl::expected<std::string, ErrorCode>>
++FetchGuardedOffloadPayload(std::string endpoint,
++                           OffloadPayloadRequestV1 request,
++                           std::optional<uint64_t> expected_checksum,
++                           std::chrono::steady_clock::time_point deadline) {
++    using Clock = std::chrono::steady_clock;
++    const auto before_connect = Clock::now();
++    if (before_connect >= deadline) {
++        co_return tl::unexpected(ErrorCode::LEASE_EXPIRED);
++    }
++    request.length = std::min(kOffloadPayloadChunkV1, request.object_size);
++    if (!IsOffloadPayloadRequestValid(request)) {
++        co_return tl::unexpected(ErrorCode::INVALID_PARAMS);
++    }
++    // Deliberately use TCP with a request-local connection and no
++    // reconnect pool. The deadline covers every chunk of this key.
++    coro_rpc::coro_rpc_client rpc;
++    auto connected = co_await rpc.connect(endpoint, deadline - before_connect);
++    if (connected) co_return tl::unexpected(ErrorCode::RPC_FAIL);
++
++    std::string object;
++    CrcChecksum checksum;
++    while (request.offset < request.object_size) {
++        request.length = std::min(kOffloadPayloadChunkV1,
++                                  request.object_size - request.offset);
++        const auto remaining =
++            std::chrono::duration_cast<std::chrono::milliseconds>(deadline -
++                                                                  Clock::now());
++        if (remaining.count() <= 0) {
++            co_return tl::unexpected(ErrorCode::RPC_TIMEOUT);
++        }
++        auto rpc_result =
++            co_await rpc.call_for<&RealClient::read_fenced_offload_payload_v1>(
++                remaining, request);
++        if (!rpc_result) {
++            if (rpc_result.error().code ==
++                coro_rpc::errc::function_not_registered) {
++                co_return tl::unexpected(ErrorCode::NOT_SUPPORTED);
++            }
++            co_return tl::unexpected(rpc_result.error().code ==
++                                             coro_rpc::errc::timed_out
++                                         ? ErrorCode::RPC_TIMEOUT
++                                         : ErrorCode::RPC_FAIL);
++        }
++        auto &part = *rpc_result;
++        if (!part) co_return tl::unexpected(part.error());
++        if (!IsOffloadPayloadResponseValid(request, *part)) {
++            co_return tl::unexpected(ErrorCode::INVALID_REPLICA);
++        }
++        if (object.empty()) object.reserve(request.object_size);
++        object.append(part->payload);
++        if (expected_checksum) {
++            checksum.Update(part->payload.data(), part->payload.size());
++        }
++        request.offset += request.length;
++    }
++    if (Clock::now() >= deadline) {
++        co_return tl::unexpected(ErrorCode::RPC_TIMEOUT);
++    }
++    if (expected_checksum && checksum.Finalize() != *expected_checksum) {
++        co_return tl::unexpected(ErrorCode::CHECKSUM_MISMATCH);
++    }
++    co_return std::move(object);
++}
++
+ // Gather memory that may be GPU or host into a host destination.
+ inline tl::expected<void, ErrorCode> gather_maybe_device_to_host(
+     void *dst, const void *src, size_t size, const std::string &context) {
+@@ -1042,12 +1223,25 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
+     bool enable_client_http_server, int client_http_port,
+     bool enable_embedded_master, bool enable_ssd_prefetch,
+     int64_t ssd_prefetch_cooldown_sec, int64_t ssd_prefetch_dedup_ttl_sec) {
++#if defined(USE_CUDA) && !defined(USE_VRAM_SEGMENT)
++    // The mount loop consumes global_segment_size. Keep the requested mode.
++    const bool zero_store_segment = global_segment_size == 0;
++#endif
+     // Re-entry guard (mirrors initAll_internal): a second setup would
+     // overwrite client_ and skip the first instance's ordered cleanup.
+     if (client_) {
+         LOG(ERROR) << "Client is already initialized";
+         return tl::unexpected(ErrorCode::INVALID_PARAMS);
+     }
++    // Borrowers must not mount backing memory: the legacy segment teardown
++    // does not report unmount failure to the shared TransferEngine's owner.
++    const char* drain = std::getenv("MC_STORE_CLASSIC_RDMA_DRAIN");
++    if (transfer_engine && global_segment_size != 0 && drain &&
++        std::strcmp(drain, "1") == 0) {
++        LOG(ERROR) << "Store RDMA drain requires global_segment_size=0 "
++                      "when borrowing a transfer engine";
++        return tl::unexpected(ErrorCode::INVALID_PARAMS);
++    }
+     constexpr int64_t max_prefetch_seconds =
+         std::numeric_limits<int64_t>::max() / 1000;
+     if (ssd_prefetch_cooldown_sec < 0 || ssd_prefetch_dedup_ttl_sec < 0 ||
+@@ -1088,6 +1282,10 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
+             return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+         }
+     }
++    if (local_buffer_unregister_error_ != ErrorCode::OK) {
++        LOG(ERROR) << "Cannot re-initialize Store after local buffer unregister failure";
++        return tl::unexpected(local_buffer_unregister_error_);
++    }
+     // Reset the teardown latch so this instance can be torn down again.
+     closed_.store(false, std::memory_order_release);
+     offload_rpc_drain_ = RpcDrainGuard{};
+@@ -1718,6 +1916,23 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
+         dummy_ping_client_ = client_;
+     }
+ 
++#if defined(USE_CUDA) && !defined(USE_VRAM_SEGMENT)
++    // A disaggregated reader has no local file backend: it can consume the
++    // version-bound payload protocol without mounting any Store memory. For a
++    // local SSD configuration advertise only synchronous bucket storage. The
++    // gate says nothing about a particular remote owner or replica.
++    const bool remote_reader =
++        !file_storage_ && zero_store_segment && !enable_embedded_master;
++    const bool local_bucket = enable_ssd_offload && file_storage_ &&
++                              offload_rpc_server_ && !local_rpc_addr.empty() &&
++                              !file_storage_->config_.use_uring &&
++                              file_storage_->config_.storage_backend_type ==
++                                  StorageBackendType::kBucket;
++    guarded_classic_rdma_file_reads_.store(
++        client_->HasGuardedClassicRdmaStoreBuffers() &&
++            (remote_reader || local_bucket),
++        std::memory_order_release);
++#endif
+     return {};
+ }
+ 
+@@ -1952,6 +2167,7 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
+     std::lock_guard teardown_lock(teardown_mutex_);
+     // Serialize complete cleanup, including retries after a failed unregister.
+     closed_.store(true, std::memory_order_release);
++    guarded_classic_rdma_file_reads_.store(false, std::memory_order_release);
+     // Stop new offload work before draining any pool it can submit to.
+     while (!offload_rpc_drain_.drain_for(std::chrono::seconds(30))) {
+         LOG(WARNING) << "Waiting for in-flight offload RPCs during teardown";
+@@ -1985,7 +2201,9 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
+         if (!result) storage_shutdown_error_ = result.error();
+     }
+ 
+-    ErrorCode cleanup_error = storage_shutdown_error_;
++    ErrorCode cleanup_error = storage_shutdown_error_ != ErrorCode::OK
++                                  ? storage_shutdown_error_
++                                  : local_buffer_unregister_error_;
+     if (client_) {
+         if (!egm_segment_ptrs_.empty()) {
+             for (auto it = egm_segment_ptrs_.rbegin();
+@@ -2011,10 +2229,25 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
+             protocol != "cxl") {
+             auto unregister_result = client_->unregisterLocalMemory(
+                 client_buffer_allocator_->getBase(), true);
++            // A shared classic engine can try multiple transports and return
++            // just the first error. Even NOT_REGISTERED does not rule out a
++            // different transport reporting a real failure.
+             if (!unregister_result) {
+-                LOG(WARNING)
+-                    << "Failed to unregister client local buffer on tear down: "
+-                    << toString(unregister_result.error());
++                LOG(ERROR) << "Failed to unregister Store local buffer: "
++                           << toString(unregister_result.error())
++                           << "; retaining allocation until process exit";
++                local_buffer_unregister_error_ = unregister_result.error();
++                if (cleanup_error == ErrorCode::OK)
++                    cleanup_error = local_buffer_unregister_error_;
++                // The P/D engine can outlive this RealClient. Close clears
++                // the wrapper even on error, so a member alone cannot pin
++                // this allocation. Deliberately retain just this owner;
++                // never unmap while a native registration may still exist.
++                using BufferOwner = decltype(client_buffer_allocator_);
++                if (!new (std::nothrow) BufferOwner(
++                        std::move(client_buffer_allocator_))) {
++                    std::_Exit(EXIT_FAILURE);
++                }
+             }
+             std::unique_lock<std::shared_mutex> lock(registered_buffer_mutex_);
+             local_buffer_region_.reset();
+@@ -8919,6 +9152,41 @@ RealClient::batch_get_into_multi_buffers_internal(
+     }
+ 
+     const size_t num_keys = keys.size();
++    const bool guarded_read = client_->HasGuardedClassicRdmaStoreBuffers();
++    // Enter the teardown gate only if this batch needs the file fallback.
++    std::optional<RpcDrainGuard::ScopedCall> guarded_file_call;
++    std::shared_ptr<FileStorage> guarded_storage;
++    const auto eligible_guarded_file = [&](const Replica::Descriptor &r) {
++#ifdef USE_VRAM_SEGMENT
++        // The configured staging allocators can be device-backed in this
++        // build; the filesystem and checksum path below require host memory.
++        (void)r;
++        return false;
++#else
++        if (r.is_disk_replica()) return true;
++        if (r.is_dfs_replica()) {
++            // The POSIX adapter completes its reads in the call. Other DFS
++            // adapters lack the same completion proof for this path.
++            return client_->CanReadDfsReplicaIntoHostMemory(r);
++        }
++        const auto &disk = r.get_local_disk_descriptor();
++        if (disk.client_id != client_->getClientId()) return false;
++        if (!guarded_storage || local_rpc_addr.empty() ||
++            disk.transport_endpoint != local_rpc_addr ||
++            guarded_storage->config_.use_uring) {
++            return false;
++        }
++        switch (guarded_storage->config_.storage_backend_type) {
++            case StorageBackendType::kBucket:
++            case StorageBackendType::kOffsetAllocator:
++                return true;
++            default:
++                // In particular the per-key backend does not verify the
++                // decoded value length against the staging slice.
++                return false;
++        }
++#endif
++    };
+     std::vector<tl::expected<int64_t, ErrorCode>> results;
+     results.reserve(num_keys);
+     if (num_keys == 0) {
+@@ -8960,8 +9228,13 @@ RealClient::batch_get_into_multi_buffers_internal(
+     std::vector<ValidKeyInfo> valid_operations;
+     std::unordered_map<std::string, DiskKeyInfo> valid_local_disk_ops;
+     std::vector<DuplicateDiskOp> duplicate_disk_ops;
++    std::vector<std::pair<size_t, const Replica::Descriptor *>> guarded_files;
+     valid_operations.reserve(num_keys);
+     auto local_endpoints = client_->GetLocalEndpoints();
++    // Promotion captures keys and Store owners, never the request's raw
++    // destination slices. Keep this existing best-effort path available even
++    // when the guarded read cannot access a disk replica directly. A
++    // later read can then reuse a completed promotion without polling here.
+     KickPrefetchForDiskHeadedKeys(keys, query_results, local_endpoints);
+     for (size_t i = 0; i < num_keys; ++i) {
+         const auto &key = keys[i];
+@@ -8982,19 +9255,80 @@ RealClient::batch_get_into_multi_buffers_internal(
+             results.emplace_back(tl::unexpected(ErrorCode::INVALID_REPLICA));
+             continue;
+         }
+-        // Select best replica: prefer local MEMORY, any MEMORY, local NOF,
+-        // any NOF, LOCAL_DISK, DFS, then DISK. Master may return multiple
+-        // replicas in any order, so always scan.
+-        const auto *best_replica =
+-            SelectBestReplica(query_result_values.replicas, local_endpoints);
++        // Apply the raw-buffer retirement contract during selection. A local
++        // NoF replica must not hide a complete remote MEMORY replica.
++        const auto *best_replica = SelectBestReplica(
++            query_result_values.replicas, local_endpoints, {},
++            guarded_read ? ReplicaReadScope::kMemoryOnly
++                         : ReplicaReadScope::kAny);
++        if (!best_replica && guarded_read) {
++            if (!guarded_file_call) {
++                guarded_file_call.emplace(offload_rpc_drain_);
++                if (guarded_file_call->ok()) guarded_storage = file_storage_;
++            }
++            if (guarded_file_call->ok()) {
++                best_replica = SelectBestFileReplica(
++                    query_result_values.replicas, eligible_guarded_file);
++#ifndef USE_VRAM_SEGMENT
++                // Preserve every previously eligible local/DFS/DISK choice.
++                // A remote owner is a last resort, not a higher-tier override.
++                if (!best_replica) {
++                    const auto &scope = query_result_values.resolved_tenant_id;
++                    if ((scope && !scope->empty()) ||
++                        client_->tenant_id() == TenantId::kDefaultValue) {
++                        best_replica = SelectBestFileReplica(
++                            query_result_values.replicas, [&](const auto &r) {
++                                if (!r.is_local_disk_replica()) return false;
++                                const auto &disk =
++                                    r.get_local_disk_descriptor();
++                                return disk.fenced_bucket_id.value_or(0) != 0 &&
++                                       disk.client_id != UUID{} &&
++                                       disk.client_id !=
++                                           client_->getClientId() &&
++                                       !disk.transport_endpoint.empty() &&
++                                       disk.transport_endpoint !=
++                                           local_rpc_addr &&
++                                       disk.object_size != 0 &&
++                                       disk.object_size <=
++                                           kOffloadPayloadMaxObjectV1;
++                            });
++                    }
++                }
++#endif
++            }
++        }
+         if (!best_replica) {
+-            LOG(ERROR) << "No usable replica for key: " << key;
++            if (!guarded_read) {
++                LOG(ERROR) << "No usable replica for key: " << key;
++            } else {
++                VLOG(1) << "No eligible replica for guarded Store read";
++            }
+             results.emplace_back(tl::unexpected(ErrorCode::INVALID_REPLICA));
+             continue;
+         }
+-        const auto replica = *best_replica;
+-        uint64_t total_size = calculate_total_size(replica);
++        const uint64_t total_size = calculate_total_size(*best_replica);
+         const auto &sizes = all_sizes[i];
++        const auto &buffers = all_buffers[i];
++        if (guarded_read && !best_replica->is_memory_replica()) {
++            if (sizes.size() != buffers.size() || total_size == 0 ||
++                total_size > std::numeric_limits<int>::max()) {
++                results.emplace_back(tl::unexpected(ErrorCode::INVALID_PARAMS));
++                continue;
++            }
++            size_t remaining = total_size;
++            for (size_t j = 0; j < sizes.size() && remaining != 0; ++j) {
++                if (sizes[j] != 0 && !buffers[j]) break;
++                remaining -= std::min(sizes[j], remaining);
++            }
++            if (remaining != 0) {
++                results.emplace_back(tl::unexpected(ErrorCode::INVALID_PARAMS));
++                continue;
++            }
++            guarded_files.emplace_back(i, best_replica);
++            results.emplace_back(tl::unexpected(ErrorCode::TRANSFER_FAIL));
++            continue;
++        }
++        const auto replica = *best_replica;
+         uint64_t dst_total_size = 0;
+         for (auto &size : sizes) {
+             dst_total_size += size;
+@@ -9007,7 +9341,6 @@ RealClient::batch_get_into_multi_buffers_internal(
+             continue;
+         }
+         // Create slices for this key's buffer
+-        const auto &buffers = all_buffers[i];
+         std::vector<Slice> key_slices;
+         key_slices.reserve(buffers.size());
+         if (replica.is_memory_replica() || replica.is_nof_replica() ||
+@@ -9063,7 +9396,8 @@ RealClient::batch_get_into_multi_buffers_internal(
+         results.emplace_back(static_cast<int64_t>(total_size));
+     }
+     // Early return if no valid operations
+-    if (valid_operations.empty() && valid_local_disk_ops.empty()) {
++    if (valid_operations.empty() && valid_local_disk_ops.empty() &&
++        guarded_files.empty()) {
+         return results;
+     }
+ 
+@@ -9101,6 +9435,13 @@ RealClient::batch_get_into_multi_buffers_internal(
+         std::vector<DuplicateFanOutJob> dup_jobs;
+         for (const auto &[dup_idx, primary_idx] : dedup.duplicates) {
+             const auto &dup_op = valid_operations[dup_idx];
++            if (guarded_read) {
++                // Device fan-out has no retirement fence in this API. The
++                // primary stays valid; recompute only the duplicate's pages.
++                results[dup_op.original_index] =
++                    tl::unexpected(ErrorCode::TRANSFER_FAIL);
++                continue;
++            }
+             const auto &primary_op = valid_operations[primary_idx];
+             dup_jobs.push_back(DuplicateFanOutJob{
+                 .dup_result_index = dup_op.original_index,
+@@ -9117,6 +9458,317 @@ RealClient::batch_get_into_multi_buffers_internal(
+         FanOutDuplicates(dup_jobs, results);
+     }
+ 
++    // Limit staging across tiers and bound the number of concurrent owner
++    // connections. An already-supported oversized local file runs alone.
++    constexpr size_t kFileWaveBytes = 128ULL << 20;
++    constexpr size_t kFileWaveKeys = 8;
++    using GuardedFile = decltype(guarded_files)::value_type;
++    using Payload = tl::expected<std::string, ErrorCode>;
++    using Clock = std::chrono::steady_clock;
++    std::set<std::pair<std::string, UUID>> unavailable_payload_owners;
++    const auto load_file_wave = [&](std::span<const GuardedFile> wave,
++                                    std::vector<GuardedFile> *retry) {
++        struct Stage {
++            size_t index;
++            const Replica::Descriptor *replica;
++            size_t size;
++            Clock::time_point deadline;
++            char *source = nullptr;
++            std::optional<BufferHandle> file_owner;
++            std::string payload;
++        };
++        std::vector<Stage> stages;
++        stages.reserve(wave.size());
++        std::vector<size_t> local_indexes, file_indexes, remote_indexes;
++        std::vector<std::string> local_keys, file_keys;
++        std::vector<int64_t> local_sizes;
++        std::vector<Replica::Descriptor> file_replicas;
++        std::vector<Slice> file_windows;
++        for (const auto &[i, replica] : wave) {
++            const auto &q = *query_results[i];
++            if (q.IsLeaseExpired()) {
++                results[i] = tl::unexpected(ErrorCode::LEASE_EXPIRED);
++                continue;
++            }
++            const size_t size = calculate_total_size(*replica);
++            const size_t j = stages.size();
++            stages.push_back(Stage{.index = i,
++                                   .replica = replica,
++                                   .size = size,
++                                   .deadline = q.lease_timeout,
++                                   .file_owner = {},
++                                   .payload = {}});
++            auto &stage = stages.back();
++            if (replica->is_local_disk_replica()) {
++                const auto &disk = replica->get_local_disk_descriptor();
++                if (disk.client_id != client_->getClientId()) {
++                    remote_indexes.push_back(j);
++                    continue;
++                }
++                const TenantId tenant(
++                    q.resolved_tenant_id.value_or(client_->tenant_id()));
++                auto scoped_key = tenant.MakeScopedKey(keys[i]);
++                if (retry && std::find(local_keys.begin(), local_keys.end(),
++                                       scoped_key) != local_keys.end()) {
++                    // LoadBatch stores one window per scoped key. Preserve
++                    // duplicate/size semantics without aliasing its slots.
++                    retry->emplace_back(i, replica);
++                    continue;
++                }
++                local_keys.push_back(std::move(scoped_key));
++                local_sizes.push_back(static_cast<int64_t>(size));
++                local_indexes.push_back(j);
++                continue;
++            }
++            auto allocation = client_buffer_allocator_->allocate(size);
++            if (!allocation) {
++                results[i] = tl::unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
++                if (retry) retry->emplace_back(i, replica);
++                continue;
++            }
++            stage.file_owner.emplace(std::move(*allocation));
++            file_indexes.push_back(j);
++            file_keys.push_back(keys[i]);
++            file_replicas.push_back(*replica);
++            file_windows.push_back({stage.file_owner->ptr(), size});
++        }
++
++        // Filesystem work still writes only owned staging. Restore the bucket
++        // backend and POSIX DFS batching; a failed local aggregate can be
++        // retried singly *after* freeing this wave's staging.
++        std::optional<FileStorage::LocalBatchResult> local_owner;
++        if (!local_indexes.empty()) {
++            auto loaded =
++                guarded_storage->BatchGetLocal(local_keys, local_sizes);
++            if (!loaded || loaded->pointers.size() != local_indexes.size()) {
++                const auto error =
++                    loaded ? ErrorCode::INTERNAL_ERROR : loaded.error();
++                for (auto j : local_indexes) {
++                    auto &stage = stages[j];
++                    results[stage.index] = tl::unexpected(error);
++                    if (retry && local_indexes.size() > 1) {
++                        retry->emplace_back(stage.index, stage.replica);
++                    }
++                }
++            } else {
++                local_owner.emplace(std::move(*loaded));
++                for (size_t k = 0; k < local_indexes.size(); ++k) {
++                    auto &stage = stages[local_indexes[k]];
++                    stage.source =
++                        reinterpret_cast<char *>(local_owner->pointers[k]);
++                    if (!stage.source) {
++                        results[stage.index] =
++                            tl::unexpected(ErrorCode::INTERNAL_ERROR);
++                    }
++                }
++            }
++        }
++        if (!file_indexes.empty()) {
++            auto loaded = client_->BatchReadFileReplicaRanges(
++                file_keys, file_replicas, file_windows,
++                std::vector<uint64_t>(file_indexes.size(), 0));
++            for (size_t k = 0; k < file_indexes.size(); ++k) {
++                auto &stage = stages[file_indexes[k]];
++                if (loaded.size() != file_indexes.size()) {
++                    results[stage.index] =
++                        tl::unexpected(ErrorCode::INTERNAL_ERROR);
++                } else if (!loaded[k]) {
++                    results[stage.index] = tl::unexpected(loaded[k].error());
++                } else {
++                    stage.source = static_cast<char *>(file_windows[k].ptr);
++                }
++            }
++        }
++
++        if (!remote_indexes.empty()) {
++            std::vector<async_simple::coro::Lazy<Payload>> fetches;
++            std::vector<size_t> fetch_indexes;
++            const auto payload_deadline =
++                Clock::now() + std::chrono::seconds(2);
++            for (size_t j : remote_indexes) {
++                auto &stage = stages[j];
++                const auto i = stage.index;
++                const auto &q = *query_results[i];
++                const auto &disk = stage.replica->get_local_disk_descriptor();
++                stage.deadline = std::min(stage.deadline, payload_deadline);
++                if (q.IsLeaseExpired()) {
++                    results[i] = tl::unexpected(ErrorCode::LEASE_EXPIRED);
++                    continue;
++                }
++                const auto owner =
++                    std::pair{disk.transport_endpoint, disk.client_id};
++                if (unavailable_payload_owners.contains(owner)) {
++                    results[i] = tl::unexpected(ErrorCode::NOT_SUPPORTED);
++                    continue;
++                }
++                fetch_indexes.push_back(j);
++                fetches.push_back(FetchGuardedOffloadPayload(
++                    disk.transport_endpoint,
++                    OffloadPayloadRequestV1{
++                        .owner = disk.client_id,
++                        .tenant =
++                            q.resolved_tenant_id.value_or(client_->tenant_id()),
++                        .key = keys[i],
++                        .object_size = stage.size,
++                        .generation = disk.fenced_bucket_id.value_or(0)},
++                    q.object_checksum, stage.deadline));
++            }
++            if (!fetches.empty()) {
++                // Collect starts every coroutine before waiting. TCP awaits
++                // overlap on the existing YLT executor; no per-key threads.
++                auto fetched = async_simple::coro::syncAwait(
++                    async_simple::coro::collectAll(std::move(fetches)));
++                std::vector<std::string> recheck_keys;
++                std::vector<size_t> recheck_indexes;
++                for (size_t k = 0; k < fetch_indexes.size(); ++k) {
++                    auto &stage = stages[fetch_indexes[k]];
++                    const auto i = stage.index;
++                    if (query_results[i]->IsLeaseExpired()) {
++                        results[i] = tl::unexpected(ErrorCode::LEASE_EXPIRED);
++                        continue;
++                    }
++                    if (fetched[k].hasError()) {
++                        results[i] = tl::unexpected(ErrorCode::RPC_FAIL);
++                        continue;
++                    }
++                    auto &loaded = fetched[k].value();
++                    if (!loaded) {
++                        const auto error = loaded.error();
++                        if (error == ErrorCode::NOT_SUPPORTED) {
++                            const auto &d =
++                                stage.replica->get_local_disk_descriptor();
++                            unavailable_payload_owners.emplace(
++                                d.transport_endpoint, d.client_id);
++                        }
++                        results[i] = tl::unexpected(error);
++                        continue;
++                    }
++                    if (Clock::now() >= stage.deadline) {
++                        results[i] = tl::unexpected(ErrorCode::RPC_TIMEOUT);
++                        continue;
++                    }
++                    stage.payload = std::move(*loaded);
++                    recheck_keys.push_back(keys[i]);
++                    recheck_indexes.push_back(fetch_indexes[k]);
++                }
++                if (!recheck_keys.empty()) {
++                    // Revalidate once per wave, never renew the deadline used
++                    // to allow a copy to caller pages.
++                    const auto fresh = client_->BatchQuery(recheck_keys);
++                    for (size_t k = 0; k < recheck_indexes.size(); ++k) {
++                        auto &stage = stages[recheck_indexes[k]];
++                        const auto i = stage.index;
++                        const auto &q = *query_results[i];
++                        if (Clock::now() >= stage.deadline) {
++                            results[i] = tl::unexpected(
++                                q.IsLeaseExpired() ? ErrorCode::LEASE_EXPIRED
++                                                   : ErrorCode::RPC_TIMEOUT);
++                            continue;
++                        }
++                        if (fresh.size() != recheck_indexes.size()) {
++                            results[i] = tl::unexpected(ErrorCode::RPC_FAIL);
++                            continue;
++                        }
++                        const auto &current = fresh[k];
++                        if (!current) {
++                            results[i] = tl::unexpected(current.error());
++                            continue;
++                        }
++                        const auto &d =
++                            stage.replica->get_local_disk_descriptor();
++                        if (current->IsLeaseExpired() ||
++                            current->object_checksum != q.object_checksum ||
++                            current->resolved_tenant_id !=
++                                q.resolved_tenant_id ||
++                            !std::any_of(
++                                current->replicas.begin(),
++                                current->replicas.end(),
++                                [&](const auto &candidate) {
++                                    if (!candidate.is_local_disk_replica() ||
++                                        candidate.status !=
++                                            ReplicaStatus::COMPLETE ||
++                                        candidate.id != stage.replica->id)
++                                        return false;
++                                    const auto &got =
++                                        candidate.get_local_disk_descriptor();
++                                    return got.client_id == d.client_id &&
++                                           got.transport_endpoint ==
++                                               d.transport_endpoint &&
++                                           got.object_size == stage.size &&
++                                           got.fenced_bucket_id ==
++                                               d.fenced_bucket_id;
++                                })) {
++                            results[i] =
++                                tl::unexpected(ErrorCode::INVALID_REPLICA);
++                            continue;
++                        }
++                        stage.source = stage.payload.data();
++                    }
++                }
++            }
++        }
++
++        // Construct after every owner: even on unwind, the streams must
++        // retire before any staging/caller memory can be released.
++        GuardedFileCopies copies;
++        for (const auto &stage : stages) {
++            const auto i = stage.index;
++            if (!stage.source) continue;
++            const auto &q = *query_results[i];
++            if (stage.payload.empty()) {
++                auto verified = client_->VerifyObjectChecksum(
++                    keys[i], {{stage.source, stage.size}}, stage.size,
++                    q.object_checksum);
++                if (!verified) {
++                    results[i] = tl::unexpected(verified.error());
++                    continue;
++                }
++            }
++            if (Clock::now() >= stage.deadline) {
++                results[i] =
++                    tl::unexpected(q.IsLeaseExpired() ? ErrorCode::LEASE_EXPIRED
++                                                      : ErrorCode::RPC_TIMEOUT);
++                continue;
++            }
++            auto submitted = copies.Submit(all_buffers[i], all_sizes[i],
++                                           stage.source, stage.size);
++            results[i] = submitted
++                             ? tl::expected<int64_t, ErrorCode>(stage.size)
++                             : tl::unexpected(submitted.error());
++        }
++        const bool restored = copies.Finish();
++        const auto finished = Clock::now();
++        for (const auto &stage : stages) {
++            if (!stage.source || !results[stage.index]) continue;
++            const auto i = stage.index;
++            if (!restored) {
++                results[i] = tl::unexpected(ErrorCode::TRANSFER_FAIL);
++            } else if (finished >= stage.deadline) {
++                results[i] =
++                    tl::unexpected(finished >= query_results[i]->lease_timeout
++                                       ? ErrorCode::LEASE_EXPIRED
++                                       : ErrorCode::RPC_TIMEOUT);
++            }
++        }
++    };
++    const std::span<const GuardedFile> files(guarded_files);
++    for (size_t begin = 0; begin < files.size();) {
++        size_t end = begin;
++        size_t bytes = 0;
++        for (; end < files.size() && end - begin < kFileWaveKeys; ++end) {
++            const auto size = calculate_total_size(*files[end].second);
++            if (end != begin && size > kFileWaveBytes - bytes) break;
++            bytes += std::min(size, kFileWaveBytes - bytes);
++        }
++        std::vector<GuardedFile> retry;
++        load_file_wave(files.subspan(begin, end - begin),
++                       end - begin > 1 ? &retry : nullptr);
++        for (const auto &file : retry) {
++            load_file_wave(std::span(&file, 1), nullptr);
++        }
++        begin = end;
++    }
++
+     // ---- LOCAL_DISK / file-backed replica read paths ----
+     if (!valid_local_disk_ops.empty()) {
+         // LOCAL_DISK: pass user GPU buffers directly as scatter-gather slices.
+@@ -10055,6 +10707,11 @@ RealClient::restore_offload_objects(
+     const std::unordered_map<std::string, std::vector<Slice>> &objects,
+     bool allow_pinned, const std::vector<int64_t> *value_offsets,
+     const std::vector<int64_t> *object_sizes) {
++    if (client_->HasGuardedClassicRdmaStoreBuffers()) {
++        // This legacy helper may fall back to remote, TTL-only staging. The
++        // guarded multi-buffer path restores from the local owner directly.
++        return tl::unexpected(ErrorCode::NOT_SUPPORTED);
++    }
+     if (keys.size() != restore_sizes.size() ||
+         (value_offsets != nullptr && value_offsets->size() != keys.size()) ||
+         (object_sizes != nullptr && object_sizes->size() != keys.size()) ||
+diff --git a/mooncake-store/src/transfer_task.cpp b/mooncake-store/src/transfer_task.cpp
+index db3ba8b58496e77be044921c85167e5c949c584d..ccd74d46fa2389c325eda7268a99251e736344e0 100644
+--- a/mooncake-store/src/transfer_task.cpp
++++ b/mooncake-store/src/transfer_task.cpp
+@@ -11,8 +11,11 @@
+ #include <cstdlib>
+ #include <limits>
+ #include <sstream>
++#include <stdexcept>
+ #include <string>
++#include <utility>
+ #include <vector>
++#include "classic_rdma_drain.h"
+ #include "config/transfer_submitter_config.h"
+ #include "config/nof_debug_config.h"
+ #include "config/fileread_worker_pool_config.h"
+@@ -880,7 +883,37 @@ void MemcpyWorkerPool::workerThread() {
+ // TransferEngineOperationState Implementation
+ // ============================================================================
+ 
++// The raw-address ABI has no way to export an enforceable GPU page lease.
++// Never return a reusable-buffer error when ownership is still unproven.
++[[noreturn]] static void StopUnsafeStoreWorker(BatchID batch_id,
++                                              const char* reason) noexcept {
++    LOG(ERROR) << "Mooncake Store cannot release caller pages for batch "
++               << batch_id << ": " << reason << "; stopping worker";
++    std::_Exit(EXIT_FAILURE);
++}
++
++void TransferEngineOperationState::drain_borrowed_pages_on_failure() const {
++    if (!guard_borrowed_pages_ || batch_id_ == INVALID_BATCH_ID) return;
++    const auto deadline =
++        std::chrono::steady_clock::now() + std::chrono::seconds(5);
++    auto& batch = Transport::toBatchDesc(batch_id_);
++    const auto state = store_detail::WaitForClassicRdmaDrain(batch, deadline);
++    if (state != store_detail::ClassicDrainState::kDrained) {
++        StopUnsafeStoreWorker(batch_id_,
++                              "unproven classic RDMA batch retirement");
++    }
++    // The physical proof is stronger than another status query. In polling
++    // builds a broken status query must not make freeBatchID leak this now
++    // retired batch. There are no callbacks left to mutate these tasks.
++    for (auto& task : batch.task_list) {
++        __atomic_store_n(&task.is_finished, true, __ATOMIC_RELEASE);
++    }
++}
++
+ TransferEngineOperationState::~TransferEngineOperationState() {
++    if (batch_id_ == INVALID_BATCH_ID) return;
++    // Also cover unwind before wait()/is_completed() publishes a result.
++    if (!result_.has_value()) drain_borrowed_pages_on_failure();
+ #ifdef USE_TENT
+     if (tent_engine_)
+         tent_engine_->freeBatch(batch_id_);
+@@ -1000,6 +1033,7 @@ void TransferEngineOperationState::set_result_internal(ErrorCode error_code) {
+         return;  // Don't crash, just return early
+     }
+ 
++    if (error_code != ErrorCode::OK) drain_borrowed_pages_on_failure();
+     VLOG(1) << "Setting transfer result for batch " << batch_id_ << " to "
+             << static_cast<int>(error_code);
+     result_.emplace(error_code);
+@@ -1155,7 +1189,20 @@ TransferSubmitter::TransferSubmitter(
+     //   - TCP-only environment: enable memcpy (avoids TCP loopback overhead)
+     //   - RDMA/other transports: disable memcpy (RDMA is more efficient)
+     const auto config = TransferSubmitterConfig::FromEnvironment();
+-    if (config.memcpy_enabled_override.has_value()) {
++    const char* drain = std::getenv("MC_STORE_CLASSIC_RDMA_DRAIN");
++    guard_classic_rdma_store_buffers_ = drain && std::strcmp(drain, "1") == 0;
++    if (guard_classic_rdma_store_buffers_ && engine_.isUsingTent()) {
++        throw std::invalid_argument("Store RDMA drain guard requires classic TE");
++    }
++    if (guard_classic_rdma_store_buffers_) {
++        if (config.memcpy_enabled_override.value_or(false)) {
++            throw std::invalid_argument(
++                "Store RDMA drain guard is incompatible with MC_STORE_MEMCPY=1");
++        }
++        // The asynchronous memcpy pool does not retain caller-owned pages
++        // on exceptional unwinds; guarded Store buffers must avoid it.
++        memcpy_enabled_ = false;
++    } else if (config.memcpy_enabled_override.has_value()) {
+         memcpy_enabled_ = *config.memcpy_enabled_override;
+     } else {
+         memcpy_enabled_ = engine_.isTcpOnly();
+@@ -1686,6 +1733,12 @@ TransferSubmitter::submit_batch_get_offload_object(
+     const std::vector<std::string>& keys, const std::vector<uint64_t>& pointers,
+     const std::unordered_map<std::string, std::vector<Slice>>& batched_slices,
+     OffloadBufferAccess buffer_access, TransferIntent intent) {
++    if (guard_classic_rdma_store_buffers_) {
++        // Raw source addresses carry neither the local arena owner nor a
++        // remote lease that survives native retirement. Guarded reads must
++        // use the owner-backed copy in RealClient.
++        return std::nullopt;
++    }
+     if (keys.size() != pointers.size()) {
+         LOG(ERROR) << "Mismatched offload transfer argument counts";
+         return std::nullopt;
+@@ -1815,6 +1868,36 @@ std::optional<TransferFuture> TransferSubmitter::submitTransfer(
+     std::vector<TransferRequest>& requests, TransferIntent intent) {
+     const size_t batch_size = requests.size();
+ 
++    if (guard_classic_rdma_store_buffers_) {
++        // Allocate all Store-side ownership before posting the first WR.
++        auto state = std::make_shared<TransferEngineOperationState>(
++            engine_, INVALID_BATCH_ID, batch_size);
++        state->guard_borrowed_pages_ = true;
++        auto batch_id = engine_.allocateBatchID(batch_size);
++        if (!Transport::isValidBatchID(batch_id)) return std::nullopt;
++        state->batch_id_ = batch_id;
++        Status status;
++        try {
++            status =
++                engine_.submitClassicRdmaTransfer(batch_id, std::move(requests));
++        } catch (...) {
++            // A throwing submit has not fulfilled the publication contract.
++            // A tryFree/status or a sealed-count check is not a fence here.
++            StopUnsafeStoreWorker(batch_id, "exception during native submit");
++        }
++        if (!status.ok()) {
++            LOG(ERROR) << "Failed to submit Store transfers: " << status.code();
++            // Preserve the old error result, but only after any posted prefix
++            // of this same batch has retired. Do not replay the transfer.
++            state->drain_borrowed_pages_on_failure();
++            state->result_.emplace(ErrorCode::TRANSFER_FAIL);
++            return std::nullopt;
++        }
++        // Preserve the original wait budget, which starts after submit.
++        state->start_ts_ = getCurrentTimeInMilli();
++        return TransferFuture(std::move(state));
++    }
++
+     BatchID batch_id = INVALID_BATCH_ID;
+     Status s;
+ 
+@@ -2091,6 +2174,13 @@ std::optional<std::vector<Slice>> CoalesceAdjacentSlices(
+ std::optional<TransferFuture> TransferSubmitter::submitNofOperation(
+     const AllocatedBuffer::Descriptor& handle, const std::vector<Slice>& slices,
+     const TransferRequest::OpCode op_code) {
++    if (guard_classic_rdma_store_buffers_) {
++        // The NoF queue does not participate in the classic RDMA retirement
++        // proof. Reject before opening a segment or lending any buffers;
++        // normal PUT/Upsert finalization revokes the failed reservation.
++        LOG(ERROR) << "Guarded Store buffers do not support NoF transfers";
++        return std::nullopt;
++    }
+     if (!nof_pool_) {
+         // Runtime form of the former "NoF transfer requested while USE_NOF
+         // is disabled" error.
+@@ -2202,6 +2292,11 @@ std::optional<TransferFuture> TransferSubmitter::submitNofOperation(
+ std::optional<TransferFuture> TransferSubmitter::submitFileReadOperation(
+     const Replica::Descriptor& replica, std::vector<Slice>& slices,
+     TransferRequest::OpCode op_code) {
++    if (guard_classic_rdma_store_buffers_) {
++        // A dropped future does not join the worker that borrowed the slices.
++        // Guarded DISK reads use the synchronous backend into owned staging.
++        return std::nullopt;
++    }
+     auto state = std::make_shared<FilereadOperationState>();
+     auto disk_replica = replica.get_disk_descriptor();
+     std::string file_path = disk_replica.file_path;
+diff --git a/mooncake-store/tests/real_client_shutdown_test.cpp b/mooncake-store/tests/real_client_shutdown_test.cpp
+index 14424d2463c643329eacaeff673744f920541442..3a43d0a6aae288305d07dbb0d7788d1864af5fa3 100644
+--- a/mooncake-store/tests/real_client_shutdown_test.cpp
++++ b/mooncake-store/tests/real_client_shutdown_test.cpp
+@@ -3,6 +3,8 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <chrono>
++#include <cstdlib>
++#include <optional>
+ #include <async_simple/coro/SyncAwait.h>
+ #include <ylt/coro_rpc/coro_rpc_client.hpp>
+ #include <filesystem>
+@@ -48,6 +50,9 @@ class FileStorageShutdownTestPeer {
+ };
+ class RealClientShutdownTestPeer {
+    public:
++    static auto LocalAllocator(RealClient& client) {
++        return std::weak_ptr<ClientBufferAllocator>(client.client_buffer_allocator_);
++    }
+     static std::unique_ptr<RpcDrainGuard::ScopedCall> Enter(RealClient& c) {
+         return std::make_unique<RpcDrainGuard::ScopedCall>(
+             c.offload_rpc_drain_);
+@@ -96,6 +101,29 @@ class RealClientShutdownTest : public ::testing::Test {
+     ConfigDict config;
+ };
+ 
++TEST(RealClientGuardedSetupTest, RejectsBorrowedEngineWithMountedSegment) {
++    const char* key = "MC_STORE_CLASSIC_RDMA_DRAIN";
++    const char* current = std::getenv(key);
++    std::optional<std::string> previous;
++    if (current) previous = current;
++    ASSERT_EQ(setenv(key, "1", 1), 0);
++    auto store = RealClient::create();
++    auto engine = std::make_shared<TransferEngine>();
++    // No master or network is required: even with a borrowed engine the
++    // rejection must happen before constructing any client/segment owner.
++    auto rejected = store->setup_internal("127.0.0.1:12345", "", 16U << 20,
++                                          0, "rdma", "", "", engine);
++    EXPECT_FALSE(rejected.has_value());
++    if (!rejected) EXPECT_EQ(rejected.error(), ErrorCode::INVALID_PARAMS);
++    EXPECT_EQ(store->client_, nullptr);
++    EXPECT_EQ(store->tearDownAll(), 0);
++    if (previous) {
++        EXPECT_EQ(setenv(key, previous->c_str(), 1), 0);
++    } else {
++        EXPECT_EQ(unsetenv(key), 0);
++    }
++}
++
+ TEST_F(RealClientShutdownTest, ExplicitCloseReleasesStorageAndClientOwners) {
+     std::weak_ptr<Client> backend = client->client_;
+     std::weak_ptr<FileStorage> storage = client->file_storage_;
+@@ -130,6 +158,26 @@ TEST_F(RealClientShutdownTest, ConcurrentCloseWaitsForStorageRescan) {
+ }
+ 
+ #ifdef MOONCAKE_TEST_WRAP_UNREGISTER
++TEST_F(RealClientShutdownTest, FailedLocalUnregisterKeepsOwnerAndLatchesError) {
++    auto alloc = RealClientShutdownTestPeer::LocalAllocator(*client);
++    auto owner = alloc.lock();
++    ASSERT_TRUE(owner);
++    auto* base = owner->getBase();
++    owner.reset();
++    // Retain the native Client, hence its engine, beyond RealClient.close().
++    auto backend = client->client_;
++    ASSERT_TRUE(backend);
++    failed_unregister_address = base;
++    const auto rc = client->tearDownAll();
++    failed_unregister_address = nullptr;
++    EXPECT_EQ(rc, static_cast<int>(ErrorCode::INVALID_PARAMS));
++    EXPECT_FALSE(alloc.expired());
++    EXPECT_EQ(client->tearDownAll(), rc);
++    EXPECT_FALSE(client->setup_internal(config));
++    client.reset();
++    EXPECT_FALSE(alloc.expired());
++}
++
+ TEST_F(RealClientShutdownTest,
+        FailedStagingUnregisterRetainsOnlyItsArenaAndReportsFailure) {
+     ASSERT_TRUE(FileStorageShutdownTestPeer::Register(*client->file_storage_));
+diff --git a/mooncake-store/tests/replica_selection_test.cpp b/mooncake-store/tests/replica_selection_test.cpp
+index 26ffa97764878a0a6f82ffb5bd8dbb3bff738d21..066ebcbf2b95b19bc23b8915e2d327ad86512b20 100644
+--- a/mooncake-store/tests/replica_selection_test.cpp
++++ b/mooncake-store/tests/replica_selection_test.cpp
+@@ -179,6 +179,63 @@ TEST_F(ReplicaSelectionTest, LocalNoFPrecedesRemoteMemory) {
+     EXPECT_TRUE(sel->is_nof_replica());
+ }
+ 
++TEST_F(ReplicaSelectionTest, GuardedMemoryReadIgnoresLocalNoF) {
++    const std::unordered_set<std::string> local = {"nodeA"};
++    const std::vector<Replica::Descriptor> replicas = {
++        MakeNoF("nodeA"),
++        MakeMemory("nodeA", "rdma", ReplicaStatus::PROCESSING),
++        MakeMemory("nodeB", "rdma"),
++    };
++    EXPECT_EQ(SelectBestReplica(replicas, local), &replicas[0]);
++    EXPECT_EQ(SelectBestReplica(replicas, local, {},
++                                ReplicaReadScope::kMemoryOnly),
++              &replicas[2]);
++}
++
++TEST_F(ReplicaSelectionTest, GuardedMemoryReadRejectsDiskAndIncompleteMemory) {
++    const std::unordered_set<std::string> local = {"nodeA"};
++    const std::vector<Replica::Descriptor> replicas = {
++        MakeLocalDisk("nodeA"), MakeDfs("object"), MakeDisk("object"),
++        MakeMemory("nodeA", "rdma", ReplicaStatus::PROCESSING),
++    };
++    EXPECT_EQ(SelectBestReplica(replicas, local), &replicas[0]);
++    EXPECT_EQ(SelectBestReplica(replicas, local, {},
++                                ReplicaReadScope::kMemoryOnly),
++              nullptr);
++}
++
++TEST_F(ReplicaSelectionTest, FileFallbackSkipsUnownedLocalDisk) {
++    auto incomplete = MakeLocalDisk("self");
++    incomplete.status = ReplicaStatus::PROCESSING;
++    const std::vector<Replica::Descriptor> replicas = {
++        MakeDisk("file"),      MakeDfs("dfs"),  incomplete,
++        MakeLocalDisk("peer"), MakeNoF("self"),
++    };
++    const auto eligible = [](const Replica::Descriptor& r) {
++        return !r.is_local_disk_replica() ||
++               r.get_local_disk_descriptor().transport_endpoint == "self";
++    };
++    EXPECT_EQ(SelectBestReplica(replicas, {}), &replicas[4]);
++    EXPECT_EQ(SelectBestFileReplica(replicas, eligible), &replicas[1]);
++    EXPECT_EQ(SelectBestFileReplica(
++                  replicas, [](const auto& r) { return r.is_disk_replica(); }),
++              &replicas[0]);
++}
++
++TEST_F(ReplicaSelectionTest, FileFallbackPrefersOwnedCopyAndRejectsRemoteOnly) {
++    const auto eligible = [](const Replica::Descriptor& r) {
++        return !r.is_local_disk_replica() ||
++               r.get_local_disk_descriptor().transport_endpoint == "self";
++    };
++    const std::vector<Replica::Descriptor> replicas = {
++        MakeLocalDisk("self"),
++        MakeDfs("dfs"),
++        MakeLocalDisk("peer"),
++    };
++    EXPECT_EQ(SelectBestFileReplica(replicas, eligible), &replicas[0]);
++    EXPECT_EQ(SelectBestFileReplica({replicas[2]}, eligible), nullptr);
++}
++
+ TEST_F(ReplicaSelectionTest, ScoringOffKeepsFirstRemoteMemory) {
+     // No scorer injected and env not set -> must return the FIRST remote
+     // MEMORY.
+diff --git a/mooncake-store/tests/transfer_task_test.cpp b/mooncake-store/tests/transfer_task_test.cpp
+index d3f1f5194fd6cfeb9e54f935ef9b2a19b6f86ed1..057623460551c8b8a8fa74635ead686afcea6465 100644
+--- a/mooncake-store/tests/transfer_task_test.cpp
++++ b/mooncake-store/tests/transfer_task_test.cpp
+@@ -5,6 +5,8 @@
+ #include <gtest/gtest.h>
+ 
+ #include <algorithm>
++#include <array>
++#include <future>
+ #include <chrono>
+ #include <cstdlib>
+ #include <limits>
+@@ -17,13 +19,55 @@
+ #include <vector>
+ 
+ #include "types.h"
++#include "transfer_engine_impl.h"
+ #include "pinned_buffer_pool.h"
++#include "../src/classic_rdma_drain.h"
+ #if defined(USE_CUDA) || defined(MOONCAKE_TEST_CUDA_H2D)
+ #include <cuda_runtime_api.h>
+ #endif
+ 
+ namespace mooncake {
+ 
++TEST(StoreClassicRdmaDrainTest, WaitsForAllPublishedSlicesAndCompletionPin) {
++    using store_detail::ClassicDrainState;
++    using store_detail::CheckClassicRdmaDrain;
++    Transport::BatchDesc batch{};
++    batch.store_rdma_single_submit = true;
++    batch.task_list.resize(2);
++    auto& pending = batch.task_list[0];
++    auto& failed = batch.task_list[1];
++    pending.slice_count = 2;
++    failed.slice_count = 1;
++    failed.completion_state = Transport::Slice::kCompletionSealBit | 1;
++    pending.completion_state = Transport::Slice::kCompletionSealBit | 1;
++    // A status or timeout flag is not proof that earlier-posted WRs retired.
++    pending.is_finished = true;
++    EXPECT_EQ(CheckClassicRdmaDrain(batch), ClassicDrainState::kPending);
++    EXPECT_EQ(store_detail::WaitForClassicRdmaDrain(
++                  batch, std::chrono::steady_clock::now()),
++              ClassicDrainState::kPending);
++    batch.active_completion_callbacks.store(1, std::memory_order_release);
++    __atomic_store_n(&pending.completion_state,
++                     Transport::Slice::kCompletionSealBit | 2, __ATOMIC_RELEASE);
++    EXPECT_EQ(CheckClassicRdmaDrain(batch), ClassicDrainState::kPending);
++    batch.active_completion_callbacks.store(0, std::memory_order_release);
++    EXPECT_EQ(CheckClassicRdmaDrain(batch), ClassicDrainState::kDrained);
++}
++
++TEST(StoreClassicRdmaDrainTest, PreSubmitMissAndUnsupportedBatchDiffer) {
++    using store_detail::ClassicDrainState;
++    using store_detail::CheckClassicRdmaDrain;
++    Transport::BatchDesc batch{};
++    EXPECT_EQ(CheckClassicRdmaDrain(batch), ClassicDrainState::kDrained);
++    auto& task = batch.task_list.emplace_back();
++    EXPECT_EQ(CheckClassicRdmaDrain(batch), ClassicDrainState::kUnsupported);
++    batch.store_rdma_single_submit = true;
++    task.completion_state = 0;  // no proof submit finished publishing
++    EXPECT_EQ(CheckClassicRdmaDrain(batch), ClassicDrainState::kPending);
++    task.completion_state = Transport::Slice::kCompletionSealBit;
++    EXPECT_EQ(CheckClassicRdmaDrain(batch), ClassicDrainState::kDrained);
++}
++
+ // Test fixture for TransferTask tests
+ // TODO: Currently, this test does not cover TransferSubmitter and
+ // TransferEngine integration. Will add more tests in the future.
+@@ -678,6 +722,168 @@ TEST_F(TransferTaskTest, BatchWriteHonorsLocalMemcpySetting) {
+     EXPECT_EQ(engine.freeEngine(), 0);
+ }
+ 
++// This test binary supplies a transport peer so the real Store submitter,
++// MultiTransport and completion callbacks can run without hardware.
++class TransferEngineImplTestPeer {
++   public:
++    static void InstallRdmaFixture(TransferEngine& engine,
++                                   std::shared_ptr<Transport> transport) {
++        auto& impl = *engine.impl_;
++        impl.multi_transports_->transport_map_["rdma"] = std::move(transport);
++        auto desc = std::make_shared<TransferMetadata::SegmentDesc>();
++        desc->name = "guarded-remote";
++        desc->protocol = "rdma";
++        impl.getMetadata()->addLocalSegment(12, "guarded-remote", std::move(desc));
++    }
++};
++
++namespace {
++class GuardedRdmaFixture : public Transport {
++   public:
++    enum class Mode { kPartialSubmit, kStatusFailure, kMixedCompletion };
++    explicit GuardedRdmaFixture(Mode mode) : mode_(mode) {}
++
++    Status submitTransferTask(const std::vector<TransferTask*>& tasks) override {
++        for (auto* task : tasks) {
++            auto* slice = new Slice{};
++            slice->task = task;
++            slice->length = task->request->length;
++            task->slice_list.push_back(slice);
++            __atomic_add_fetch(&task->slice_count, 1, __ATOMIC_ACQ_REL);
++            if (task == tasks.front()) {
++                pending_ = slice;
++            } else {
++                slice->markFailed();
++            }
++        }
++        posted.set_value();
++        return mode_ == Mode::kPartialSubmit
++                   ? Status::InvalidArgument("rejected after queued prefix")
++                   : Status::OK();
++    }
++
++    Status getTransferStatus(BatchID id, size_t task_id,
++                             TransferStatus& status) override {
++        if (mode_ == Mode::kStatusFailure) {
++            if (!status_failed_.exchange(true)) checked.set_value();
++            return Status::Context("injected status failure");
++        }
++        auto& task = toBatchDesc(id).task_list[task_id];
++        status.s = __atomic_load_n(&task.completion_state, __ATOMIC_ACQUIRE) ==
++                           (Slice::kCompletionSealBit | 1)
++                       ? (__atomic_load_n(&task.failed_slice_count, __ATOMIC_ACQUIRE)
++                              ? TransferStatusEnum::FAILED
++                              : TransferStatusEnum::COMPLETED)
++                       : TransferStatusEnum::WAITING;
++        return Status::OK();
++    }
++
++    void FinishWithPin(std::promise<void>* release_pin = nullptr) {
++        auto* s = pending_;
++        auto& batch = toBatchDesc(s->task.load()->batch_id);
++        if (release_pin) {
++            batch.active_completion_callbacks.fetch_add(1);
++        }
++        s->markSuccess();
++        if (release_pin) {
++            with_pin.set_value();
++            release_pin->get_future().wait();
++            batch.active_completion_callbacks.fetch_sub(1, std::memory_order_release);
++        }
++    }
++
++    std::promise<void> posted, checked, with_pin;
++
++   private:
++    bool supportsBatchCompletionCounter() const override { return true; }
++    const char* getName() const override { return "rdma"; }
++    Status submitTransfer(BatchID, const std::vector<TransferRequest>&) override {
++        return Status::InvalidArgument("expected task submission");
++    }
++    int registerLocalMemory(void*, size_t, const std::string&, bool, bool) override {
++        return 0;
++    }
++    int unregisterLocalMemory(void*, bool) override { return 0; }
++    int registerLocalMemoryBatch(const std::vector<BufferEntry>&,
++                                 const std::string&) override { return 0; }
++    int unregisterLocalMemoryBatch(const std::vector<void*>&) override { return 0; }
++    const Mode mode_;
++    Slice* pending_ = nullptr;
++    std::atomic<bool> status_failed_{false};
++};
++
++void RunGuardedStoreRead(GuardedRdmaFixture::Mode mode, bool complete) {
++    using namespace std::chrono_literals;
++    ScopedEnvVar guard("MC_STORE_CLASSIC_RDMA_DRAIN", "1");
++    ScopedEnvVar no_memcpy("MC_STORE_MEMCPY", "0");
++    ScopedEnvVar no_tent("MC_USE_TENT", "0");
++    TransferEngine engine(false);
++    ASSERT_EQ(engine.init("P2PHANDSHAKE", "127.0.0.1:0", "", 0, "tcp"), 0);
++    auto transport = std::make_shared<GuardedRdmaFixture>(mode);
++    TransferEngineImplTestPeer::InstallRdmaFixture(engine, transport);
++    std::shared_ptr<StorageBackend> backend;
++    TransferSubmitter submitter(engine, backend, engine.getLocalIpAndPort());
++    MemoryDescriptor mem;
++    mem.buffer_descriptor.buffer_address_ = 64;
++    mem.buffer_descriptor.size_ = 2;
++    mem.buffer_descriptor.transport_endpoint_ = "guarded-remote";
++    mem.buffer_descriptor.protocol_ = "rdma";
++    Replica::Descriptor replica;
++    replica.descriptor_variant = mem;
++    replica.status = ReplicaStatus::COMPLETE;
++    std::array<char, 2> buf{};
++    std::vector<Slice> slices{{buf.data(), 1}, {buf.data() + 1, 1}};
++    auto result = std::async(std::launch::async, [&] {
++        auto get = submitter.submit(replica, slices, TransferRequest::READ);
++        return get ? get->get() : ErrorCode::TRANSFER_FAIL;
++    });
++    ASSERT_EQ(transport->posted.get_future().wait_for(1s), std::future_status::ready);
++    if (mode == GuardedRdmaFixture::Mode::kStatusFailure) {
++        ASSERT_EQ(transport->checked.get_future().wait_for(1s), std::future_status::ready);
++    }
++    EXPECT_EQ(result.wait_for(20ms), std::future_status::timeout);
++    if (!complete) {
++        // This must exit the child, not return a reusable-buffer error.
++        (void)result.get();
++        return;
++    }
++    std::promise<void> release_pin;
++    auto cq = std::async(std::launch::async, [&] {
++        transport->FinishWithPin(&release_pin);
++    });
++    transport->with_pin.get_future().wait();
++    auto held = result.wait_for(20ms);
++    release_pin.set_value();
++    cq.get();
++    EXPECT_EQ(held, std::future_status::timeout);
++    EXPECT_EQ(result.get(), ErrorCode::TRANSFER_FAIL);
++}
++}  // namespace
++
++TEST(StoreClassicRdmaDrainTest, PartialSubmitWaitsForPhysicalCompletion) {
++    RunGuardedStoreRead(GuardedRdmaFixture::Mode::kPartialSubmit, true);
++}
++TEST(StoreClassicRdmaDrainTest, StatusErrorWaitsForPhysicalCompletion) {
++    RunGuardedStoreRead(GuardedRdmaFixture::Mode::kStatusFailure, true);
++}
++TEST(StoreClassicRdmaDrainTest, FailedSliceCannotBeHiddenByLastSuccessfulCq) {
++    RunGuardedStoreRead(GuardedRdmaFixture::Mode::kMixedCompletion, true);
++}
++TEST(StoreClassicRdmaDrainTest, UndrainableSubmittedPrefixFailsStop) {
++    ASSERT_EXIT((RunGuardedStoreRead(GuardedRdmaFixture::Mode::kStatusFailure, false)),
++                ::testing::ExitedWithCode(EXIT_FAILURE),
++                "unproven classic RDMA batch retirement");
++}
++TEST(StoreClassicRdmaDrainTest, RejectsAsyncMemcpyBeforeAnySubmission) {
++    ScopedEnvVar guard("MC_STORE_CLASSIC_RDMA_DRAIN", "1");
++    ScopedEnvVar memcpy_on("MC_STORE_MEMCPY", "1");
++    TransferEngine engine(false);
++    ASSERT_EQ(engine.init("P2PHANDSHAKE", "127.0.0.1:0", "", 0, "tcp"), 0);
++    std::shared_ptr<StorageBackend> backend;
++    EXPECT_THROW(TransferSubmitter(engine, backend, engine.getLocalIpAndPort()),
++                 std::invalid_argument);
++}
++
+ TEST_F(TransferTaskTest, RemoteTransferWaitCompletesCorrectly) {
+     ScopedEnvVar memcpy_disabled("MC_STORE_MEMCPY", "0");
+     ScopedEnvVar tent_config("MC_TENT_CONF", nullptr);
+diff --git a/mooncake-transfer-engine/include/multi_transport.h b/mooncake-transfer-engine/include/multi_transport.h
+index 6ba39d1b1499ad469de5ed0a382a0e655b62c3c8..8945f47ef20748ffecd01d57969d6e194672f57b 100644
+--- a/mooncake-transfer-engine/include/multi_transport.h
++++ b/mooncake-transfer-engine/include/multi_transport.h
+@@ -73,6 +73,9 @@ class MultiTransport {
+     Status submitTransfer(BatchID batch_id,
+                           const std::vector<TransferRequest> &entries);
+ 
++    Status submitClassicRdmaTransfer(BatchID batch_id,
++                                    std::vector<TransferRequest> entries);
++
+     Status submitScatter(const std::vector<TransferRequest> &entries,
+                          ScatterSubmission &submission);
+ 
+@@ -136,10 +139,12 @@ class MultiTransport {
+ 
+     Status submitTransfer(BatchID batch_id,
+                           const std::vector<TransferRequest> &entries,
+-                          std::vector<size_t> *task_sizes);
++                          std::vector<size_t> *task_sizes,
++                          bool require_classic_rdma = false);
+ 
+     Status selectTransports(const std::vector<TransferRequest> &entries,
+-                            std::vector<Transport *> &transports);
++                            std::vector<Transport *> &transports,
++                            bool require_classic_rdma = false);
+ 
+     // Stamp a task's submission time and direction for the metrics, before it
+     // is posted to its transport.
+diff --git a/mooncake-transfer-engine/include/transfer_engine.h b/mooncake-transfer-engine/include/transfer_engine.h
+index 04da972e7c863bc2dba5045d3197b470730c3402..27b6c15d7dbe2310dfb680eacd08ae976daa88b4 100644
+--- a/mooncake-transfer-engine/include/transfer_engine.h
++++ b/mooncake-transfer-engine/include/transfer_engine.h
+@@ -210,6 +210,11 @@ class TransferEngine {
+     Status submitTransfer(BatchID batch_id,
+                           const std::vector<TransferRequest>& entries);
+ 
++    // Classic RDMA, single submit. Batch owns the moved entry vector, including
++    // while freeBatchID has deferred cleanup. Reject other routes before posting.
++    Status submitClassicRdmaTransfer(BatchID batch_id,
++                                    std::vector<TransferRequest> entries);
++
+     using SubBatchRequestBuilder =
+         std::function<std::vector<TransferRequest>(size_t begin, size_t end)>;
+ 
+diff --git a/mooncake-transfer-engine/include/transfer_engine_impl.h b/mooncake-transfer-engine/include/transfer_engine_impl.h
+index f09d6a7dc0385e140ba7f840cbe6891f9b0fb42b..53777af1ef592ad1e060f7d03fe0b96a4605bd2b 100644
+--- a/mooncake-transfer-engine/include/transfer_engine_impl.h
++++ b/mooncake-transfer-engine/include/transfer_engine_impl.h
+@@ -147,6 +147,12 @@ class TransferEngineImpl {
+         return multi_transports_->submitTransfer(batch_id, entries);
+     }
+ 
++    Status submitClassicRdmaTransfer(BatchID batch_id,
++                                    std::vector<TransferRequest> entries) {
++        return multi_transports_->submitClassicRdmaTransfer(batch_id,
++                                                           std::move(entries));
++    }
++
+     Status submitScatter(const std::vector<TransferRequest>& entries,
+                          MultiTransport::ScatterSubmission& submission) {
+         return multi_transports_->submitScatter(entries, submission);
+diff --git a/mooncake-transfer-engine/include/transport/transport.h b/mooncake-transfer-engine/include/transport/transport.h
+index 51309a06e7527f5d6ee7d795425efb63e4da5f22..996c6480c67ab8c1b80e39afa0508008114b10cb 100644
+--- a/mooncake-transfer-engine/include/transport/transport.h
++++ b/mooncake-transfer-engine/include/transport/transport.h
+@@ -329,19 +329,16 @@ class Transport {
+             status = Slice::FAILED;
+             TransferTask *t = task.load(std::memory_order_acquire);
+             __atomic_fetch_add(&t->failed_slice_count, 1, __ATOMIC_ACQ_REL);
+-            // An event batch publishes one snapshot from whichever slice
+-            // drops the latch, and that snapshot only reads has_failure.
+-            // The flag must be visible before completion_state. Legacy
+-            // batches still record it in finishIfComplete, after the count.
+-            const bool event_batch =
+-                t->batch_id && toBatchDesc(t->batch_id).event_enabled;
+-            if (event_batch) {
++            // Both the eventfd snapshot and the legacy EDC waiter can be
++            // awakened by a different slice. Publish failure before advancing
++            // the shared completion word.
++            if (t->batch_id) {
+                 toBatchDesc(t->batch_id)
+                     .has_failure.store(true, std::memory_order_release);
+             }
+             const uint64_t state =
+                 __atomic_add_fetch(&t->completion_state, 1, __ATOMIC_ACQ_REL);
+-            finishIfComplete(t, state, /*record_failure=*/!event_batch);
++            finishIfComplete(t, state);
+         }
+ 
+         static void unsealTaskSubmission(TransferTask *task) {
+@@ -379,17 +376,12 @@ class Transport {
+ #endif
+         }
+ 
+-        static inline void finishIfComplete(TransferTask *task, uint64_t state,
+-                                            bool record_failure = false) {
++        static inline void finishIfComplete(TransferTask *task, uint64_t state) {
+             // Handshake / dummy slices are not attached to a BatchDesc.
+             if (!task->batch_id) return;
+             // Callers hold a pin on this BatchDesc across the publish and
+             // this callback; see CompletionCallbackPin.
+             auto &batch_desc = toBatchDesc(task->batch_id);
+-            if (record_failure) {
+-                batch_desc.has_failure.store(true, std::memory_order_relaxed);
+-            }
+-
+             const uint64_t done = state & kCompletionDoneMask;
+             const uint64_t slice_count =
+                 __atomic_load_n(&task->slice_count, __ATOMIC_ACQUIRE);
+@@ -643,6 +635,10 @@ class Transport {
+     struct BatchDesc {
+         BatchID id;
+         size_t batch_size;
++        // Only single-submit, borrowed-buffer Store batches move descriptors
++        // here. Keep storage alive through deferred cleanup as well.
++        std::vector<TransferRequest> owned_store_requests;
++        bool store_rdma_single_submit = false;
+         std::vector<TransferTask> task_list;
+         void *context;  // for transport implementers.
+         int64_t start_timestamp;
+diff --git a/mooncake-transfer-engine/src/multi_transport.cpp b/mooncake-transfer-engine/src/multi_transport.cpp
+index 560058f94c0b1f563aae2bfb0fa63db784ddb3e8..7c007bc4965cf4b8730db9096fa856f42fc3b798 100644
+--- a/mooncake-transfer-engine/src/multi_transport.cpp
++++ b/mooncake-transfer-engine/src/multi_transport.cpp
+@@ -19,6 +19,7 @@
+ #include <cstdlib>
+ #include <sstream>
+ #include <string>
++#include <string_view>
+ #include <thread>
+ #ifdef __linux__
+ #include <sys/eventfd.h>
+@@ -341,7 +342,7 @@ Status MultiTransport::enableBatchCompletionNotification(BatchID batch_id) {
+             "timeouts are enforced only by foreground status polling");
+     }
+     auto& batch_desc = *((BatchDesc*)(batch_id));
+-    if (!batch_desc.task_list.empty()) {
++    if (!batch_desc.task_list.empty() || batch_desc.store_rdma_single_submit) {
+         return Status::InvalidArgument(
+             "enableBatchCompletionNotification must be called before "
+             "submitTransfer");
+@@ -603,13 +604,31 @@ Status MultiTransport::submitTransfer(
+     return submitTransfer(batch_id, entries, nullptr);
+ }
+ 
++Status MultiTransport::submitClassicRdmaTransfer(
++    BatchID batch_id, std::vector<TransferRequest> entries) {
++    if (!Transport::isValidBatchID(batch_id)) {
++        return Status::InvalidArgument("Invalid batch ID");
++    }
++    auto& batch = Transport::toBatchDesc(batch_id);
++    if (!batch.task_list.empty() || batch.store_rdma_single_submit ||
++        batch.event_enabled) {
++        return Status::InvalidArgument("Store RDMA batch requires a fresh ID");
++    }
++    batch.store_rdma_single_submit = true;
++    batch.owned_store_requests = std::move(entries);
++    return submitTransfer(batch_id, batch.owned_store_requests, nullptr, true);
++}
++
+ Status MultiTransport::submitTransfer(
+     BatchID batch_id, const std::vector<TransferRequest>& entries,
+-    std::vector<size_t>* task_sizes) {
++    std::vector<size_t>* task_sizes, bool require_classic_rdma) {
+     if (!Transport::isValidBatchID(batch_id)) {
+         return Status::InvalidArgument("Invalid batch ID");
+     }
+     auto& batch_desc = *((BatchDesc*)(batch_id));
++    if (batch_desc.store_rdma_single_submit != require_classic_rdma) {
++        return Status::InvalidArgument("Store RDMA batch cannot be resubmitted");
++    }
+     if (!task_sizes &&
+         batch_desc.task_list.size() + entries.size() > batch_desc.batch_size) {
+         return Status::TooManyRequests(
+@@ -630,7 +649,8 @@ Status MultiTransport::submitTransfer(
+     }
+ 
+     std::vector<Transport*> transports;
+-    auto select_status = selectTransports(entries, transports);
++    auto select_status =
++        selectTransports(entries, transports, require_classic_rdma);
+     if (!select_status.ok()) return select_status;
+ 
+     if (entries.empty()) return Status::OK();
+@@ -743,6 +763,9 @@ Status MultiTransport::mp_submitTransfer(
+         return Status::InvalidArgument("Invalid batch ID");
+     }
+     auto& batch_desc = *((BatchDesc*)(batch_id));
++    if (batch_desc.store_rdma_single_submit) {
++        return Status::InvalidArgument("Store RDMA batch cannot be resubmitted");
++    }
+     if (batch_desc.task_list.size() + entries.size() > batch_desc.batch_size) {
+         return Status::TooManyRequests(
+             "Exceed the limitation of batch capacity");
+@@ -1273,7 +1296,7 @@ Transport* MultiTransport::installTransport(const std::string& proto,
+ 
+ Status MultiTransport::selectTransports(
+     const std::vector<TransferRequest>& entries,
+-    std::vector<Transport*>& transports) {
++    std::vector<Transport*>& transports, bool require_classic_rdma) {
+     transports.clear();
+     transports.reserve(entries.size());
+     Transport* reused_transport = nullptr;
+@@ -1295,6 +1318,11 @@ Status MultiTransport::selectTransports(
+             auto status = selectTransport(request, transport, &reuse_allowed);
+             if (!status.ok()) return status;
+             assert(transport);
++            if (require_classic_rdma &&
++                (std::string_view(transport->getName()) != "rdma" ||
++                 !transport->supportsBatchCompletionCounter())) {
++                return Status::NotImplemented("Store drain requires classic RDMA");
++            }
+             reused_transport = transport;
+             reused_target = request.target_id;
+         }
+diff --git a/mooncake-transfer-engine/src/transfer_engine.cpp b/mooncake-transfer-engine/src/transfer_engine.cpp
+index 36e958c47a9f55aa6c2a6cd38174bc19105e96f7..ecdc271cca74bf6d79e3b62f3e4594ff1a3c0e59 100644
+--- a/mooncake-transfer-engine/src/transfer_engine.cpp
++++ b/mooncake-transfer-engine/src/transfer_engine.cpp
+@@ -240,6 +240,13 @@ Status TransferEngine::submitTransfer(
+     return impl_->submitTransfer(batch_id, entries);
+ }
+ 
++Status TransferEngine::submitClassicRdmaTransfer(
++    BatchID batch_id, std::vector<TransferRequest> entries) {
++    if (hasProducerEvent(entries))
++        return Status::NotImplemented("producer_event requires TENT");
++    return impl_->submitClassicRdmaTransfer(batch_id, std::move(entries));
++}
++
+ Status TransferEngine::submitScatterTransfer(
+     BatchID batch_id, const std::vector<TransferRequest>& entries) {
+     if (hasProducerEvent(entries))
+@@ -1041,6 +1048,13 @@ Status TransferEngine::submitTransfer(
+     }
+ }
+ 
++Status TransferEngine::submitClassicRdmaTransfer(
++    BatchID batch_id, std::vector<TransferRequest> entries) {
++    if (use_tent_ || hasProducerEvent(entries))
++        return Status::NotImplemented("Store drain requires classic RDMA");
++    return impl_->submitClassicRdmaTransfer(batch_id, std::move(entries));
++}
++
+ Status TransferEngine::submitTransferWithNotify(
+     BatchID batch_id, const std::vector<TransferRequest>& entries,
+     TransferMetadata::NotifyDesc notify_msg) {

@@ -4206,23 +4206,29 @@ class Scheduler(SchedulerInterface):
         return affected_req_ids, total_affected_tokens, blocks_to_evict
 
     def _handle_failed_recving(self, failed_req_ids: set[str]) -> set[str]:
-        """Fail closed for layouts whose block IDs are not globally unique."""
-        affected_req_ids: set[str] = set()
+        """Recompute replaceable Store reads without retrying PD handoffs."""
+        failed_ids: set[str] = set()
         for req_id in failed_req_ids:
             request = self.requests.get(req_id)
             if (
                 request is not None
                 and request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
             ):
-                affected_req_ids.add(req_id)
                 if self.ready_wait_probe is not None:
                     self.ready_wait_probe.discard(req_id, "failed_recv")
                 self._forget_hot_tail(request)
-                if self.recompute_kv_load_failures:
+                if self.recompute_kv_load_failures or (
+                    self.connector is not None
+                    and self.connector.can_recompute_failed_load(req_id)
+                ):
+                    # Do not cache any unverified external pages. The retry
+                    # can reacquire the locally verified prefix after drain.
                     request.num_computed_tokens = 0
                     self._refresh_queued_workload(request)
                     self.failed_recving_kv_req_ids.add(req_id)
-        return set() if self.recompute_kv_load_failures else affected_req_ids
+                else:
+                    failed_ids.add(req_id)
+        return failed_ids
 
     def _handle_invalid_blocks(
         self, invalid_block_ids: set[int], num_scheduled_tokens: dict[str, int]

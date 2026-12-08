@@ -86,6 +86,14 @@ CopyBlocksOp = Callable[
 logger = init_logger(__name__)
 
 
+class KVConnectorUnsafeInitializationError(RuntimeError):
+    """Initialization failed and a child could not prove native teardown."""
+
+    def __init__(self, resource: object) -> None:
+        super().__init__("KV connector cleanup was not confirmed; recycle the worker")
+        self.resource = resource
+
+
 @dataclass(slots=True)
 class KVConnectorTransferResults:
     """Asynchronous transfer completions from one worker snapshot.
@@ -695,6 +703,10 @@ class KVConnectorBase_V1(ABC):
         """
         params = request.kv_transfer_params
         return bool(params and params.get("do_remote_prefill"))
+
+    def can_recompute_failed_load(self, req_id: str) -> bool:
+        """Whether this admitted async load is a replaceable cache read."""
+        return False
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
         """Update KVConnector state from worker-side connectors output.

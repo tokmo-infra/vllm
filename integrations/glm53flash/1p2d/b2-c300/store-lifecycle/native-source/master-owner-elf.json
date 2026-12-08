@@ -1,0 +1,5 @@
+{
+  "bin/mooncake_client": "1aacad086eb5736b6918dc73754128a7a8585fdc567747ac118b3feedc6d33b0",
+  "bin/mooncake_master": "f106d32731bf26f5d4984c00b6780e5359e9514292b635429e3fb063c36d1aee",
+  "lib/libasio.so": "53d20c5c3fe9d149f6e66f137dab5474c1a4f1956bcde0bce0641bc9870d74e0"
+}

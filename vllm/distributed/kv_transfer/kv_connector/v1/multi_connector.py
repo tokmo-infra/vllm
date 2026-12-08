@@ -19,6 +19,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
     KVConnectorRole,
     KVConnectorTransferResults,
+    KVConnectorUnsafeInitializationError,
     KVConnectorWorkerMetadata,
     SupportsHMA,
 )
@@ -148,6 +149,10 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     - Save to all connectors.
     """
 
+    # Keep the transport owner and failed borrower alive until this worker
+    # process exits. Retrying initialization would reuse the same registry.
+    _unsafe_initialization: tuple["MultiConnector", object] | None = None
+
     @classmethod
     def requires_piecewise_for_cudagraph(cls, extra_config: dict[str, Any]) -> bool:
         """MultiConnector requires PIECEWISE CUDA graph mode if any of its
@@ -190,12 +195,8 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
 
         self._connectors: list[KVConnectorBase_V1] = []
         self._ktc_kv_transfer_config = []
-        for connector_cls, temp_config in self._get_connector_classes_and_configs(
-            vllm_config
-        ):
-            self._connectors.append(connector_cls(temp_config, role, kv_cache_config))
-            self._ktc_kv_transfer_config.append(temp_config.kv_transfer_config)
-
+        if MultiConnector._unsafe_initialization is not None:
+            raise RuntimeError("Unsafe KV connector initialization; recycle the worker")
         assert vllm_config.kv_transfer_config is not None
         self._all_support_hma = MultiConnector.all_children_support_hma(
             vllm_config.kv_transfer_config
@@ -204,6 +205,28 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
             or self._all_support_hma
         ), "HMA should not be enabled unless all sub-connectors support it"
+
+        try:
+            for connector_cls, temp_config in self._get_connector_classes_and_configs(
+                vllm_config
+            ):
+                self._connectors.append(connector_cls(temp_config, role, kv_cache_config))
+                self._ktc_kv_transfer_config.append(temp_config.kv_transfer_config)
+        except KVConnectorUnsafeInitializationError as exc:
+            MultiConnector._unsafe_initialization = (self, exc.resource)
+            raise
+        except Exception:
+            # Borrowing children are constructed after their transport owner.
+            # If a borrower cannot drain, do not destroy the owner's buffers.
+            try:
+                self.shutdown()
+            except Exception as cleanup:
+                # A borrower already recorded in _connectors can fail to
+                # close, too. Retain the wrapper on that startup path.
+                MultiConnector._unsafe_initialization = (self, None)
+                logger.exception("MultiConnector initialization cleanup failed")
+                raise KVConnectorUnsafeInitializationError(self) from cleanup
+            raise
 
         # A mapping from request id to the index of the connector chosen to
         # load the request from (if any).
@@ -367,8 +390,24 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         super().clear_connector_metadata()
 
     def shutdown(self):
+        unsafe = MultiConnector._unsafe_initialization
+        if unsafe is not None and unsafe[0] is self:
+            raise RuntimeError("Unsafe KV connector initialization; recycle the worker")
+        # Drain a borrowing Store before its transport owner.
+        borrowers = {
+            i
+            for i, cfg in enumerate(self._ktc_kv_transfer_config)
+            if cfg.kv_connector == "MooncakeStoreConnector"
+            and cfg.kv_connector_extra_config.get("reuse_pd_transfer_engine") is True
+        }
+        for i in sorted(borrowers):
+            self._connectors[i].shutdown()
+
         exception: Exception | None = None
-        for c in self._connectors:
+        for i in range(len(self._connectors) - 1, -1, -1):
+            if i in borrowers:
+                continue
+            c = self._connectors[i]
             try:
                 c.shutdown()
             except Exception as e:
@@ -585,6 +624,12 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             metadata.extra_async_saves = self._extra_async_saves
             self._extra_async_saves = {}
         return metadata
+
+    def can_recompute_failed_load(self, req_id: str) -> bool:
+        chosen = self._requests_to_connector.get(req_id)
+        return chosen is not None and self._connectors[chosen].can_recompute_failed_load(
+            req_id
+        )
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
         multi_connector_worker_meta: MultiKVConnectorWorkerMetadata | None = None
