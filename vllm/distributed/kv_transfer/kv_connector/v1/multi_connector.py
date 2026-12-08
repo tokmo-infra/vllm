@@ -10,6 +10,7 @@ import torch
 
 from vllm.config import VllmConfig
 from vllm.config.kv_transfer import KVCacheAccess, KVTransferConfig
+from vllm.distributed.kv_events import KVCacheEvent, KVConnectorKVEvents
 from vllm.distributed.kv_transfer.kv_connector.base import KVConnectorBaseType
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -35,7 +36,6 @@ from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
 
 if TYPE_CHECKING:
-    from vllm.distributed.kv_events import KVCacheEvent
     from vllm.forward_context import ForwardContext
     from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
@@ -45,6 +45,55 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 _K = TypeVar("_K")
+
+
+class ConnectorKVCacheEvents(KVCacheEvent):
+    """Preserve a child's event type and quorum across worker aggregation."""
+
+    connector_index: int
+    events: KVConnectorKVEvents
+
+
+class MultiConnectorKVEvents(KVConnectorKVEvents):
+    def __init__(self, events: dict[int, KVConnectorKVEvents]) -> None:
+        self.events = events
+        self._num_workers = 1
+
+    def add_events(self, events: list[KVCacheEvent]) -> None:
+        for event in events:
+            if not isinstance(event, ConnectorKVCacheEvents):
+                raise TypeError("Expected events grouped by connector index")
+            index, incoming = event.connector_index, event.events
+            current = self.events.get(index)
+            if current is None:
+                self.events[index] = incoming
+            else:
+                if type(current) is not type(incoming):
+                    raise TypeError("Connector event types differ across workers")
+                current.merge(incoming)
+                current.increment_workers(incoming.get_number_of_workers())
+
+    def get_all_events(self) -> list[KVCacheEvent]:
+        # Include empty child containers: they still contribute to the quorum.
+        return [ConnectorKVCacheEvents(i, events) for i, events in self.events.items()]
+
+    def increment_workers(self, count: int = 1) -> None:
+        if count <= 0:
+            raise ValueError("count must be positive")
+        # Child participation is counted by add_events, including sparse children.
+        self._num_workers += count
+
+    def get_number_of_workers(self) -> int:
+        return self._num_workers
+
+    def aggregate(self) -> "MultiConnectorKVEvents":
+        self.events = {i: events.aggregate() for i, events in self.events.items()}
+        self._num_workers = 1
+        return self
+
+    def clear_events(self) -> None:
+        self.events.clear()
+        self._num_workers = 1
 
 
 @dataclass
@@ -508,11 +557,13 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             return None
         return MultiKVConnectorWorkerMetadata(metadata=tuple(metadata_list))
 
-    # TODO: Add a generic implementation of 'get_kv_connector_kv_cache_events'
-    # method for the MultiConnector. It should be able to get events from
-    # multiple connectors, handling the case where only a subset of the
-    # requested connectors implements the 'get_kv_connector_kv_cache_events'
-    # WIP: https://github.com/vllm-project/vllm/pull/31811
+    def get_kv_connector_kv_cache_events(self) -> MultiConnectorKVEvents | None:
+        events = {}
+        for i, connector in enumerate(self._connectors):
+            child_events = connector.get_kv_connector_kv_cache_events()
+            if child_events is not None:
+                events[i] = child_events
+        return MultiConnectorKVEvents(events) if events else None
 
     # ==============================
     # Scheduler-side methods
@@ -588,6 +639,8 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
         multi_connector_worker_meta: MultiKVConnectorWorkerMetadata | None = None
+        multi_events = connector_output.kv_cache_events
+        assert multi_events is None or isinstance(multi_events, MultiConnectorKVEvents)
         if connector_output.kv_connector_worker_meta is not None:
             assert isinstance(
                 connector_output.kv_connector_worker_meta,
@@ -597,6 +650,9 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
 
         try:
             for i, c in enumerate(self._connectors):
+                connector_output.kv_cache_events = (
+                    multi_events.events.get(i) if multi_events is not None else None
+                )
                 if multi_connector_worker_meta is not None:
                     # set the connector-specific worker metadata
                     connector_output.kv_connector_worker_meta = (
@@ -606,6 +662,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         finally:
             # restore kv_connector_worker_meta
             connector_output.kv_connector_worker_meta = multi_connector_worker_meta
+            connector_output.kv_cache_events = multi_events
 
     def get_handshake_metadata(self) -> KVConnectorHandshakeMetadata | None:
         """Collect every sub-connector's handshake metadata, so that the
