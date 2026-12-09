@@ -1,5 +1,17 @@
 # Kimi K3.1 API compatibility
 
+## Messages adaptive thinking (2026-12-09)
+
+K31 Messages accepts `thinking: {"type": "adaptive"}` with no fixed thinking
+budget, including `max_tokens: 1`, JSON and SSE. The existing native effort
+levels `low`, `high` and `max` are preserved; the K31 default remains `max`.
+The gateway must forward adaptive thinking instead of rejecting it as an attempt
+to turn reasoning off. The backend already supports this request conversion.
+
+The `display` values `omitted` and `summarized` are accepted. This change fixes
+request acceptance, not display rendering: the existing backend still returns
+reasoning, as documented on `AnthropicThinkingConfigAdaptive`.
+
 ## Stops with disabled thinking (2026-12-09)
 
 When thinking is disabled, the native K31 prompt already ends with the response

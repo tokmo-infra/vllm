@@ -38,11 +38,13 @@ async def client(server):
 
 
 @pytest.mark.asyncio
-async def test_simple_messages(client: anthropic.AsyncAnthropic):
+@pytest.mark.parametrize("thinking", [None, {"type": "adaptive"}])
+async def test_simple_messages(client: anthropic.AsyncAnthropic, thinking):
     resp = await client.messages.create(
         model="claude-3-7-sonnet-latest",
         max_tokens=1024,
         messages=[{"role": "user", "content": "how are you!"}],
+        **({"thinking": thinking} if thinking is not None else {}),
     )
     assert resp.stop_reason == "end_turn"
     assert resp.role == "assistant"

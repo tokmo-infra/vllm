@@ -338,6 +338,32 @@ class K31Controls(unittest.TestCase):
             self.assertEqual(chat.response_format.json_schema.json_schema, schema)
             validate_k31_request(chat, chat.reasoning_effort)
 
+    def test_messages_adaptive_preserves_effort_without_fixed_budget(self):
+        for effort in (None, "low", "high", "max"):
+            for display in (None, "omitted", "summarized"):
+                for max_tokens in (1, 128):
+                    with self.subTest(
+                        effort=effort, display=display, max_tokens=max_tokens
+                    ):
+                        thinking = {"type": "adaptive"}
+                        if display is not None:
+                            thinking["display"] = display
+                        request = AnthropicMessagesRequest(
+                            model="kimi-k3.1-pro",
+                            max_tokens=max_tokens,
+                            messages=[{"role": "user", "content": "Reply OK."}],
+                            thinking=thinking,
+                            output_config={"effort": effort} if effort else None,
+                        )
+                        chat = AnthropicServingMessages.to_chat_completion_request(
+                            request
+                        )
+                        validate_k31_request(chat, chat.reasoning_effort)
+                        self.assertEqual(chat.reasoning_effort, effort)
+                        self.assertIsNone(chat.thinking_token_budget)
+                        self.assertEqual(chat.max_completion_tokens, max_tokens)
+                        self.assertTrue(chat.include_reasoning)
+
     @unittest.skipUnless(
         os.getenv("K31_MODEL_PATH"), "native model tokenizer not provided"
     )
