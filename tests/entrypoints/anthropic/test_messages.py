@@ -269,15 +269,31 @@ async def test_anthropic_server_tool_is_rejected(client: anthropic.AsyncAnthropi
 
 
 @pytest.mark.asyncio
-async def test_min_tokens_delays_stop_sequence(client: anthropic.AsyncAnthropic):
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("stop_sequences", [["\n"], ["UNMATCHED_STOP_SENTINEL", "\n"]])
+async def test_min_tokens_delays_stop_sequence(
+    client: anthropic.AsyncAnthropic, stream, stop_sequences
+):
     kwargs = dict(
         model="claude-3-7-sonnet-latest",
         max_tokens=64,
-        stop_sequences=["\n"],
+        stop_sequences=stop_sequences,
         messages=[{"role": "user", "content": "Write two short lines of poetry."}],
     )
-    baseline = await client.messages.create(**kwargs, extra_body={"temperature": 0.0})
+    if stream:
+        async with client.messages.stream(
+            **kwargs, extra_body={"temperature": 0.0}
+        ) as response_stream:
+            baseline = await response_stream.get_final_message()
+    else:
+        baseline = await client.messages.create(
+            **kwargs, extra_body={"temperature": 0.0}
+        )
     assert baseline.stop_reason == "stop_sequence"
+    assert baseline.stop_sequence == "\n"
+    assert "\n" not in "".join(
+        block.text for block in baseline.content if block.type == "text"
+    )
     assert baseline.usage.output_tokens < 16
 
     resp = await client.messages.create(

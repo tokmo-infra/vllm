@@ -1,5 +1,18 @@
 # Kimi K3.1 API compatibility
 
+## Messages stop reasons (2026-12-09)
+
+K31 Messages reports `stop_reason: "stop_sequence"` and the actual matched
+string in `stop_sequence` when a configured stop sequence ends generation,
+for both JSON responses and the terminal SSE `message_delta`. This follows
+the [Messages stop-reason contract](https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons).
+The previous K31 override incorrectly paired `end_turn` with a matched string.
+
+Natural EOS and integer stop-token IDs retain `end_turn` with a null
+`stop_sequence`; length limits retain `max_tokens`. Complete tool calls retain
+`tool_use`, while a stop sequence cutting an incomplete tool call short reports
+`stop_sequence`. Generation, output truncation and token usage are unchanged.
+
 ## Prompt cache options (2026-12-09)
 
 K31 Chat Completions and Responses accept `prompt_cache_options` with

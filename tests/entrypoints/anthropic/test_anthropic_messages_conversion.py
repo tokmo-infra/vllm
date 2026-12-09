@@ -1094,11 +1094,7 @@ class TestInlineSystemMessageInMessagesArray:
 
 
 def _make_stream_converter():
-    obj = MagicMock(spec=AnthropicServingMessages)
-    obj.message_stream_converter = (
-        AnthropicServingMessages.message_stream_converter.__get__(obj)
-    )
-    return obj
+    return AnthropicServingMessages
 
 
 def _parse_sse_events(raw_events: list[str]) -> list[tuple[str, dict]]:
@@ -1662,11 +1658,7 @@ class TestDetectMergeInlineSystem:
 
 
 def _make_full_converter():
-    obj = MagicMock(spec=AnthropicServingMessages)
-    obj.messages_full_converter = (
-        AnthropicServingMessages.messages_full_converter.__get__(obj)
-    )
-    return obj
+    return AnthropicServingMessages
 
 
 class TestMessagesFullConverter:
@@ -1867,6 +1859,7 @@ class TestCacheSalt:
         handler.create_messages.assert_not_awaited()
 
 
+@pytest.mark.parametrize("kimi_k31", [False, True])
 class TestStopSequenceReason:
     """When generation stops because a configured stop string matched, the
     Anthropic Messages API must report `stop_reason="stop_sequence"` and echo
@@ -1876,7 +1869,7 @@ class TestStopSequenceReason:
     must still map to `end_turn`.
     """
 
-    def test_non_streaming_stop_string_maps_to_stop_sequence(self):
+    def test_non_streaming_stop_string_maps_to_stop_sequence(self, kimi_k31):
         converter = _make_full_converter()
         response = ChatCompletionResponse(
             id="chatcmpl-test",
@@ -1892,12 +1885,12 @@ class TestStopSequenceReason:
             usage=UsageInfo(prompt_tokens=5, total_tokens=8, completion_tokens=3),
         )
 
-        result = converter.messages_full_converter(response)
+        result = converter.messages_full_converter(response, kimi_k31=kimi_k31)
 
         assert result.stop_reason == "stop_sequence"
         assert result.stop_sequence == "</tool>"
 
-    def test_non_streaming_natural_eos_maps_to_end_turn(self):
+    def test_non_streaming_natural_eos_maps_to_end_turn(self, kimi_k31):
         converter = _make_full_converter()
         response = ChatCompletionResponse(
             id="chatcmpl-test",
@@ -1913,12 +1906,12 @@ class TestStopSequenceReason:
             usage=UsageInfo(prompt_tokens=5, total_tokens=8, completion_tokens=3),
         )
 
-        result = converter.messages_full_converter(response)
+        result = converter.messages_full_converter(response, kimi_k31=kimi_k31)
 
         assert result.stop_reason == "end_turn"
         assert result.stop_sequence is None
 
-    def test_non_streaming_stop_token_id_maps_to_end_turn(self):
+    def test_non_streaming_stop_token_id_maps_to_end_turn(self, kimi_k31):
         converter = _make_full_converter()
         response = ChatCompletionResponse(
             id="chatcmpl-test",
@@ -1934,13 +1927,13 @@ class TestStopSequenceReason:
             usage=UsageInfo(prompt_tokens=5, total_tokens=8, completion_tokens=3),
         )
 
-        result = converter.messages_full_converter(response)
+        result = converter.messages_full_converter(response, kimi_k31=kimi_k31)
 
         assert result.stop_reason == "end_turn"
         assert result.stop_sequence is None
 
     @pytest.mark.asyncio
-    async def test_streaming_stop_string_maps_to_stop_sequence(self):
+    async def test_streaming_stop_string_maps_to_stop_sequence(self, kimi_k31):
         async def chunk_input():
             yield _make_stream_chunk(
                 delta=DeltaMessage(content="hi"),
@@ -1954,7 +1947,9 @@ class TestStopSequenceReason:
 
         converter = _make_stream_converter()
         output = []
-        async for event in converter.message_stream_converter(chunk_input()):
+        async for event in converter.message_stream_converter(
+            chunk_input(), kimi_k31=kimi_k31
+        ):
             output.append(event)
 
         events = _parse_sse_events(output)
@@ -1963,7 +1958,9 @@ class TestStopSequenceReason:
         assert msg_deltas[0]["delta"]["stop_sequence"] == "</tool>"
 
     @pytest.mark.asyncio
-    async def test_streaming_no_stop_string_emits_explicit_null_stop_sequence(self):
+    async def test_streaming_no_stop_string_emits_explicit_null_stop_sequence(
+        self, kimi_k31
+    ):
         """exclude_unset=True drops stop_sequence unless it is set explicitly."""
 
         async def chunk_input():
@@ -1977,7 +1974,9 @@ class TestStopSequenceReason:
 
         converter = _make_stream_converter()
         output = []
-        async for event in converter.message_stream_converter(chunk_input()):
+        async for event in converter.message_stream_converter(
+            chunk_input(), kimi_k31=kimi_k31
+        ):
             output.append(event)
 
         events = _parse_sse_events(output)
@@ -1988,6 +1987,7 @@ class TestStopSequenceReason:
         assert msg_deltas[0]["delta"]["stop_sequence"] is None
 
 
+@pytest.mark.parametrize("kimi_k31", [False, True])
 class TestToolUseStopReason:
     """A response carrying a tool_use block reports `stop_reason="tool_use"`
     even when the chat layer says `finish_reason="stop"`, as it does for a
@@ -2001,7 +2001,7 @@ class TestToolUseStopReason:
             ("tool_calls", "</x>", "tool_use"),
         ],
     )
-    def test_non_streaming(self, finish_reason, stop_reason, expected):
+    def test_non_streaming(self, finish_reason, stop_reason, expected, kimi_k31):
         tool_call = ToolCall(
             function=FunctionCall(name="get_weather", arguments='{"city": "Paris"}')
         )
@@ -2019,10 +2019,13 @@ class TestToolUseStopReason:
             usage=UsageInfo(prompt_tokens=5, total_tokens=8, completion_tokens=3),
         )
 
-        result = _make_full_converter().messages_full_converter(response)
+        result = _make_full_converter().messages_full_converter(
+            response, kimi_k31=kimi_k31
+        )
 
         assert result.content[0].type == "tool_use"
         assert result.stop_reason == expected
+        assert result.stop_sequence is None
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -2034,7 +2037,9 @@ class TestToolUseStopReason:
             ('{"city": "Pa', "tool_calls", "</x>", "stop_sequence"),
         ],
     )
-    async def test_streaming(self, args, finish_reason, stop_reason, expected):
+    async def test_streaming(
+        self, args, finish_reason, stop_reason, expected, kimi_k31
+    ):
         async def chunk_input():
             yield _make_stream_chunk(delta=DeltaMessage(role="assistant"))
             yield _make_stream_chunk(
@@ -2052,11 +2057,19 @@ class TestToolUseStopReason:
 
         converter = _make_stream_converter()
         events = _parse_sse_events(
-            [e async for e in converter.message_stream_converter(chunk_input())]
+            [
+                e
+                async for e in converter.message_stream_converter(
+                    chunk_input(), kimi_k31=kimi_k31
+                )
+            ]
         )
 
         msg_deltas = [data for ev_type, data in events if ev_type == "message_delta"]
         assert msg_deltas[0]["delta"]["stop_reason"] == expected
+        assert msg_deltas[0]["delta"]["stop_sequence"] == (
+            stop_reason if expected == "stop_sequence" else None
+        )
 
 
 # ======================================================================
