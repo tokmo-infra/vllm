@@ -120,6 +120,9 @@ class ChatParams:
     response_format: Any | None = None
     """Request-level response format for renderers that need API metadata."""
 
+    _hf_chat_segment_salt: str | None = None
+    """Internal online Chat allowlist result; never forwarded to Jinja/HF."""
+
     def with_defaults(
         self,
         default_chat_template_kwargs: dict[str, Any] | None = None,
@@ -151,6 +154,7 @@ class ChatParams:
             tool_choice=self.tool_choice,
             parallel_tool_calls=self.parallel_tool_calls,
             response_format=self.response_format,
+            _hf_chat_segment_salt=self._hf_chat_segment_salt,
         )
 
     def get_apply_chat_template_kwargs(self) -> dict[str, Any]:
@@ -227,6 +231,17 @@ class TokenizeParams:
 
     truncate_prompt_tokens_param: str = "truncate_prompt_tokens"
     """Override this to edit the message for validation errors."""
+
+    def _supports_hf_chat_segments(self) -> bool:
+        return (
+            not self.needs_detokenization
+            and not self.return_token_offsets
+            and not self.add_special_tokens
+            and not self.do_lower_case
+            and self.truncate_prompt_tokens is None
+            and self.truncation_side is None
+            and self.pad_prompt_tokens is None
+        )
 
     @property
     def max_input_tokens(self) -> int | None:

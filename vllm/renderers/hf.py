@@ -84,6 +84,7 @@ if TYPE_CHECKING:
         ChatTemplateContentFormatOption,
         ConversationMessage,
     )
+    from vllm.tokenizers.glm53_native_cache import NativeCache
 
     from .inputs import DictPrompt
     from .params import ChatParams, TokenizeParams
@@ -901,6 +902,31 @@ def safe_apply_chat_template(
     tokenize: bool = True,
     **kwargs,
 ) -> str | list[int]:
+    return _apply_hf_chat_template(
+        None,
+        model_config,
+        tokenizer,
+        conversation,
+        tools=tools,
+        chat_template=chat_template,
+        tokenize=tokenize,
+        **kwargs,
+    )
+
+
+# Pass the server context positionally only; **template_kwargs cannot set it.
+def _apply_hf_chat_template(
+    segment: tuple[NativeCache, str] | None,
+    /,
+    model_config: ModelConfig,
+    tokenizer: HfTokenizer,
+    conversation: list[ConversationMessage],
+    *,
+    tools: list[dict[str, Any]] | None = None,
+    chat_template: str | None = None,
+    tokenize: bool = True,
+    **kwargs,
+) -> str | list[int]:
     chat_template = resolve_chat_template(
         tokenizer,
         chat_template=chat_template,
@@ -936,14 +962,30 @@ def safe_apply_chat_template(
     if tokenize and "return_dict" not in resolved_kwargs:
         resolved_kwargs["return_dict"] = False
 
-    try:
-        plain = tokenizer.apply_chat_template(
+    def apply(tokenize: bool):
+        return tokenizer.apply_chat_template(
             conversation=conversation,  # type: ignore[arg-type]
             tools=tools,  # type: ignore[arg-type]
             chat_template=chat_template,
             tokenize=tokenize,
             **resolved_kwargs,
         )
+    try:
+        if (
+            segment is not None
+            and tokenize is True
+            and resolved_kwargs.get("return_dict") is False
+            and kwargs.keys() <= _GLM_CHAT_JINJA_KWARGS
+        ):
+            rendered = apply(False)
+            if isinstance(rendered, str):
+                cache, salt = segment
+                ids = cache.try_encode_hf_chat(
+                    rendered, salt, max_tokens=tokenizer.model_max_length
+                )
+                if ids is not None:
+                    return ids
+        return apply(tokenize)
     except Exception as e:
         # Chat templates reject invalid user input (e.g. an unsupported
         # `reasoning_effort` value) by raising from within the template.
@@ -953,7 +995,19 @@ def safe_apply_chat_template(
         logger.warning("Chat template rejected the request: %s", e)
         raise VLLMValidationError(_template_error_reason(e)) from e
 
-    return plain
+
+_GLM_CHAT_JINJA_KWARGS = frozenset(
+    {
+        "return_dict",
+        "documents",
+        "add_generation_prompt",
+        "continue_final_message",
+        "reasoning_effort",
+        "enable_thinking",
+    }
+)
+# Cannot be constructed by JSON; removed before TokensPrompt is built.
+_HF_CHAT_SEGMENT_SALT = object()
 
 
 def rebuild_mm_uuids_from_mm_data(
@@ -1138,8 +1192,13 @@ class BaseHfRenderer(BaseRenderer[_T]):
     """Shared tokenization and echo reconstruction for HF-family renderers."""
 
     def _tokenize_prompt(
-        self, prompt: TextPrompt, params: TokenizeParams
+        self,
+        prompt: TextPrompt,
+        params: TokenizeParams,
+        *,
+        _queued_at: float | None = None,
     ) -> TokensPrompt:
+        # Accept the timed executor's keyword without changing the HF fallback.
         return tokenize_prompt(
             self.get_tokenizer(),
             prompt,
@@ -1156,6 +1215,7 @@ class BaseHfRenderer(BaseRenderer[_T]):
 
 class HfRenderer(BaseHfRenderer[HfTokenizer]):
     _server_owned_chat_template_kwargs = HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS
+    _hf_chat_segment_enabled = False
 
     def __init__(
         self,
@@ -1171,6 +1231,56 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
         self._apply_chat_template_async = make_async(
             safe_apply_chat_template, executor=self._executor
         )
+        cache = self._glm53_native_cache
+        if (
+            envs.VLLM_GLM53_HF_CHAT_SEGMENT_CACHE
+            and cache is not None
+            and tokenizer is not None
+            and config.model_config.hf_config.model_type == "glm5_next"
+            and not config.model_config.enable_prompt_embeds
+            and not self.use_unified_vision_chunk
+        ):
+            try:
+                self._hf_chat_segment_enabled = cache.supports_hf_chat(
+                    self.get_tokenizer(), config.model_config.tokenizer
+                )
+            except Exception:
+                pass
+            if self._hf_chat_segment_enabled:
+                self._apply_segment_chat_template_async = make_async(
+                    _apply_hf_chat_template, executor=self._executor
+                )
+                logger.info("Enabled local-only GLM HF chat segment cache")
+            else:
+                logger.warning("GLM HF chat segment cache unavailable; using HF")
+
+    @override
+    def _tokenize_prompt(
+        self,
+        prompt: TextPrompt,
+        params: TokenizeParams,
+        *,
+        _queued_at: float | None = None,
+    ) -> TokensPrompt:
+        # Only render_messages_async writes this marker. Consume it before
+        # creating TokensPrompt, including on a cache miss/failure.
+        salt = cast(dict, prompt).pop(_HF_CHAT_SEGMENT_SALT, None)
+        cache = self._glm53_native_cache
+        if (
+            salt
+            and prompt.get("cache_salt") == salt
+            and self._hf_chat_segment_enabled
+            and cache is not None
+            and params._supports_hf_chat_segments()
+        ):
+            kwargs = params.get_encode_kwargs()
+            limit = self.get_tokenizer().model_max_length
+            if kwargs.get("truncation"):
+                limit = min(limit, kwargs["max_length"])
+            ids = cache.try_encode_hf_chat(prompt["prompt"], salt, max_tokens=limit)
+            if ids is not None:
+                return self._build_tokens_prompt(ids, prompt)
+        return super()._tokenize_prompt(prompt, params, _queued_at=_queued_at)
 
     def _prepare_tokenizer(self, tokenizer: HfTokenizer) -> None:
         # Skip for mock configs
@@ -1401,14 +1511,33 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
                 logger.warning_once(_TOKENIZE_OVERRIDE_WARNING)
             chat_template_kwargs["tokenize"] = True
 
-        prompt_raw = await self._render_with_timeout(
-            self._apply_chat_template_async(
+        salt = params._hf_chat_segment_salt
+        cache = self._glm53_native_cache
+        use_segments = (
+            self._hf_chat_segment_enabled
+            and bool(salt)
+            and cache is not None
+            and not prompt_embeds_tensors
+            and chat_template_kwargs.keys()
+            <= _GLM_CHAT_JINJA_KWARGS | {"tools", "chat_template", "tokenize"}
+        )
+        if use_segments and chat_template_kwargs.get("tokenize", True) is True:
+            assert cache is not None and salt is not None
+            apply_template = self._apply_segment_chat_template_async(
+                (cache, salt),
                 model_config,
                 tokenizer,
                 conversation,
                 **chat_template_kwargs,
             )
-        )
+        else:
+            apply_template = self._apply_chat_template_async(
+                model_config,
+                tokenizer,
+                conversation,
+                **chat_template_kwargs,
+            )
+        prompt_raw = await self._render_with_timeout(apply_template)
 
         # NOTE: use_unified_vision_chunk is currently specific to Kimi-K2.5
         # model which uses unified vision chunks for both images and videos.
@@ -1433,6 +1562,14 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
             )
 
         prompt = parse_dec_only_prompt(prompt_raw)
+
+        if (
+            use_segments
+            and chat_template_kwargs.get("tokenize") is False
+            and chat_template_kwargs.get("return_dict") is False
+            and isinstance(prompt_raw, str)
+        ):
+            cast(dict, prompt)[_HF_CHAT_SEGMENT_SALT] = salt
 
         # See `render_messages` for the rationale.
         if prompt_embeds_tensors and mm_data:

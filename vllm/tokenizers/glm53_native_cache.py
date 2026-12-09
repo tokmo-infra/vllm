@@ -126,7 +126,77 @@ class NativeCache:
             return None
         return Path(self.epoch_path).read_text().strip()
 
-    def try_encode(self, prompt, kwargs, want_offsets=False, queued_at=None):
+    def supports_hf_chat(self, tokenizer, tokenizer_path):
+        # make_cache has checked the on-disk SHA. Check the *effective* HF
+        # backend too: config/processor changes can modify added tokens.
+        from transformers import TokenizersBackend
+
+        from vllm.tokenizers.hf import ThreadSafeHFTokenizerMixin
+
+        cls = type(tokenizer)
+        while cls is not TokenizersBackend:
+            if (
+                cls.__module__ != "vllm.tokenizers.hf"
+                or cls.__qualname__
+                not in {
+                    "get_cached_tokenizer.<locals>.CachedTokenizer",
+                    "maybe_make_thread_pool.<locals>.TokenizerPool",
+                }
+                or cls.__bases__[1:] not in ((), (ThreadSafeHFTokenizerMixin,))
+            ):
+                return False
+            cls = cls.__bases__[0]
+        if (
+            tokenizer.split_special_tokens is not False
+            or type(tokenizer.model_max_length) is not int
+            or tokenizer.model_max_length <= 0
+            or self.cache.max_bytes <= 0
+        ):
+            return False
+        raw = (Path(tokenizer_path) / "tokenizer.json").read_bytes()
+        if hashlib.sha256(raw).hexdigest() != EXPECTED_TOKENIZER_SHA256:
+            return False
+        expected = Tokenizer.from_str(raw.decode())
+        effective = Tokenizer.from_str(tokenizer.backend_tokenizer.to_str())
+        for backend in (expected, effective):
+            backend.no_truncation()
+            backend.no_padding()
+            backend.encode_special_tokens = False
+        expected_spec = expected.to_str()
+        return expected_spec == effective.to_str() == self.cache.backend.to_str()
+
+    def _refresh_epoch(self):
+        with self.metrics_lock:
+            epoch = self._epoch()
+            if epoch != self.epoch:
+                self.cache.reset(generation=epoch or "")
+                self.last_evictions = 0
+                self.last_shared_counts.clear()
+                self.epoch = epoch
+                SIZE.labels(self.rank).set(0)
+
+    def try_encode_hf_chat(self, text, salt, *, max_tokens=None):
+        if not isinstance(salt, str) or not salt:
+            return None
+        self._register_metrics()
+        started = time.monotonic()
+        try:
+            self._refresh_epoch()
+            ids, _ = self.cache.encode(
+                text, salt, local_only=True, max_tokens=max_tokens
+            )
+        except Exception:
+            # The optimization must not replace HF validation/errors on a miss
+            # or an unsupported input. Do not log request text or salt.
+            REQUESTS.labels(self.rank, "hf_chat_fallback").inc()
+            return None
+        REQUESTS.labels(self.rank, "hf_chat_cached").inc()
+        TIMING.labels(self.rank, "hf_chat_segment_encode").observe(
+            time.monotonic() - started
+        )
+        return ids
+
+    def _register_metrics(self):
         # Single-API engine startup unregisters vllm collectors after rendering
         # initialization. Reattach these same collectors on the first request.
         if not self.metrics_registered:
@@ -144,17 +214,13 @@ class NativeCache:
                 with suppress(ValueError):  # Multi-API servers retain the registration.
                     REGISTRY.register(metric)
             self.metrics_registered = True
+
+    def try_encode(self, prompt, kwargs, want_offsets=False, queued_at=None):
+        self._register_metrics()
         started = time.monotonic()
         if queued_at is not None:
             TIMING.labels(self.rank, "tokenize_queue").observe(started - queued_at)
-        with self.metrics_lock:
-            epoch = self._epoch()
-            if epoch != self.epoch:
-                self.cache.reset(generation=epoch or "")
-                self.last_evictions = 0
-                self.last_shared_counts.clear()
-                self.epoch = epoch
-                SIZE.labels(self.rank).set(0)
+        self._refresh_epoch()
         # Keep offsets, multimodal, BOS/EOS and unsupported encoding options on
         # the original tokenizer path. Post-tokenization remains fully native.
         safe = (

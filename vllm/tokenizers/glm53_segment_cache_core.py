@@ -103,8 +103,10 @@ class SegmentCache:
         self.generation = generation
         self.reset_version = 0
 
-    def _segment(self, namespace, text):
-        key = (namespace, text)
+    def _segment(self, namespace, text, *, local_only=False):
+        # No collision with entries sourced from, or eligible for, shared storage.
+        key = (namespace, text, True) if local_only else (namespace, text)
+        shared_store = None if local_only else self.shared_store
         hash(key)  # Hash the fresh long string before entering the shared lock.
         with self.lock:
             generation = self.generation
@@ -115,9 +117,9 @@ class SegmentCache:
                 return entry[0], True
         ids = None
         shared_hit = False
-        if self.shared_store is not None:
+        if shared_store is not None:
             try:
-                packed = self.shared_store.get(generation, namespace, text)
+                packed = shared_store.get(generation, namespace, text)
                 if packed is not None:
                     ids = array("I")
                     ids.frombytes(packed)
@@ -127,9 +129,9 @@ class SegmentCache:
                 self._record_shared("shared_errors")
         if ids is None:
             ids = array("I", self.backend.encode(text, add_special_tokens=False).ids)
-            if self.shared_store is not None:
+            if shared_store is not None:
                 try:
-                    self.shared_store.put(generation, namespace, text, ids.tobytes())
+                    shared_store.put(generation, namespace, text, ids.tobytes())
                 except (OSError, ValueError, sqlite3.Error):
                     self._record_shared("shared_errors")
         size = (
@@ -154,7 +156,9 @@ class SegmentCache:
         with self.lock:
             self.stats[name] = self.stats.get(name, 0) + 1
 
-    def encode(self, text, namespace=""):
+    def encode(self, text, namespace="", *, local_only=False, max_tokens=None):
+        if local_only and not namespace:
+            raise UnsupportedRequest("Local chat segments require a cache namespace")
         start = time.monotonic()
         result = []
         counts: dict[str, int | float] = {
@@ -164,24 +168,29 @@ class SegmentCache:
             "hit_segments": 0,
             "miss_segments": 0,
         }
+
+        def append_segment(segment):
+            ids, hit = self._segment(namespace, segment, local_only=local_only)
+            if max_tokens is not None and len(result) + len(ids) > max_tokens:
+                raise UnsupportedRequest("Segment encoding would truncate")
+            result.extend(ids)
+            counts["reused_tokens" if hit else "encoded_tokens"] += len(ids)
+            counts["hit_segments" if hit else "miss_segments"] += 1
+
         cursor = 0
         for match in self.pattern.finditer(text):
             literal = match.group()
             if literal not in self.specials:
                 continue
             if match.start() > cursor:
-                ids, hit = self._segment(namespace, text[cursor : match.start()])
-                result.extend(ids)
-                counts["reused_tokens" if hit else "encoded_tokens"] += len(ids)
-                counts["hit_segments" if hit else "miss_segments"] += 1
+                append_segment(text[cursor : match.start()])
+            if max_tokens is not None and len(result) >= max_tokens:
+                raise UnsupportedRequest("Segment encoding would truncate")
             result.append(self.specials[literal])
             counts["special_tokens"] += 1
             cursor = match.end()
         if cursor < len(text):
-            ids, hit = self._segment(namespace, text[cursor:])
-            result.extend(ids)
-            counts["reused_tokens" if hit else "encoded_tokens"] += len(ids)
-            counts["hit_segments" if hit else "miss_segments"] += 1
+            append_segment(text[cursor:])
         counts["encode_seconds"] = time.monotonic() - start
         with self.lock:
             for k, v in counts.items():

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
@@ -907,6 +907,21 @@ class OnlineRenderer:
                 reuse_ids, cache_salt=getattr(request, "cache_salt", None)
             )
         else:
+            if (
+                isinstance(renderer, HfRenderer)
+                and renderer._hf_chat_segment_enabled
+                and isinstance(request, ChatCompletionRequest)
+                and isinstance(request.cache_salt, str)
+                and request.cache_salt
+                and not request.echo
+                and not request.return_prompt_text
+                and request.chat_template is None
+                and set(request.chat_template_kwargs or {}) <= {"enable_thinking"}
+                and tok_params._supports_hf_chat_segments()
+            ):
+                chat_params = replace(
+                    chat_params, _hf_chat_segment_salt=request.cache_salt
+                )
             (conversation,), (engine_input,) = await renderer.render_chat_async(
                 [messages],
                 chat_params,
