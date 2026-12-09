@@ -17,6 +17,11 @@ from fastapi import Request
 
 from vllm.config import ModelConfig
 from vllm.engine.protocol import EngineClient
+from vllm.entrypoints.anthropic.builtin_tools import (
+    builtin_tool_functions,
+    tool_call_identity,
+    toolset_name_map,
+)
 from vllm.entrypoints.anthropic.protocol import (
     AnthropicCacheCreation,
     AnthropicContentBlock,
@@ -642,7 +647,11 @@ class AnthropicServingMessages(OpenAIServingChat):
             "id": block.id or f"call_{int(time.time())}",
             "type": "function",
             "function": {
-                "name": block.name or "",
+                "name": (
+                    f"{block.toolset_name}__{block.name}"
+                    if block.toolset_name
+                    else block.name or ""
+                ),
                 "arguments": json.dumps(block.input or {}),
             },
         }
@@ -935,21 +944,20 @@ class AnthropicServingMessages(OpenAIServingChat):
             return
 
         tools = []
+        names = set()
         for tool in anthropic_tools:
-            tools.append(
-                ChatCompletionToolsParam.model_validate(
-                    {
-                        "type": "function",
-                        "function": {
-                            "name": tool.name,
-                            "description": tool.description,
-                            "parameters": tool.input_schema,
-                            "strict": tool.strict,
-                            "defer_loading": tool.defer_loading,
-                        },
-                    }
-                )
-            )
+            for definition in builtin_tool_functions(
+                tool.model_dump(exclude_none=True)
+            ):
+                name = definition["function"]["name"]
+                if name in names:
+                    raise ValueError(f"duplicate tool name {name!r}")
+                names.add(name)
+                if is_k31_model_name(req.model) and definition["function"].get(
+                    "defer_loading"
+                ):
+                    continue
+                tools.append(ChatCompletionToolsParam.model_validate(definition))
 
         if req.tool_choice is None:
             req.tool_choice = "auto"
@@ -985,16 +993,21 @@ class AnthropicServingMessages(OpenAIServingChat):
             return generator
 
         elif isinstance(generator, ChatCompletionResponse):
-            return self.messages_full_converter(generator, kimi_k31=self.is_kimi_k31)
+            return self.messages_full_converter(
+                generator,
+                kimi_k31=self.is_kimi_k31,
+                toolsets=toolset_name_map(chat_req.tools),
+            )
 
         return generator
 
     def chat_completion_stream_generator(
-        self, *args: Any, **kwargs: Any
+        self, request: ChatCompletionRequest, *args: Any, **kwargs: Any
     ) -> AsyncGenerator[str, None]:
         return self.message_stream_converter(
-            self.chat_completion_stream_generator_raw(*args, **kwargs),
+            self.chat_completion_stream_generator_raw(request, *args, **kwargs),
             kimi_k31=self.is_kimi_k31,
+            toolsets=toolset_name_map(request.tools),
         )
 
     @staticmethod
@@ -1002,6 +1015,7 @@ class AnthropicServingMessages(OpenAIServingChat):
         generator: ChatCompletionResponse,
         *,
         kimi_k31: bool = False,
+        toolsets: dict[str, str] | None = None,
     ) -> AnthropicMessagesResponse:
         result = AnthropicMessagesResponse(
             id=generator.id,
@@ -1041,7 +1055,7 @@ class AnthropicServingMessages(OpenAIServingChat):
             anthropic_tool_call = AnthropicContentBlock(
                 type="tool_use",
                 id=tool_call.id,
-                name=tool_call.function.name,
+                **tool_call_identity(tool_call.function.name, toolsets),
                 input=json.loads(tool_call.function.arguments),
             )
             content += [anthropic_tool_call]
@@ -1061,6 +1075,7 @@ class AnthropicServingMessages(OpenAIServingChat):
         generator: AsyncGenerator[ChatCompletionStreamResponse | ErrorResponse, None],
         *,
         kimi_k31: bool = False,
+        toolsets: dict[str, str] | None = None,
     ) -> AsyncGenerator[str, None]:
         try:
 
@@ -1315,7 +1330,7 @@ class AnthropicServingMessages(OpenAIServingChat):
                                     AnthropicContentBlock(
                                         type="tool_use",
                                         id=tool_call.id,
-                                        name=tool_name,
+                                        **tool_call_identity(tool_name, toolsets),
                                         input={},
                                     )
                                 )

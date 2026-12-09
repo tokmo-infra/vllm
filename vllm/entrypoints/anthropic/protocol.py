@@ -6,9 +6,17 @@ import time
 from http import HTTPStatus
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 import vllm.envs as envs
+from vllm.entrypoints.anthropic.builtin_tools import normalize_builtin_tool
 from vllm.entrypoints.generate.base.protocol import (
     MMPayload,
     resolve_return_mm_kwargs_alias,
@@ -99,6 +107,9 @@ class AnthropicContentBlock(BaseModel):
     id: str | None = None
     tool_use_id: str | None = None
     name: str | None = None
+    toolset_name: Literal["browser", "computer"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     input: dict[str, Any] | None = None
     content: str | list[dict[str, Any]] | None = None
     is_error: bool | None = None
@@ -149,7 +160,9 @@ class AnthropicMessage(BaseModel):
 class AnthropicTool(BaseModel):
     """Tool definition."""
 
-    type: Literal["custom"] | None = None
+    model_config = ConfigDict(extra="allow")
+
+    type: str | None = None
     name: str
     description: str | None = None
     input_schema: dict[str, Any]
@@ -158,19 +171,8 @@ class AnthropicTool(BaseModel):
 
     @model_validator(mode="before")
     @classmethod
-    def reject_anthropic_defined_tools(cls, data: Any) -> Any:
-        # Anthropic-defined tools (web_search_*, code_execution_*, bash_*,
-        # text_editor_*, ...) carry a versioned ``type`` and no input_schema.
-        # Reject them by name here, before field validation would report a
-        # missing input_schema and point the client at the wrong problem.
-        if isinstance(data, dict):
-            tool_type = data.get("type")
-            if tool_type not in (None, "custom"):
-                raise ValueError(
-                    f"tool type {tool_type!r} is not supported; only custom "
-                    "tools with an input_schema are supported"
-                )
-        return data
+    def resolve_anthropic_defined_tools(cls, data: Any) -> Any:
+        return normalize_builtin_tool(data)
 
     @field_validator("input_schema")
     @classmethod
@@ -178,7 +180,7 @@ class AnthropicTool(BaseModel):
         if not isinstance(v, dict):
             raise ValueError("input_schema must be a dictionary")
         if "type" not in v:
-            v["type"] = "object"  # Default to object type
+            v = {**v, "type": "object"}
         return v
 
 

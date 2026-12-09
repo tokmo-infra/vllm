@@ -218,6 +218,10 @@ class ChatCompletionToolsParam(OpenAIBaseModel):
     type: Literal["function"] = "function"
     function: FunctionDefinition
     defer_loading: bool | None = None
+    # Messages toolset identity must survive request serialization/revalidation.
+    anthropic_toolset_name: Literal["browser", "computer"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def _propagate_defer_loading(self) -> "ChatCompletionToolsParam":

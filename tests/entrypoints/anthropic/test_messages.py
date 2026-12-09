@@ -53,6 +53,28 @@ async def test_simple_messages(client: anthropic.AsyncAnthropic, thinking):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_builtin_bash_declaration_generates_a_tool_call(client, stream):
+    """Schema-less builtins reach real inference, including the SSE tool arguments."""
+    body = dict(
+        model="claude-3-7-sonnet-latest",
+        max_tokens=256,
+        tools=[{"type": "bash_20250124", "name": "bash"}],
+        tool_choice={"type": "tool", "name": "bash"},
+        messages=[{"role": "user", "content": "Use bash to run printf ready."}],
+    )
+    if stream:
+        async with client.messages.stream(**body) as events:
+            result = await events.get_final_message()
+    else:
+        result = await client.messages.create(**body)
+    assert result.stop_reason == "tool_use"
+    call = next(block for block in result.content if block.type == "tool_use")
+    assert call.name == "bash"
+    assert isinstance(call.input["command"], str) and call.input["command"]
+
+
+@pytest.mark.asyncio
 async def test_system_message(client: anthropic.AsyncAnthropic):
     resp = await client.messages.create(
         model="claude-3-7-sonnet-latest",

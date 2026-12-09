@@ -1,5 +1,54 @@
 # Kimi K3.1 API compatibility
 
+## Anthropic-defined tool declarations (2026-12-09)
+
+Messages and count_tokens accept the versioned declarations below without a
+caller-supplied `input_schema`, alongside ordinary custom tools. Previously a
+validator rejected every type except `custom` before inference.
+
+| Tool family | Accepted version suffixes |
+| --- | --- |
+| bash | 20250124 |
+| text_editor | 20250124, 20250429, 20250728 |
+| code_execution | 20250522, 20250825, 20260120, 20260521 |
+| web_search | 20250305, 20260209, 20260318 |
+| web_fetch | 20250910, 20260209, 20260309, 20260318 |
+| memory | 20250818 |
+| tool_search_tool_regex / tool_search_tool_bm25 | 20251119, unversioned aliases |
+| browser_toolset / computer_toolset | 20260801 |
+
+This is a **client-executed function adapter**. Known declarations receive input
+schemas and remain in the model's tool inventory. Calls return `tool_use` and
+require the caller to execute the tool and supply `tool_result`. The adapter
+does not supply Anthropic's hosted search, fetch, code sandbox, programmatic
+calling or automatic tool-search loop; it does not emit fabricated
+`server_tool_use` results. Code execution is exposed as a client function taking
+`code`, including declarations of newer hosted-runtime versions.
+
+Declaration options, including `allowed_callers`, `cache_control`, `max_uses`,
+`user_location` and `response_inclusion`, survive request parsing and are made
+available in the model's tool description. They do not install execution,
+domain, quota, result-filtering or cache-lease policies. An application using
+these options must enforce their execution semantics in its tool adapter.
+
+Browser/computer toolsets can omit `name`. They expand into member functions
+using SDK 2.10.0 input schemas, with namespaced internal names to avoid clashes
+between families. JSON and SSE return the member name and `toolset_name`, and
+assistant history converts these back on subsequent turns. Per-member
+`enabled` settings are honored; optional browser members remain disabled by
+default. Unknown tool versions, incorrect fixed names and malformed toolset
+configuration still fail validation. Custom tools still require `input_schema`.
+Deferred toolset members are not supported and fail explicitly; ordinary
+deferred function declarations retain their existing activation behavior.
+
+The regression fixture reconstructs 26 declaration variants from the Tencent
+screenshots, with JSON and SSE coverage; it is not the original report payload.
+The existing Anthropic CI job also selects a real `RemoteOpenAIServer` regression
+that requires a bash tool call, including streamed arguments.
+
+See the [Anthropic tool reference](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-reference)
+for the distinction between client tools, toolsets and hosted server tools.
+
 ## Messages adaptive thinking (2026-12-09)
 
 K31 Messages accepts `thinking: {"type": "adaptive"}` with no fixed thinking

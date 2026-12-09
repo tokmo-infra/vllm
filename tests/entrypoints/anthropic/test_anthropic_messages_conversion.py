@@ -15,6 +15,7 @@ Also covers cache usage computation in `_build_anthropic_usage`.
 import json
 from argparse import Namespace
 from http import HTTPStatus
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Annotated
 from unittest.mock import AsyncMock, MagicMock
@@ -2171,13 +2172,49 @@ class TestClientErrorResponses:
 
 class TestToolDefinitions:
     @pytest.mark.parametrize(
+        "case",
+        json.loads(
+            (
+                Path(__file__).parent / "fixtures/builtin_tool_declarations.json"
+            ).read_text()
+        ),
+        ids=lambda case: case["label"],
+    )
+    @pytest.mark.parametrize("stream", [False, True])
+    def test_builtin_declarations_reach_the_model(self, case, stream):
+        request = AnthropicMessagesRequest(
+            messages=[{"role": "user", "content": "Reply OK."}],
+            max_tokens=128,
+            model="kimi-k3.1-pro",
+            tools=case["tools"],
+            stream=stream,
+        )
+        converted = _convert(request)
+        assert converted.tools
+        names = {tool.function.name for tool in converted.tools}
+        for declared, parsed in zip(case["tools"], request.tools):
+            for key, value in declared.items():
+                assert parsed.model_dump()[key] == value
+            family = declared.get("type", "").split("_toolset_")[0]
+            if "_toolset_" in declared.get("type", ""):
+                assert f"{family}__screenshot" in names
+            else:
+                assert declared["name"] in names
+        for tool in converted.tools:
+            assert tool.function.parameters is not None
+            assert tool.function.parameters["type"] == "object"
+        # count_tokens must use the same tool inventory as generation.
+        counted = AnthropicCountTokensRequest.model_validate(request.model_dump())
+        assert _convert(counted).tools == converted.tools
+
+    @pytest.mark.parametrize(
         "tool",
         [
-            {"type": "web_search_20250305", "name": "web_search", "max_uses": 8},
-            {"type": "bash_20250124", "name": "bash"},
+            {"type": "unknown_20250305", "name": "web_search"},
+            {"type": "bash_29990101", "name": "bash"},
         ],
     )
-    def test_anthropic_defined_tool_is_rejected_by_type(self, tool):
+    def test_unknown_tool_is_rejected_by_type(self, tool):
         with pytest.raises(ValidationError) as exc_info:
             _make_request([{"role": "user", "content": "Hi"}], tools=[tool])
 
@@ -2200,6 +2237,186 @@ class TestToolDefinitions:
                 [{"role": "user", "content": "Hi"}],
                 tools=[{"type": "custom", "name": "get_weather"}],
             )
+
+    @pytest.mark.parametrize(
+        "tool",
+        [
+            {"type": "bash_20250124", "name": "other"},
+            {"type": "bash_20250124"},
+            {"type": "bash_20250124", "name": "bash", "input_schema": []},
+            {"type": "bash_20250124", "name": "bash", "input_schema": {}},
+            {"type": "browser_toolset_20260801", "configs": []},
+            {"type": "browser_toolset_20260801", "configs": {"invented": {}}},
+            {
+                "type": "browser_toolset_20260801",
+                "configs": {"navigate": {"enabled": "yes"}},
+            },
+        ],
+    )
+    def test_malformed_builtin_still_fails(self, tool):
+        with pytest.raises(ValidationError):
+            _make_request([{"role": "user", "content": "Hi"}], tools=[tool])
+
+    def test_deferred_toolset_member_fails_explicitly(self):
+        with pytest.raises(ValidationError, match="deferred toolset members"):
+            _make_request(
+                [{"role": "user", "content": "Hi"}],
+                tools=[
+                    {
+                        "type": "browser_toolset_20260801",
+                        "configs": {"navigate": {"defer_loading": True}},
+                    }
+                ],
+            )
+
+    def test_toolset_members_are_configurable_and_namespaced(self):
+        from vllm.entrypoints.anthropic.builtin_tools import toolset_name_map
+
+        request = _make_request(
+            [{"role": "user", "content": "Hi"}],
+            tools=[
+                {
+                    "type": "browser_toolset_20260801",
+                    "configs": {
+                        "navigate": {"enabled": False},
+                        "javascript_exec": {"enabled": True},
+                    },
+                },
+                {"type": "computer_toolset_20260801"},
+                {"name": "screenshot", "input_schema": {}},
+            ],
+        )
+        converted = _convert(request)
+        assert converted.tools is not None
+        names = {tool.function.name for tool in converted.tools}
+        assert "browser__navigate" not in names
+        assert "browser__javascript_exec" in names
+        assert "browser__file_upload" not in names
+        assert {"browser__screenshot", "computer__screenshot", "screenshot"} <= names
+        toolsets = toolset_name_map(converted.tools)
+        assert toolsets["browser__screenshot"] == "browser"
+        assert toolsets["computer__screenshot"] == "computer"
+        assert "screenshot" not in toolsets
+        serialized = type(converted).model_validate(converted.model_dump())
+        assert toolset_name_map(serialized.tools) == toolsets
+
+    def test_toolset_name_collision_is_rejected(self):
+        request = _make_request(
+            [{"role": "user", "content": "Hi"}],
+            tools=[
+                {"type": "browser_toolset_20260801"},
+                {"name": "browser__navigate", "input_schema": {}},
+            ],
+        )
+        with pytest.raises(ValueError, match="duplicate tool name"):
+            _convert(request)
+
+    @pytest.mark.asyncio
+    async def test_toolset_calls_round_trip_in_json_and_sse(self):
+        from vllm.entrypoints.anthropic.builtin_tools import toolset_name_map
+
+        request = _make_request(
+            [{"role": "user", "content": "Open example.com"}],
+            tools=[{"type": "browser_toolset_20260801"}],
+        )
+        toolsets = toolset_name_map(_convert(request).tools)
+        arguments = '{"url": "https://example.com"}'
+        expected = {
+            "type": "tool_use",
+            "id": "call_browser",
+            "name": "navigate",
+            "toolset_name": "browser",
+            "input": json.loads(arguments),
+        }
+        full = ChatCompletionResponse(
+            id="chatcmpl-toolset",
+            model="test-model",
+            choices=[
+                ChatCompletionResponseChoice(
+                    index=0,
+                    finish_reason="tool_calls",
+                    message=ChatMessage(
+                        role="assistant",
+                        tool_calls=[
+                            ToolCall(
+                                id="call_browser",
+                                function=FunctionCall(
+                                    name="browser__navigate", arguments=arguments
+                                ),
+                            )
+                        ],
+                    ),
+                )
+            ],
+            usage=UsageInfo(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+        )
+        result = AnthropicServingMessages.messages_full_converter(
+            full, toolsets=toolsets
+        )
+        assert result.stop_reason == "tool_use"
+        assert result.content[0].model_dump(exclude_none=True) == expected
+
+        async def chunks():
+            yield _make_stream_chunk(
+                delta=DeltaMessage(role="assistant"), usage=full.usage
+            )
+            yield _make_stream_chunk(
+                delta=DeltaMessage(
+                    tool_calls=[
+                        _tc(
+                            id="call_browser",
+                            name="browser__navigate",
+                            args=arguments[:8],
+                        )
+                    ]
+                )
+            )
+            yield _make_stream_chunk(
+                delta=DeltaMessage(tool_calls=[_tc(args=arguments[8:])])
+            )
+            yield _make_stream_chunk(finish_reason="tool_calls")
+            yield _make_stream_chunk(choices=[], usage=full.usage)
+
+        raw = [
+            event
+            async for event in AnthropicServingMessages.message_stream_converter(
+                chunks(), toolsets=toolsets
+            )
+        ]
+        events = [event for _, event in _parse_sse_events(raw)]
+        block = next(
+            e["content_block"] for e in events if e["type"] == "content_block_start"
+        )
+        block["input"] = json.loads(
+            "".join(
+                e["delta"]["partial_json"]
+                for e in events
+                if e["type"] == "content_block_delta"
+            )
+        )
+        assert block == expected
+        assert events[-1]["type"] == "message_stop"
+        history = _make_request(
+            [
+                {"role": "assistant", "content": [expected]},
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "call_browser",
+                            "content": "Opened",
+                        }
+                    ],
+                },
+            ],
+            tools=[{"type": "browser_toolset_20260801"}],
+        )
+        converted = _convert(history)
+        history_calls = converted.messages[0]["tool_calls"]
+        assert isinstance(history_calls, list)
+        assert history_calls[0]["function"]["name"] == "browser__navigate"
+        assert converted.messages[1]["tool_call_id"] == "call_browser"
 
 
 # ======================================================================
