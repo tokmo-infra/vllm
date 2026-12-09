@@ -14,7 +14,10 @@ from vllm.entrypoints.anthropic.protocol import (
 from vllm.entrypoints.anthropic.serving import AnthropicServingMessages
 from vllm.entrypoints.generate.base.protocol import ResponseFormat
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
-from vllm.entrypoints.openai.kimi_k31 import validate_k31_request
+from vllm.entrypoints.openai.kimi_k31 import (
+    get_k31_stop_marker,
+    validate_k31_request,
+)
 from vllm.entrypoints.openai.responses.kimi_k31_logprobs import KimiK31OutputLogprobs
 from vllm.entrypoints.openai.responses.protocol import (
     ResponsesRequest,
@@ -22,7 +25,12 @@ from vllm.entrypoints.openai.responses.protocol import (
 )
 from vllm.exceptions import VLLMValidationError
 from vllm.logprobs import FlatLogprobs, Logprob
-from vllm.sampling_params import SamplingType
+from vllm.sampling_params import SamplingParams, SamplingType
+from vllm.v1.engine import EngineCoreRequest
+from vllm.v1.engine.detokenizer import (
+    FastIncrementalDetokenizer,
+    SlowIncrementalDetokenizer,
+)
 
 
 class K31Controls(unittest.TestCase):
@@ -240,6 +248,68 @@ class K31Controls(unittest.TestCase):
         kwargs = params.get_apply_chat_template_kwargs()
         self.assertEqual(kwargs["reasoning_effort"], "none")
         self.assertIs(kwargs["enable_thinking"], False)
+
+    def test_stops_match_in_prefilled_or_generated_response_channel(self):
+        tokenizer = self.byte_tokenizer()
+        encode = lambda text: tokenizer.encode(text, add_special_tokens=False)
+        response_marker = "<|open|>response<|sep|>"
+        # A response marker in old history must not enable stops in new thinking.
+        history = response_marker + "previous answer<|close|>response<|sep|>"
+        for thinking in (False, True):
+            prompt = history + ("<|open|>think<|sep|>" if thinking else response_marker)
+            prefix = (
+                "STOP 停止 in thoughts<|close|>think<|sep|>" + response_marker
+                if thinking
+                else ""
+            )
+            for stop in ("STOP", "停止"):
+                text = prefix + "START 这是示例文本 " + stop + " 这是结尾"
+                tokens = encode(text)
+                for detok_cls in (
+                    FastIncrementalDetokenizer,
+                    SlowIncrementalDetokenizer,
+                ):
+                    for chunk_size in (1, 7, len(tokens)):
+                        with self.subTest(
+                            thinking=thinking,
+                            stop=stop,
+                            detokenizer=detok_cls.__name__,
+                            chunk_size=chunk_size,
+                        ):
+                            params = SamplingParams(
+                                stop=["UNMATCHED", stop],
+                                skip_special_tokens=False,
+                                stop_after_token_ids=get_k31_stop_marker(
+                                    tokenizer, encode(prompt)
+                                ),
+                            )
+                            request = EngineCoreRequest(
+                                request_id="k31-stop",
+                                prompt_token_ids=encode(prompt),
+                                mm_features=None,
+                                sampling_params=params,
+                                pooling_params=None,
+                                arrival_time=0.0,
+                                lora_request=None,
+                                cache_salt=None,
+                                data_parallel_rank=None,
+                            )
+                            detok = detok_cls(tokenizer, request)
+                            emitted = ""
+                            matched = None
+                            for start in range(0, len(tokens), chunk_size):
+                                matched = detok.update(
+                                    tokens[start : start + chunk_size], False
+                                )
+                                emitted += detok.get_next_output_text(
+                                    finished=matched is not None, delta=True
+                                )
+                                if matched is not None:
+                                    break
+                            self.assertEqual(matched, stop)
+                            self.assertEqual(emitted, prefix + "START 这是示例文本 ")
+                            self.assertEqual(detok.output_text, emitted)
+                            self.assertLess(len(detok.output_token_ids), len(tokens))
 
     def test_messages_disabled_overrides_effort_and_keeps_schema(self):
         schema = {

@@ -12,9 +12,25 @@ from vllm.exceptions import VLLMValidationError
 if TYPE_CHECKING:
     from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
     from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
+    from vllm.tokenizers import TokenizerLike
 
 K31_SAMPLING = {"temperature": 1.0, "top_p": 0.95}
 K31_DEFAULT_OUTPUT_TOKENS = 131072
+
+
+def get_k31_stop_marker(
+    tokenizer: "TokenizerLike", prompt_token_ids: list[int] | None
+) -> list[int] | None:
+    """Wait for the response channel only when it is not already open.
+
+    Disabled thinking prefills this marker. Checking the rendered prompt also
+    covers template-level thinking controls without interpreting them twice.
+    A marker earlier in conversation history must not enable stops in thinking.
+    """
+    marker = tokenizer.encode("<|open|>response<|sep|>", add_special_tokens=False)
+    if prompt_token_ids is not None and prompt_token_ids[-len(marker) :] == marker:
+        return None
+    return marker
 
 
 def normalize_k31_chat_request(data: dict[str, Any]) -> tuple[dict[str, Any], int]:

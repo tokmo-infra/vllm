@@ -619,6 +619,7 @@ steps:
   automatic_shard: true
   timeout_in_minutes: 25
   source_file_dependencies:
+  - vllm/entrypoints/openai/kimi_k31.py
   - vllm/assets/
   - vllm/config/
   - vllm/distributed/

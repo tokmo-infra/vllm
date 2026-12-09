@@ -35,6 +35,7 @@ from vllm.entrypoints.mcp.tool_server import ToolServer
 from vllm.entrypoints.openai.kimi_k31 import (
     K31_DEFAULT_OUTPUT_TOKENS,
     K31_SAMPLING,
+    get_k31_stop_marker,
     validate_k31_request,
 )
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
@@ -462,8 +463,8 @@ class OpenAIServingResponses(GenerateBaseServing):
                 default_max_tokens, self.default_sampling_params
             )
             if self.is_kimi_k31 and request.stop:
-                sampling_params.stop_after_token_ids = tokenizer.encode(
-                    "<|open|>response<|sep|>", add_special_tokens=False
+                sampling_params.stop_after_token_ids = get_k31_stop_marker(
+                    tokenizer, self._extract_prompt_components(engine_input).token_ids
                 )
 
             trace_headers = (

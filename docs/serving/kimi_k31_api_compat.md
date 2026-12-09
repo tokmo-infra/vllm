@@ -1,5 +1,19 @@
 # Kimi K3.1 API compatibility
 
+## Stops with disabled thinking (2026-12-09)
+
+When thinking is disabled, the native K31 prompt already ends with the response
+channel marker. Chat Completions, Messages and Responses now activate stop-string
+matching immediately in that case. Previously they waited for the model to
+generate the same marker again, so `STOP` and the text after it leaked into the
+response despite a configured stop sequence.
+
+The decision uses the rendered prompt, including template-level thinking
+controls. With thinking enabled, matching still starts after the generated
+response marker; a marker from an earlier conversation turn does not activate
+stops in the current thinking block. JSON and SSE use the engine's truncation
+and matched-stop metadata, including the Messages `stop_sequence` reason.
+
 ## Messages stop reasons (2026-12-09)
 
 K31 Messages reports `stop_reason: "stop_sequence"` and the actual matched

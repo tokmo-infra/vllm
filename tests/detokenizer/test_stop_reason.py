@@ -12,6 +12,7 @@ import pytest
 import transformers
 
 from vllm import SamplingParams
+from vllm.entrypoints.openai.kimi_k31 import get_k31_stop_marker
 
 MODEL = "distilbert/distilgpt2"
 STOP_STR = "."
@@ -26,6 +27,30 @@ STOP_BIAS = 5.0
 def vllm_model(vllm_runner):
     with vllm_runner(MODEL) as vllm_model:
         yield vllm_model
+
+
+def test_prefilled_response_channel_stops_immediately(vllm_model):
+    """A prefilled K31 response marker must not leave stop matching disabled."""
+    llm = vllm_model.llm
+    tokenizer = llm.get_tokenizer()
+    prompt_ids = tokenizer.encode("A story about vLLM:\n", add_special_tokens=False)
+    prompt_ids += tokenizer.encode("<|open|>response<|sep|>", add_special_tokens=False)
+    stop_id = tokenizer.encode(STOP_STR, add_special_tokens=False)[0]
+    output = llm.generate(
+        {"prompt_token_ids": prompt_ids},
+        SamplingParams(
+            temperature=0,
+            max_tokens=8,
+            ignore_eos=True,
+            logit_bias={stop_id: 100.0},
+            stop=[STOP_STR],
+            stop_after_token_ids=get_k31_stop_marker(tokenizer, prompt_ids),
+        ),
+    )[0].outputs[0]
+    assert output.finish_reason == "stop"
+    assert output.stop_reason == STOP_STR
+    assert output.text == ""
+    assert output.token_ids == [stop_id]
 
 
 def test_stop_reason(vllm_model, example_prompts):
