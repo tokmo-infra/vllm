@@ -1,5 +1,23 @@
 # Kimi K3.1 API compatibility
 
+## Incremental tool arguments (2026-12-10)
+
+With `--tool-call-parser kimi_k3`, streamed tool calls announce their ID and
+function name when the call opens. String arguments, including generated code,
+are JSON-escaped and emitted incrementally before the argument or call closes.
+Clients concatenate `delta.tool_calls` argument fragments by `index` and parse
+the completed JSON before executing the tool. No additional flag is required.
+
+Non-string arguments are emitted when that argument closes, after JSON decoding
+and normalization. Large objects or arrays can therefore still produce gaps in
+the stream. This change does not add SSE heartbeats or change proxy timeouts.
+Duplicate argument keys keep the first value in both streaming and non-streaming
+responses; later duplicates cannot replace text already sent to the client.
+
+The parser backports upstream [#67021](https://github.com/vllm-project/vllm/pull/67021)
+and [#71657](https://github.com/vllm-project/vllm/pull/71657). Source availability
+does not imply that an existing engine process has been updated.
+
 ## Anthropic-defined tool declarations (2026-12-09)
 
 Messages and count_tokens accept the versioned declarations below without a

@@ -2,6 +2,9 @@
 
 vLLM provides an HTTP server that is compatible with many interfaces!
 
+For Kimi K3.1, see [API compatibility](../kimi_k31_api_compat.md), including
+[incremental tool arguments](../kimi_k31_api_compat.md#incremental-tool-arguments-2026-12-10).
+
 ## OpenAI-Compatible Server
 
 We currently support the following OpenAI APIs:

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import asyncio
 import json
 from typing import cast
 
@@ -9,6 +10,9 @@ import pytest
 from vllm.entrypoints.generate.base.protocol import DeltaMessage
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionRequest,
+)
+from vllm.entrypoints.openai.chat_completion.stream_processor import (
+    ChatStreamProcessor,
 )
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.entrypoints.openai.responses.utils import build_response_output_items
@@ -127,6 +131,38 @@ def _response(content: str) -> str:
 
 def _tools(*calls: str) -> str:
     return f"{OPEN}tools{SEP}{''.join(calls)}{CLOSE}tools{SEP}"
+
+
+def _stream(parser: KimiK3ToolParser, output: str, chunk_size: int):
+    request = _request()
+    previous_text = ""
+    messages: list[DeltaMessage] = []
+    for chunk_start in range(0, len(output), chunk_size):
+        delta_text = output[chunk_start : chunk_start + chunk_size]
+        current_text = previous_text + delta_text
+        message = parser.extract_tool_calls_streaming(
+            previous_text, current_text, delta_text, [], [], [], request
+        )
+        if message is not None:
+            messages.append(message)
+        previous_text = current_text
+    return messages
+
+
+def _streamed_functions(messages: list[DeltaMessage]) -> list[dict[str, str]]:
+    functions: list[dict[str, str]] = []
+    for message in messages:
+        for call in message.tool_calls or []:
+            assert call.function is not None
+            if call.index == len(functions):
+                assert call.id is not None
+                assert call.function.name is not None
+                functions.append({"name": call.function.name, "arguments": ""})
+            else:
+                assert call.index == len(functions) - 1
+                assert call.function.name is None
+            functions[call.index]["arguments"] += call.function.arguments or ""
+    return functions
 
 
 def test_extract_tool_calls_with_response_and_typed_arguments():
@@ -367,10 +403,16 @@ def test_streaming_split_markers_do_not_leak():
     assert content == "Hi"
     assert OPEN not in content
     assert SEP not in content
-    assert len(tool_deltas) == 1
+    assert len(tool_deltas) == 3
     assert tool_deltas[0].function is not None
     assert tool_deltas[0].function.name == "calc"
-    assert json.loads(tool_deltas[0].function.arguments) == {"x": 1}
+    assert json.loads(
+        "".join(
+            delta.function.arguments or ""
+            for delta in tool_deltas
+            if delta.function is not None
+        )
+    ) == {"x": 1}
 
 
 @pytest.mark.parametrize("chunk_size", [1, 3, 7, 16, 31, 128, 4096])
@@ -379,15 +421,29 @@ def test_streaming_split_markers_do_not_leak():
     [
         _response("answer"),
         "answer" + RESPONSE_CLOSE,
-        _response("answer") + f'{OPEN}tools{SEP}{OPEN}call tool="calc"{SEP}partial',
         _response("answer")
         + _tools(
-            _call("calc", 1, _arg("text", "string", "long value")),
-            _call("calc", 2, _arg("x", "number", "2")),
+            _call(
+                "calc",
+                1,
+                _arg("text", "string", 'quote " slash \\ newline\n'),
+                _arg("bad", "object", "{"),
+            ),
+            _call("calc", 2, _arg("x", "number", "2"), _arg("y", "array", "[1]")),
         ),
         _response("answer") + f"{OPEN}{' ' * 32}tools{SEP}" + _call("calc", 1),
         _response("answer")
         + _tools(_call("calc", 1).replace(f"{CLOSE}call", f"{CLOSE}{' ' * 32}call")),
+        _response("answer")
+        + _tools(
+            _call(
+                "calc",
+                1,
+                _arg("text", "string", "value").replace(
+                    f"{CLOSE}argument", f"{CLOSE}{' ' * 32}argument"
+                ),
+            )
+        ),
         _response("answer") + _tools(f"{OPEN}call!" + _call("calc", 1)),
         _response("answer")
         + _tools(
@@ -400,10 +456,10 @@ def test_streaming_split_markers_do_not_leak():
     ids=[
         "response-only",
         "consumed-response-prefix",
-        "truncated-call",
         "parallel",
         "spaced-tools",
         "spaced-close",
+        "spaced-argument-close",
         "invalid-opener",
         "close-in-attributes",
         "missing-name",
@@ -411,65 +467,381 @@ def test_streaming_split_markers_do_not_leak():
 )
 def test_streaming_call_boundaries(output, chunk_size):
     request = _request()
-    parser = KimiK3ToolParser(_dummy_tokenizer())
     expected = KimiK3ToolParser(_dummy_tokenizer()).extract_tool_calls(output, request)
-    previous_text = ""
-    content = []
-    calls = []
-    for chunk_start in range(0, len(output), chunk_size):
-        delta_text = output[chunk_start : chunk_start + chunk_size]
-        current_text = previous_text + delta_text
-        message = parser.extract_tool_calls_streaming(
-            previous_text, current_text, delta_text, [], [], [], request
-        )
-        if message is not None:
-            content.append(message.content or "")
-            calls.extend(message.tool_calls or [])
-        previous_text = current_text
+    messages = _stream(KimiK3ToolParser(_dummy_tokenizer()), output, chunk_size)
 
-    assert "".join(content) == "answer"
-    assert [call.index for call in calls] == list(range(len(expected.tool_calls)))
-    functions = []
-    for call in calls:
-        assert call.function is not None
-        functions.append(call.function.model_dump())
-    assert functions == [
+    assert "".join(message.content or "" for message in messages) == "answer"
+    assert _streamed_functions(messages) == [
         {"name": call.function.name, "arguments": call.function.arguments}
         for call in expected.tool_calls
     ]
 
 
-def test_streaming_does_not_redecode_completed_calls(monkeypatch):
+def test_streaming_string_arguments_before_call_closes():
+    value = "x" * 4096
+    output = (
+        f'{OPEN}tools{SEP}{OPEN}call tool="calc" index="1"{SEP}'
+        f'{OPEN}argument key="text" type="string"{SEP}{value}'
+    )
+
+    messages = _stream(KimiK3ToolParser(_dummy_tokenizer()), output, 11)
+
+    assert _streamed_functions(messages) == [
+        {"name": "calc", "arguments": '{"text": "' + value}
+    ]
+
+
+def test_streaming_does_not_emit_partial_typed_arguments():
     request = _request()
-    call = _call("calc", 1, _arg("text", "string", "x" * 4096))
-    output = _tools(call) + "trailing output"
     parser = KimiK3ToolParser(_dummy_tokenizer())
-    decode_count = 0
-    original_decode_call = parser._decode_call
-
-    def counted_decode_call(attrs: str, body: str):
-        nonlocal decode_count
-        decode_count += 1
-        return original_decode_call(attrs, body)
-
-    monkeypatch.setattr(parser, "_decode_call", counted_decode_call)
-
     previous_text = ""
-    for chunk_start in range(0, len(output), 11):
-        delta_text = output[chunk_start : chunk_start + 11]
+    chunks = [
+        f'{OPEN}tools{SEP}{OPEN}call tool="calc" index="1"{SEP}',
+        f'{OPEN}argument key="opts" type="object"{SEP}{{"a":',
+        f"1}}{CLOSE}argument{SEP}",
+    ]
+    messages = []
+    for delta_text in chunks:
         current_text = previous_text + delta_text
-        parser.extract_tool_calls_streaming(
-            previous_text=previous_text,
-            current_text=current_text,
-            delta_text=delta_text,
-            previous_token_ids=[],
-            current_token_ids=[],
-            delta_token_ids=[],
-            request=request,
+        messages.append(
+            parser.extract_tool_calls_streaming(
+                previous_text, current_text, delta_text, [], [], [], request
+            )
         )
         previous_text = current_text
 
-    assert decode_count == 1
+    assert messages[1] is None
+    message = messages[2]
+    assert message is not None
+    function = message.tool_calls[0].function
+    assert function is not None
+    assert function.arguments == '"opts": {"a": 1}'
+
+
+@pytest.mark.parametrize("value_type", ["string", "number"])
+def test_streaming_unclosed_argument_respects_call_boundary(value_type):
+    value = "unterminated" if value_type == "string" else "1"
+    output = _tools(
+        f'{OPEN}call tool="calc" index="1"{SEP}'
+        f'{OPEN}argument key="value" type="{value_type}"{SEP}{value}'
+        f"{CLOSE}call{SEP}",
+        _call("calc", 2, _arg("x", "number", "2")),
+    )
+    split_close = len(output.split(f"{CLOSE}call{SEP}", 1)[0]) + len(CLOSE)
+    chunks = [
+        output[:split_close],
+        output[split_close : split_close + len("call")],
+        output[split_close + len("call") :],
+    ]
+    request = _request()
+    parser = KimiK3ToolParser(_dummy_tokenizer())
+    previous_text = ""
+    messages = []
+    for delta_text in chunks:
+        current_text = previous_text + delta_text
+        message = parser.extract_tool_calls_streaming(
+            previous_text, current_text, delta_text, [], [], [], request
+        )
+        if message is not None:
+            messages.append(message)
+        previous_text = current_text
+
+    expected = KimiK3ToolParser(_dummy_tokenizer()).extract_tool_calls(output, request)
+    streamed = _streamed_functions(messages)
+    assert [call["name"] for call in streamed] == ["calc", "calc"]
+    assert [call.function.name for call in expected.tool_calls] == ["calc", "calc"]
+    assert streamed[1]["arguments"] == expected.tool_calls[1].function.arguments
+    if value_type == "string":
+        # String text is streamed before its closing marker arrives.
+        assert json.loads(streamed[0]["arguments"]) == {"value": value}
+    else:
+        assert streamed[0]["arguments"] == expected.tool_calls[0].function.arguments
+
+
+@pytest.mark.parametrize("chunk_size", [1, 3, 7, 4096])
+def test_streaming_stops_at_tools_close(chunk_size):
+    output = (
+        _response("answer")
+        + f'{OPEN}tools{SEP}{OPEN}call tool="calc" index="1"{SEP}'
+        + f'{OPEN}argument key="text" type="string"{SEP}partial'
+        + f"{CLOSE}tools{SEP}"
+        + _call("calc", 2, _arg("x", "number", "2"))
+    )
+
+    messages = _stream(KimiK3ToolParser(_dummy_tokenizer()), output, chunk_size)
+    streamed = _streamed_functions(messages)
+
+    assert streamed == [{"name": "calc", "arguments": '{"text": "partial"}'}]
+    assert all(OPEN not in call["arguments"] for call in streamed)
+    assert all(CLOSE not in call["arguments"] for call in streamed)
+
+
+@pytest.mark.parametrize("chunk_size", [1, 7, 4096])
+def test_duplicate_argument_keys_keep_first_value(chunk_size):
+    output = _tools(
+        _call(
+            "calc",
+            1,
+            _arg("text", "string", "first"),
+            _arg("text", "object", '{"nested": true}'),
+            _arg("x", "number", "3"),
+            _arg("x", "number", "4"),
+        ),
+        _call("calc", 2, _arg("text", "string", "second call")),
+    )
+    expected = ['{"text": "first", "x": 3}', '{"text": "second call"}']
+
+    parser = KimiK3ToolParser(_dummy_tokenizer())
+    streamed = _streamed_functions(_stream(parser, output, chunk_size))
+    assert [call["arguments"] for call in streamed] == expected
+
+    parsed = parser.extract_tool_calls(output, _request())
+    assert [call.function.arguments for call in parsed.tool_calls] == expected
+
+
+@pytest.mark.parametrize("chunk_size", [1, 4096])
+@pytest.mark.parametrize("close", ["call", "tools"])
+def test_unclosed_duplicate_argument_keeps_json_valid(chunk_size, close):
+    output = (
+        f'{OPEN}tools{SEP}{OPEN}call tool="calc" index="1"{SEP}'
+        + _arg("text", "string", "first")
+        + f'{OPEN}argument key="text" type="string"{SEP}discarded'
+        + f"{CLOSE}{close}{SEP}"
+    )
+
+    parser = KimiK3ToolParser(_dummy_tokenizer())
+    streamed = _streamed_functions(_stream(parser, output, chunk_size))
+    assert streamed == [{"name": "calc", "arguments": '{"text": "first"}'}]
+
+
+def test_chat_stream_processor_streams_kimi_k3_tool_arguments():
+    request = _request().model_copy(
+        update={"chat_template_kwargs": {"thinking": False}}
+    )
+    parser = KimiK3DelegatingParser(
+        _dummy_tokenizer(), chat_template_kwargs={"thinking": False}
+    )
+    processor = ChatStreamProcessor(
+        request,
+        parser,
+        enable_auto_tools=True,
+        parser_cls=KimiK3DelegatingParser,
+    )
+    chunks = [
+        RESPONSE_CLOSE,
+        f'{OPEN}tools{SEP}{OPEN}call tool="calc" index="1"{SEP}',
+        f'{OPEN}argument key="code" type="string"{SEP}print(',
+        '"hi")',
+        f"{CLOSE}argument{SEP}"
+        + _arg("code", "string", "discarded")
+        + f"{CLOSE}call{SEP}{CLOSE}tools{SEP}",
+    ]
+    messages = []
+    finish_reason = None
+    for index, chunk in enumerate(chunks, start=1):
+        delta, finish_reason = processor.step(
+            chunk,
+            [index],
+            "stop" if index == len(chunks) else None,
+            [0],
+        )
+        if delta is not None:
+            messages.append(delta)
+
+    assert [
+        call.function.arguments
+        for message in messages
+        for call in message.tool_calls or []
+        if call.function is not None
+    ] == ["{", '"code": "print(', '\\"hi\\")', '"}']
+    assert json.loads(_streamed_functions(messages)[0]["arguments"]) == {
+        "code": 'print("hi")'
+    }
+    assert finish_reason == "tool_calls"
+
+
+def _run_streaming_http_server(env_dict, model, server_args):
+    """Replay an external engine's XTML through the real Chat HTTP endpoint."""
+    import uvicorn
+    from fastapi import FastAPI
+
+    from vllm import AsyncEngineArgs
+    from vllm.config import VllmConfig
+    from vllm.entrypoints.common.cli_args import make_arg_parser
+    from vllm.entrypoints.launchers.render.app_state import init_render_app_state
+    from vllm.entrypoints.openai.chat_completion.api_router import router
+    from vllm.entrypoints.openai.chat_completion.serving import OpenAIServingChat
+    from vllm.entrypoints.serve.exception_handling.register import (
+        init_exception_handler,
+    )
+    from vllm.outputs import CompletionOutput, RequestOutput
+    from vllm.renderers.inputs.preprocess import extract_prompt_components
+    from vllm.utils.argparse_utils import FlexibleArgumentParser
+    from vllm.v1.engine.input_processor import InputProcessor
+
+    async def serve():
+        args = make_arg_parser(FlexibleArgumentParser()).parse_args(
+            ["--model", model, *server_args]
+        )
+        engine_args = AsyncEngineArgs.from_cli_args(args)
+        config = VllmConfig(
+            model_config=engine_args.create_model_config(),
+            structured_outputs_config=engine_args.create_structured_outputs_config(),
+        )
+        app = FastAPI()
+        app.include_router(router)
+        init_exception_handler(app)
+        await init_render_app_state(config, app.state, args)
+        release_call_close = asyncio.Event()
+
+        class ReplayEngine:
+            errored = False
+
+            def __init__(self):
+                self.vllm_config = config
+                self.model_config = config.model_config
+                self.renderer = app.state.online_renderer.renderer
+                self.input_processor = InputProcessor(config, self.renderer)
+
+            def check_admission(self, n):
+                assert n == 1
+
+            async def generate(self, prompt, sampling_params, request_id, **kwargs):
+                prompt_ids = extract_prompt_components(
+                    self.model_config, prompt
+                ).token_ids
+                value = 'print("你好\\world")\n' * 128
+                chunks = [
+                    RESPONSE_CLOSE,
+                    f'{OPEN}tools{SEP}{OPEN}call tool="calc" index="1"{SEP}',
+                    f'{OPEN}argument key="code" type="string"{SEP}',
+                    *[value[start : start + 31] for start in range(0, len(value), 31)],
+                    f"{CLOSE}argument{SEP}"
+                    + _arg("code", "string", "discarded")
+                    + f"{CLOSE}call{SEP}{CLOSE}tools{SEP}",
+                ]
+                for index, text in enumerate(chunks):
+                    final = index == len(chunks) - 1
+                    if final:
+                        await release_call_close.wait()
+                    yield RequestOutput(
+                        request_id=request_id,
+                        prompt=None,
+                        prompt_token_ids=prompt_ids,
+                        prompt_logprobs=None,
+                        finished=final,
+                        outputs=[
+                            CompletionOutput(
+                                index=0,
+                                text=text,
+                                token_ids=self.renderer.get_tokenizer().encode(text),
+                                cumulative_logprob=None,
+                                logprobs=None,
+                                finish_reason="stop" if final else None,
+                            )
+                        ],
+                    )
+
+        app.state.openai_serving_chat = OpenAIServingChat(
+            ReplayEngine(),
+            app.state.openai_serving_models,
+            "assistant",
+            online_renderer=app.state.online_renderer,
+            request_logger=None,
+            chat_template=None,
+            chat_template_content_format="auto",
+            enable_auto_tools=True,
+            tool_parser="kimi_k3",
+        )
+
+        @app.get("/health")
+        async def health():
+            return {"status": "ok"}
+
+        @app.post("/release-call-close")
+        async def release():
+            release_call_close.set()
+            return {"released": True}
+
+        await uvicorn.Server(
+            uvicorn.Config(app, host="127.0.0.1", port=args.port, log_level="warning")
+        ).serve()
+
+    asyncio.run(serve())
+
+
+@pytest.mark.asyncio
+async def test_http_streams_arguments_before_engine_finishes_call():
+    import httpx
+
+    from tests.utils import RemoteOpenAIServerCustom
+    from vllm.transformers_utils.repo_utils import hf_api
+
+    # Only tokenizer/config files are needed: the external engine is replayed.
+    model_path = hf_api().snapshot_download(
+        "Qwen/Qwen3-0.6B", allow_patterns=["*.json", "*.jinja", "*.txt"]
+    )
+    with RemoteOpenAIServerCustom(
+        model_path,
+        [
+            "--served-model-name",
+            "test-model",
+            "--max-model-len",
+            "8192",
+            "--enable-auto-tool-choice",
+            "--tool-call-parser",
+            "kimi_k3",
+        ],
+        _run_streaming_http_server,
+        max_wait_seconds=60,
+    ) as server:
+        async with server.get_async_client() as client, httpx.AsyncClient() as control:
+            tools = _request().tools
+            assert tools is not None
+            stream = await client.chat.completions.create(
+                model="test-model",
+                messages=[{"role": "user", "content": "Call calc with code."}],
+                tools=[tool.model_dump() for tool in tools],
+                stream=True,
+                stream_options={"include_usage": True},
+            )
+            chunks = []
+            try:
+                # The engine cannot send the closing marker until the client
+                # receives argument text. Whole-call buffering times out here.
+                async with asyncio.timeout(10):
+                    async for chunk in stream:
+                        chunks.append(chunk)
+                        if any(
+                            "print(" in (call.function.arguments or "")
+                            for choice in chunk.choices
+                            for call in choice.delta.tool_calls or []
+                        ):
+                            break
+            finally:
+                response = await control.post(server.url_for("release-call-close"))
+                response.raise_for_status()
+            chunks.extend([chunk async for chunk in stream])
+
+    calls = [
+        call
+        for chunk in chunks
+        for choice in chunk.choices
+        for call in choice.delta.tool_calls or []
+    ]
+    assert len(calls) > 2
+    assert calls[0].id and calls[0].function.name == "calc"
+    assert all(call.index == 0 for call in calls)
+    assert json.loads("".join(call.function.arguments or "" for call in calls)) == {
+        "code": 'print("你好\\world")\n' * 128
+    }
+    assert [
+        choice.finish_reason
+        for chunk in chunks
+        for choice in chunk.choices
+        if choice.finish_reason
+    ] == ["tool_calls"]
+    assert chunks[-1].usage.completion_tokens > 0
 
 
 def test_tool_call_ids_are_unique_across_messages():
