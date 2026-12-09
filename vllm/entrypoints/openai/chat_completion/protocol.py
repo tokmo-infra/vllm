@@ -599,7 +599,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
             and is_k31_model_name(data.get("model"))
             and "prompt_cache_options" in data
         ):
-            options = K31PromptCacheOptions.model_validate(data["prompt_cache_options"])
+            options = K31PromptCacheOptions.from_request(data["prompt_cache_options"])
             return {**data, "prompt_cache_options": options.model_dump()}
         return data
 

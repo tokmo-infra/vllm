@@ -5,7 +5,7 @@
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from vllm.exceptions import VLLMValidationError
 
@@ -139,8 +139,19 @@ def is_k31_model_name(name: str | None) -> bool:
 
 
 class K31PromptCacheOptions(BaseModel):
-    mode: Literal["implicit"] = "implicit"
-    ttl: Literal["5m", "1h"] = "5m"
+    mode: Literal["implicit", "explicit"] = "implicit"
+    ttl: Literal["5m", "30m", "1h"] = "5m"
+
+    @classmethod
+    def from_request(cls, value: object) -> "K31PromptCacheOptions":
+        try:
+            return cls.model_validate(value)
+        except ValidationError as error:
+            raise VLLMValidationError(
+                "Invalid value for 'prompt_cache_options'. Expected mode "
+                "'implicit' or 'explicit' and ttl '5m', '30m' or '1h'.",
+                parameter="prompt_cache_options",
+            ) from error
 
     def to_response(self) -> "K31PromptCacheOptions":
         return self

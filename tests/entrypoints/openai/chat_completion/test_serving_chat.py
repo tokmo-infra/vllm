@@ -1016,30 +1016,43 @@ async def test_chat_full_generator_gives_each_choice_parser_the_prompt():
     assert prompts == [[7, 8], [7, 8]]
 
 
-@pytest.mark.parametrize("ttl", ["5m", "1h"])
-def test_k31_chat_cache_options(ttl):
+@pytest.mark.parametrize("model", ["kimi-k3.1-pro", "kimi-k3.1-pro-highspeed"])
+@pytest.mark.parametrize("mode", ["implicit", "explicit"])
+@pytest.mark.parametrize("ttl", ["5m", "30m", "1h"])
+@pytest.mark.parametrize("stream", [False, True])
+def test_k31_chat_cache_options(model, mode, ttl, stream):
     request = ChatCompletionRequest(
-        model="kimi-k3.1-pro",
+        model=model,
         messages=[{"role": "user", "content": "Hello"}],
-        prompt_cache_options={"mode": "implicit", "ttl": ttl},
+        prompt_cache_options={"mode": mode, "ttl": ttl},
+        stream=stream,
     )
     validate_k31_request(request, None)
-    assert request.model_dump()["prompt_cache_options"]["ttl"] == ttl
+    wire = request.model_dump()
+    assert wire["prompt_cache_options"] == {"mode": mode, "ttl": ttl}
+    assert ChatCompletionRequest.model_validate(wire).model_dump() == wire
+    assert "k31_requested_cache_ttl" not in (
+        request.to_sampling_params(32, {}).extra_args or {}
+    )
 
 
 @pytest.mark.parametrize(
-    "options", [{"ttl": "30m"}, {"ttl": "2h"}, {"mode": "explicit"}]
+    "options", [{"ttl": "2h"}, {"mode": "manual"}, {"ttl": 30}, [], None]
 )
-def test_k31_chat_rejects_cache_options_without_an_official_tier(options):
-    with pytest.raises(ValueError, match="ttl|mode"):
+def test_k31_chat_rejects_invalid_cache_options_with_correct_parameter(options):
+    with pytest.raises(VLLMValidationError, match="prompt_cache_options") as error:
         ChatCompletionRequest(
             model="kimi-k3.1-pro",
             messages=[{"role": "user", "content": "hello"}],
             prompt_cache_options=options,
         )
+    assert error.value.parameter == "prompt_cache_options"
 
 
-@pytest.mark.parametrize("options", [None, {}, {"mode": "implicit"}, {"ttl": "1h"}])
+@pytest.mark.parametrize(
+    "options",
+    [None, {}, {"mode": "implicit"}, {"ttl": "1h"}, {"mode": "explicit", "ttl": "30m"}],
+)
 def test_k31_chat_cache_options_do_not_enable_engine_leases(options):
     request = ChatCompletionRequest(
         model="kimi-k3.1-pro",
@@ -1048,6 +1061,50 @@ def test_k31_chat_cache_options_do_not_enable_engine_leases(options):
     )
     params = request.to_sampling_params(32, {})
     assert "k31_requested_cache_ttl" not in (params.extra_args or {})
+
+
+@pytest.fixture(scope="module")
+def cache_options_server():
+    # An alias triggers the K31 request schema; inference uses a small real model.
+    with RemoteOpenAIServer(
+        "Qwen/Qwen3-0.6B",
+        [
+            "--served-model-name",
+            "kimi-k3.1-pro",
+            "--max-model-len",
+            "1024",
+            "--enforce-eager",
+        ],
+    ) as server:
+        yield server
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["implicit", "explicit"])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_k31_chat_cache_options_http(cache_options_server, mode, stream):
+    async with cache_options_server.get_async_client() as client:
+        response = await client.chat.completions.create(
+            model="kimi-k3.1-pro",
+            messages=[{"role": "user", "content": "Reply only OK."}],
+            max_tokens=32,
+            temperature=0,
+            stream=stream,
+            stream_options={"include_usage": True} if stream else None,
+            extra_body={
+                "prompt_cache_options": {"mode": mode, "ttl": "30m"},
+                "chat_template_kwargs": {"enable_thinking": False},
+            },
+        )
+        if stream:
+            chunks = [chunk async for chunk in response]
+            assert any(
+                choice.finish_reason for chunk in chunks for choice in chunk.choices
+            )
+            assert chunks[-1].usage.completion_tokens > 0
+        else:
+            assert response.choices[0].message.content
+            assert response.usage.completion_tokens > 0
 
 
 @pytest.mark.asyncio

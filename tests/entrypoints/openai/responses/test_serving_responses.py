@@ -70,6 +70,7 @@ from vllm.entrypoints.openai.responses.streaming_events import (
     StreamingState,
 )
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
+from vllm.exceptions import VLLMValidationError
 from vllm.inputs import tokens_input
 from vllm.logprobs import Logprob as SampleLogprob
 from vllm.outputs import CompletionOutput, RequestOutput
@@ -269,7 +270,10 @@ def test_k31_responses_cache_options(options, ttl):
     assert result["prompt_cache_options"] == {"mode": "implicit", "ttl": ttl}
 
 
-@pytest.mark.parametrize("options", [None, {}, {"mode": "implicit"}, {"ttl": "1h"}])
+@pytest.mark.parametrize(
+    "options",
+    [None, {}, {"mode": "implicit"}, {"ttl": "1h"}, {"mode": "explicit", "ttl": "30m"}],
+)
 def test_k31_responses_cache_options_do_not_enable_engine_leases(options):
     request = ResponsesRequest(
         model="kimi-k3.1-pro",
@@ -280,17 +284,21 @@ def test_k31_responses_cache_options_do_not_enable_engine_leases(options):
     assert "k31_requested_cache_ttl" not in (params.extra_args or {})
 
 
-@pytest.mark.parametrize("options", [{"ttl": "30m"}, {"mode": "explicit"}])
-def test_k31_responses_rejects_cache_options_without_an_official_tier(options):
-    with pytest.raises(ValidationError, match="prompt_cache_options"):
-        _echoed_response(model="kimi-k3.1-pro", prompt_cache_options=options)
+@pytest.mark.parametrize("mode", ["implicit", "explicit"])
+@pytest.mark.parametrize("ttl", ["5m", "30m", "1h"])
+def test_k31_responses_echo_cache_options(mode, ttl):
+    options = {"mode": mode, "ttl": ttl}
+    result = _echoed_response(model="kimi-k3.1-pro", prompt_cache_options=options)
+    assert result["prompt_cache_options"] == options
 
 
-def test_k31_responses_rejects_unknown_cache_options():
-    with pytest.raises(ValidationError, match="prompt_cache_options"):
+@pytest.mark.parametrize("options", [{"ttl": "2h"}, {"mode": "manual"}, []])
+def test_k31_responses_rejects_unknown_cache_options(options):
+    with pytest.raises(VLLMValidationError, match="prompt_cache_options") as error:
         ResponsesRequest(
-            model="kimi-k3.1-pro", input="hi", prompt_cache_options={"ttl": "2h"}
+            model="kimi-k3.1-pro", input="hi", prompt_cache_options=options
         )
+    assert error.value.parameter == "prompt_cache_options"
 
 
 def test_prompt_cache_options_request_accepts_prewarm() -> None:

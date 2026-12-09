@@ -493,7 +493,7 @@ class ResponsesRequest(OpenAIBaseModel):
         if value is None:
             return value
         if is_k31_model_name(info.data.get("model")):
-            return K31PromptCacheOptions.model_validate(value)
+            return K31PromptCacheOptions.from_request(value)
         return PromptCacheOptionsParam.model_validate(value)
 
     @field_validator("prompt_cache_retention", mode="before")
