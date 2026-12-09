@@ -379,14 +379,14 @@ class Candidate(unittest.TestCase):
         cls.off = cls.renderer(False)
 
     @classmethod
-    def renderer(cls, enabled):
+    def renderer(cls, enabled, *, shared=False):
         settings = {
             "VLLM_GLM53_TOKENIZER_CACHE_GIB": "0.0625",
             "VLLM_GLM53_TOKENIZER_SHARED_PATH": "",
             "VLLM_GLM53_TOKENIZER_CACHE_EPOCH_FILE": "",
         }
         if enabled:
-            settings["VLLM_GLM53_HF_CHAT_SEGMENT_CACHE"] = "1"
+            settings["VLLM_GLM53_HF_CHAT_SEGMENT_CACHE"] = "shared" if shared else "1"
         with patch.dict(os.environ, settings):
             if not enabled:
                 os.environ.pop("VLLM_GLM53_HF_CHAT_SEGMENT_CACHE", None)
@@ -531,6 +531,24 @@ class Candidate(unittest.TestCase):
         self.assertEqual(out["cache_salt"], "alpha")
         for key in self.cache.entries:
             self.assertEqual(len(key), 3)  # shared-readable entries use two fields
+
+    def test_shared_cpu_segments_preserve_engine_namespace(self):
+        renderer = self.renderer(True, shared=True)
+        self.addCleanup(renderer._executor.shutdown)
+        cache = renderer._glm53_native_cache.cache
+        previous = 0
+        for n, salt in enumerate((None, "alpha", "bravo", None)):
+            req = ChatCompletionRequest(cache_salt=salt)
+            result = self.chat(renderer, request=req)
+            self.assertEqual(result, self.chat(self.off, request=req))
+            self.assertEqual(result[1][0].get("cache_salt"), salt)
+            hits = cache.snapshot()["hit_segments"]
+            if n:
+                self.assertGreater(hits, previous)
+            previous = hits
+        changed = [{"role": "user", "content": "distinct unrelated input"}]
+        self.assertEqual(self.chat(renderer, messages=changed),
+                         self.chat(self.off, messages=changed))
 
     def test_timed_wrapper_tokenize_false_and_fallbacks(self):
         async def check():

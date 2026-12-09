@@ -911,8 +911,7 @@ class OnlineRenderer:
                 isinstance(renderer, HfRenderer)
                 and renderer._hf_chat_segment_enabled
                 and isinstance(request, ChatCompletionRequest)
-                and isinstance(request.cache_salt, str)
-                and request.cache_salt
+                and (renderer._hf_chat_shared_domain or bool(request.cache_salt))
                 and not request.echo
                 and not request.return_prompt_text
                 and request.chat_template is None
@@ -920,7 +919,13 @@ class OnlineRenderer:
                 and tok_params._supports_hf_chat_segments()
             ):
                 chat_params = replace(
-                    chat_params, _hf_chat_segment_salt=request.cache_salt
+                    chat_params,
+                    # This key stays inside the process-local tokenizer LRU.
+                    # Never replace the request's engine/Mooncake cache_salt.
+                    _hf_chat_segment_salt=(
+                        "glm53-hf-chat-local" if renderer._hf_chat_shared_domain
+                        else request.cache_salt
+                    ),
                 )
             (conversation,), (engine_input,) = await renderer.render_chat_async(
                 [messages],

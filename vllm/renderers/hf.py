@@ -1231,6 +1231,7 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
         self._apply_chat_template_async = make_async(
             safe_apply_chat_template, executor=self._executor
         )
+        self._hf_chat_shared_domain = envs.VLLM_GLM53_HF_CHAT_SHARED_DOMAIN
         cache = self._glm53_native_cache
         if (
             envs.VLLM_GLM53_HF_CHAT_SEGMENT_CACHE
@@ -1268,7 +1269,7 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
         cache = self._glm53_native_cache
         if (
             salt
-            and prompt.get("cache_salt") == salt
+            and (self._hf_chat_shared_domain or prompt.get("cache_salt") == salt)
             and self._hf_chat_segment_enabled
             and cache is not None
             and params._supports_hf_chat_segments()

@@ -239,6 +239,7 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR: str | None = None
     VLLM_GLM53_TOKENIZER_CACHE_GIB: float = 0
     VLLM_GLM53_HF_CHAT_SEGMENT_CACHE: bool = False
+    VLLM_GLM53_HF_CHAT_SHARED_DOMAIN: bool = False
     VLLM_GLM53_TOKENIZER_CACHE_EPOCH_FILE: str | None = None
     VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS: list[str] | None = None
     VLLM_FLASHINFER_ALLREDUCE_BACKEND: Literal["auto", "trtllm", "mnnvl"] = "auto"
@@ -1946,7 +1947,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Override the directory for the FlashInfer autotune config cache.
     "VLLM_GLM53_TOKENIZER_CACHE_GIB": lambda: float(os.getenv("VLLM_GLM53_TOKENIZER_CACHE_GIB", "0")),
     "VLLM_GLM53_HF_CHAT_SEGMENT_CACHE": lambda: (
-        os.getenv("VLLM_GLM53_HF_CHAT_SEGMENT_CACHE") == "1"
+        os.getenv("VLLM_GLM53_HF_CHAT_SEGMENT_CACHE") in {"1", "shared"}
+    ),
+    "VLLM_GLM53_HF_CHAT_SHARED_DOMAIN": lambda: (
+        os.getenv("VLLM_GLM53_HF_CHAT_SEGMENT_CACHE") == "shared"
     ),
     "VLLM_GLM53_TOKENIZER_CACHE_EPOCH_FILE": lambda: os.getenv("VLLM_GLM53_TOKENIZER_CACHE_EPOCH_FILE", None),
     "VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR": lambda: os.getenv(
@@ -2609,6 +2613,7 @@ def compile_factors() -> dict[str, object]:
         "VLLM_HOT_TAIL_ADMISSION_DIAGNOSTICS",
         "VLLM_GLM53_P_READY_WAIT",
         "VLLM_GLM53_HF_CHAT_SEGMENT_CACHE",
+        "VLLM_GLM53_HF_CHAT_SHARED_DOMAIN",
         "VLLM_DEBUG_LOG_API_SERVER_RESPONSE",
         "VLLM_TUNED_CONFIG_FOLDER",
         "VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR",
