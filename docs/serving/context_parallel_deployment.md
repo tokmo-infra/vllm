@@ -51,6 +51,21 @@ In short, for decode context parallel, try to increase `-tp` size until you get 
 
 Decode context parallel is supported in vLLM, for both MLA and GQA models. Some attention backends also support the combination of decode context parallel and MTP (multi-token prediction) to further accelerate the decoding phase.
 
+### Sparse MLA ShardQ workspace
+
+On supported SM100 configurations with tensor parallel size equal to DCP size,
+sparse MLA ShardQ gathers prefill context into a fixed workspace. If a batch's
+combined prefill context exceeds that workspace, the entire batch uses the
+ordinary DCP execution path. Requests remain eligible for scheduling and retain
+their cached KV; workspace pressure does not turn a cache hit into a miss.
+
+Memory profiling warms the ordinary DCP path at `max_num_batched_tokens`, including
+its communication buffers. Changes to that budget require profiling again when
+the engine restarts. Removing a scheduler workspace cap without the corresponding
+full-batch memory profiling can leave insufficient memory for the first large DCP
+batch. Overflow batches may have higher execution cost, so evaluate both TTFT and
+throughput with mixed cached and uncached long prompts.
+
 ## Technical Discussions
 
 The main discussions happen in the `#sig-context-parallel` channel of [vLLM Slack](https://slack.vllm.ai/).

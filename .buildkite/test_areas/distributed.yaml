@@ -682,6 +682,26 @@ steps:
       commands:
       - pytest -v -s tests/distributed/test_mnnvl_alltoall.py::test_args_dispatch_combine
 
+- label: ":nvidia: (B200) DCP ShardQ workspace fallback"
+  key: dcp-shardq-fallback-2xb200
+  timeout_in_minutes: 30
+  device: b200-k8s
+  working_dir: "/vllm-workspace/"
+  num_devices: 2
+  source_file_dependencies:
+    - .buildkite/test_areas/distributed.yaml
+    - tests/v1/attention/test_dcp_shardq.py
+    - vllm/v1/attention/ops/dcp_shardq/
+    - vllm/v1/attention/ops/dcp.py
+    - vllm/model_executor/layers/attention/mla_attention.py
+    - vllm/model_executor/layers/attention/sparse_mla_attention.py
+  commands:
+    - >-
+      pytest -v -s
+      tests/v1/attention/test_dcp_shardq.py::test_plan_bounds_and_capacity
+      tests/v1/attention/test_dcp_shardq.py::test_profile_run_warms_the_dcp_path
+      tests/v1/attention/test_dcp_shardq.py::test_dsa_layer_runs_dcp_prefill_as_shardq
+
 - label: ":nvidia: (B200) DCP Top-k Merge"
   key: dcp-topk-merge-2xb200
   timeout_in_minutes: 20
