@@ -59,6 +59,21 @@ combined prefill context exceeds that workspace, the entire batch uses the
 ordinary DCP execution path. Requests remain eligible for scheduling and retain
 their cached KV; workspace pressure does not turn a cache hit into a miss.
 
+Set `--attention-config '{"sparse_mla_dcp_workspace_factor":8}'` to reserve
+eight times `max_model_len` tokens of gathered context, plus one page per request
+for rounding. The default factor is 1; the factor must be a positive integer.
+This controls the sum of prefill contexts in a batch, not the maximum length of
+an individual request. It is separate from `sparse_mla_prefill_workspace_factor`,
+which sizes the sparse MLA/indexer prefill buffers.
+
+The gathered-context buffer is shared across layers but allocated on every DCP
+rank. Its bytes per token are the MLA KV row plus the indexer KV row and scales.
+For example, NVFP4 MLA with an MXFP4 indexer uses 420 bytes per token: increasing
+the factor from 1 to 8 at `max_model_len=1048576` adds 2940 MiB per GPU. Restart
+the engine to include the larger allocation in memory profiling before sizing
+the KV cache. Check the resulting KV capacity and peak memory under mixed long
+requests; a larger workspace does not guarantee that every future batch fits.
+
 Memory profiling warms the ordinary DCP path at `max_num_batched_tokens`, including
 its communication buffers. Changes to that budget require profiling again when
 the engine restarts. Removing a scheduler workspace cap without the corresponding

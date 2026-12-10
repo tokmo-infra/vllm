@@ -20,9 +20,9 @@ of the new tokens); the MLA layer then writes the new tokens' MLA rows, which
 every rank computes for all tokens, into its own workspace.
 
 A step runs this way when ShardQ splits its tokens (build_shardq_split) and
-its prefill rows fit the workspace (`max_model_len` tokens of context, plus a
-page per request); a step whose prefill rows need more takes the DCP path
-whole. Its leading
+its prefill rows fit the workspace (`max_model_len` times the configured
+capacity factor, plus a page per request); a step whose prefill rows need more
+takes the DCP path whole. Its leading
 decode rows (rows of at most `1 + num_speculative_tokens` tokens, which the
 indexer scores on its decode path) keep the DCP path within the step; its
 other rows are sharded, including the short prefill pieces that the sparse
@@ -123,12 +123,16 @@ class ContextLayout:
 
 
 def workspace_max_tokens(vllm_config: "VllmConfig") -> int:
-    """Tokens of context the workspace holds: `max_model_len`, so any one
-    request fits. It costs about `mla_row_bytes + index_row_bytes` (plus
-    the index scales) per token on each rank, ~0.7 GB per 1M tokens with a
-    per-tensor `fp8` cache and ~0.5 GB with `nvfp4_ds_mla`. Call it
-    through this module so tests can patch it."""
-    return vllm_config.model_config.max_model_len
+    """Aggregate context capacity used by both memory profiling and planning.
+
+    Each rank reserves the MLA row, index row and index scales per token;
+    `capacity_pages` adds per-request rounding. The default fits any one
+    request without changing the engine's maximum request length.
+    """
+    return (
+        vllm_config.model_config.max_model_len
+        * vllm_config.attention_config.sparse_mla_dcp_workspace_factor
+    )
 
 
 def capacity_pages(max_tokens: int, max_reqs: int) -> int:

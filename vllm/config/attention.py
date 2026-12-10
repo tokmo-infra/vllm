@@ -164,6 +164,14 @@ class AttentionConfig:
     1 + num_speculative_tokens tokens) for `sparse_mla_shard_q` to apply. Below
     it the all-to-all exchanges can cost more than they save."""
 
+    sparse_mla_dcp_workspace_factor: int = Field(default=1, ge=1)
+    """DCP ShardQ gathered-context capacity in multiples of `max_model_len`,
+    plus per-request page padding. This buffer is shared across layers and
+    reserved on each rank during memory profiling. Increasing it can reduce
+    workspace-overflow fallbacks at the cost of KV-cache capacity; it does not
+    change the maximum request length. Batches that exceed the capacity still
+    use ordinary DCP with their cached KV. Requires restarting the engine."""
+
     minimax_m3_indexer_cp: bool = False
     """MiniMax M3 on ROCm with tensor_parallel_size > 1: score the sparse
     indexer context-parallel at decode. Each rank reads 1/TP of the index

@@ -390,14 +390,38 @@ def test_indexer_chunks_read_the_workspace_like_a_replicated_cache(
         assert chunk.total_seq_lens == sum(seq_lens)
 
 
-def test_workspace_holds_a_max_model_len_request():
-    """DCP ShardQ has no capacity knob: the workspace fits one request of
-    `max_model_len` tokens, plus a page of rounding per request."""
+@pytest.mark.parametrize("factor", [None, 1, 2, 8])
+def test_workspace_holds_configured_context_without_extending_model(factor):
+    """The factor grows aggregate context capacity, not single-request limits."""
+    from tests.v1.attention.utils import create_vllm_config
+    from vllm.config import AttentionConfig
     from vllm.v1.attention.ops.dcp_shardq import context as dcp
 
-    config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=131072))
-    assert dcp.workspace_max_tokens(config) == 131072
-    assert dcp.capacity_pages(dcp.workspace_max_tokens(config), 8) == 2048 + 8
+    config = create_vllm_config(model_name=LAYER_MODEL, max_model_len=8192)
+    config.attention_config = AttentionConfig(
+        **({} if factor is None else {"sparse_mla_dcp_workspace_factor": factor})
+    )
+    expected_tokens = 8192 * (factor or 1)
+    assert dcp.workspace_max_tokens(config) == expected_tokens
+    assert dcp.capacity_pages(dcp.workspace_max_tokens(config), 8) == (
+        expected_tokens // PAGE + 8
+    )
+    assert config.model_config.max_model_len == 8192
+    pages = dcp.capacity_pages(dcp.workspace_max_tokens(config), 8)
+    lens = [(8192 - 300, 300)] * (factor or 1)
+    layout = _layout("nvfp4_ds_mla", "mxfp4")
+    assert _build_context(lens, layout, 8, 3, pages) is not None
+    assert _build_context(lens + [(8192 - 300, 300)], layout, 8, 3, pages) is None
+
+
+@pytest.mark.parametrize("factor", [0, -1, 1.5])
+def test_workspace_rejects_invalid_context_capacity(factor):
+    from pydantic import ValidationError
+
+    from vllm.config import AttentionConfig
+
+    with pytest.raises(ValidationError, match="sparse_mla_dcp_workspace_factor"):
+        AttentionConfig(sparse_mla_dcp_workspace_factor=factor)
 
 
 def test_stats_report_paths_since_last_report():
