@@ -2905,6 +2905,7 @@ class MooncakeStoreWorker:
         if not block_hashes or token_len <= 0:
             return MooncakeLookupResult(0)
 
+        total_start = time.perf_counter()
         # Build per-(group, hash) candidate keys expanded across rank namespaces.
         # candidate_meta stores (group, hash_bytes, end_token) for each key slice.
         candidate_keys: list[str] = []
@@ -2945,11 +2946,16 @@ class MooncakeStoreWorker:
             else self._selective_lease.probe
         )
         lookup_start = time.perf_counter()
+        prepare_seconds = lookup_start - total_start
+        self._record_kv_connector_operation(
+            "lookup_prepare", prepare_seconds, len(candidate_keys)
+        )
         try:
             res = exists_fn(candidate_keys)
+            exists_seconds = time.perf_counter() - lookup_start
             self._record_kv_connector_operation(
                 "lookup_exists",
-                time.perf_counter() - lookup_start,
+                exists_seconds,
                 len(candidate_keys),
             )
         except Exception as e:
@@ -2961,6 +2967,13 @@ class MooncakeStoreWorker:
                 num_failed_keys=len(candidate_keys),
             )
             logger.error("Remote connection failed in lookup: %s", e)
+            self._record_kv_connector_operation(
+                "lookup_total",
+                time.perf_counter() - total_start,
+                len(candidate_keys),
+                status="error",
+                num_failed_keys=len(candidate_keys),
+            )
             return MooncakeLookupResult(0)
 
         # A (group, hash) is "present" only when every namespace that will be
@@ -3005,6 +3018,22 @@ class MooncakeStoreWorker:
             hit = dataclasses.replace(
                 hit,
                 older_tail_boundaries=self._older_tail_boundaries(hit, present_tails),
+            )
+        total_seconds = time.perf_counter() - total_start
+        self._record_kv_connector_operation(
+            "lookup_total", total_seconds, len(candidate_keys)
+        )
+        if total_seconds >= 0.5:
+            logger.warning(
+                "Slow Mooncake lookup: tokens=%d, keys=%d, hit_tokens=%d, "
+                "prepare_ms=%.1f, exists_ms=%.1f, resolve_ms=%.1f, total_ms=%.1f",
+                num_tokens,
+                len(candidate_keys),
+                hit.hit_length,
+                prepare_seconds * 1000,
+                exists_seconds * 1000,
+                (total_seconds - prepare_seconds - exists_seconds) * 1000,
+                total_seconds * 1000,
             )
         return hit
 
@@ -3400,6 +3429,7 @@ class LookupKeyClient:
         self.executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="MooncakeLookupClient"
         )
+        self._pending_rpc: Future[MooncakeLookupResult] | None = None
         self._lookups: dict[str, LookupState] = {}
         prefetch_limit = extra_config.get("lookup_prefetch_limit", 0)
         self._prefetch_slots = (
@@ -3466,10 +3496,22 @@ class LookupKeyClient:
         raise RuntimeError("Mooncake lookup client closed")
 
     def _request(self, frames: Sequence[bytes], deadline: float) -> bytes:
-        self._wait_for_socket(zmq.POLLOUT, deadline)
-        self.socket.send_multipart(frames, copy=False, flags=zmq.NOBLOCK)
-        self._wait_for_socket(zmq.POLLIN, deadline)
-        return self.socket.recv(flags=zmq.NOBLOCK)
+        while True:
+            self._wait_for_socket(zmq.POLLOUT, deadline)
+            try:
+                self.socket.send_multipart(frames, copy=False, flags=zmq.NOBLOCK)
+                break
+            except zmq.Again:
+                continue
+        while True:
+            self._wait_for_socket(zmq.POLLIN, deadline)
+            try:
+                return self.socket.recv(flags=zmq.NOBLOCK)
+            except zmq.Again:
+                # POLLIN may refer to a late reply that REQ_CORRELATE drops.
+                # Keep awaiting this request, without resending or extending
+                # its original deadline.
+                continue
 
     def _retention_request(
         self,
@@ -3582,6 +3624,15 @@ class LookupKeyClient:
             self.discard(req_id)
             state = None
         if state is None:
+            # A serial RPC channel cannot start another lookup yet. Defer async
+            # admission instead of spending its timeout in the executor queue
+            # and incorrectly turning local congestion into a cache miss.
+            if (
+                non_block
+                and self._pending_rpc is not None
+                and not self._pending_rpc.done()
+            ):
+                return None
             # Only new lookups are gated; pending ones are bounded by deadline.
             if not self.circuit_breaker.allow():
                 return MooncakeLookupResult(0)
@@ -3593,6 +3644,7 @@ class LookupKeyClient:
                 signature=signature,
                 deadline=deadline,
             )
+            self._pending_rpc = state.future
             self._lookups[req_id] = state
         if state.result is None:
             remaining_s = state.deadline - time.monotonic()
@@ -3608,7 +3660,15 @@ class LookupKeyClient:
                     logger.debug("Mooncake lookup expired for %s", req_id)
                 else:
                     self.circuit_breaker.record_failure()
-                    logger.error("Mooncake lookup failed for %s: %s", req_id, e)
+                    logger.error(
+                        "Mooncake lookup failed for %s: %s "
+                        "(tokens=%d, hashes=%d, timeout_s=%.3f)",
+                        req_id,
+                        str(e) or type(e).__name__,
+                        num_tokens,
+                        len(block_hashes),
+                        self._lookup_timeout_s,
+                    )
                 state.result = MooncakeLookupResult(0)
         result = state.result
         if not non_block:
@@ -3649,6 +3709,8 @@ class LookupKeyClient:
         if self.retention_enabled:
             return False
         assert req_id not in self._lookups
+        if self._pending_rpc is not None and not self._pending_rpc.done():
+            return False
         slots = self._prefetch_slots
         if slots is None or not slots.acquire(blocking=False):
             return False
@@ -3664,6 +3726,7 @@ class LookupKeyClient:
             slots.release()
             return False
         future.add_done_callback(lambda _: slots.release())
+        self._pending_rpc = future
         self._lookups[req_id] = LookupState(
             future=future,
             signature=_lookup_signature(num_tokens, block_hashes),

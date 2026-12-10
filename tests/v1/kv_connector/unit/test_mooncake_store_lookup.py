@@ -26,8 +26,15 @@ LOOKUP_TIMEOUT_S = 0.5
 
 
 @pytest.fixture
+def lookup_peer_type() -> int:
+    return zmq.REP
+
+
+@pytest.fixture
 def lookup_service(
-    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    lookup_peer_type: int,
 ) -> Iterator[tuple[worker.LookupKeyClient, zmq.Socket]]:
     monkeypatch.setattr(worker, "LOOKUP_BREAKER_COOLDOWN_S", 0.5)
     monkeypatch.setattr(
@@ -48,7 +55,7 @@ def lookup_service(
             ),
         )
         context = zmq.Context()
-        peer = context.socket(zmq.REP)
+        peer = context.socket(lookup_peer_type)
         peer.setsockopt(zmq.RCVTIMEO, 2000)
         peer.bind(worker.get_zmq_rpc_path_lookup(config))
         client = worker.LookupKeyClient(config)
@@ -135,6 +142,175 @@ def test_lookup_expiring_in_queue_returns_miss_without_failure(
         finally:
             client.discard("queued")
             release_executor.set()
+
+
+@pytest.mark.parametrize("lookup_service", [3], indirect=True)
+@pytest.mark.parametrize("lookup_peer_type", [zmq.ROUTER])
+@pytest.mark.parametrize("mode", ["blocking", "async", "prefetch"])
+@pytest.mark.parametrize("reply_to_current", [True, False])
+def test_late_reply_during_next_lookup_keeps_waiting_within_deadline(
+    lookup_service: tuple[worker.LookupKeyClient, zmq.Socket],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    mode: str,
+    reply_to_current: bool,
+) -> None:
+    client, peer = lookup_service
+    stale_reply_discarded = threading.Event()
+    errors: list[Exception] = []
+    recv = zmq.Socket.recv
+
+    def observe_recv(socket, *args, **kwargs):
+        try:
+            return recv(socket, *args, **kwargs)
+        except zmq.Again:
+            # Observe the real transport discarding the obsolete correlation
+            # ID. Only then may the external peer deliver the current reply.
+            stale_reply_discarded.set()
+            raise
+
+    monkeypatch.setattr(zmq.Socket, "recv", observe_recv)
+
+    def serve() -> None:
+        try:
+            abandoned = peer.recv_multipart()
+            current = peer.recv_multipart()
+            peer.send_multipart(
+                abandoned[:3] + [encode_lookup_response(MooncakeLookupResult(32))]
+            )
+            assert stale_reply_discarded.wait(5)
+            if reply_to_current:
+                peer.send_multipart(
+                    current[:3] + [encode_lookup_response(MooncakeLookupResult(16))]
+                )
+        except Exception as exc:
+            errors.append(exc)
+
+    server = threading.Thread(target=serve)
+    server.start()
+    try:
+        assert _resolve_lookup(client, "abandoned", mode).hit_length == 0
+        client.executor.submit(lambda: None).result(timeout=5)
+        caplog.clear()
+        with ThreadPoolExecutor(max_workers=1) as requests:
+            result = requests.submit(_resolve_lookup, client, "current", mode).result(5)
+        assert stale_reply_discarded.is_set()
+        assert result.hit_length == (16 if reply_to_current else 0)
+        assert "Resource temporarily unavailable" not in caplog.text
+        assert not client.circuit_breaker.is_open
+        if not reply_to_current:
+            assert "Mooncake lookup failed for current" in caplog.text
+    finally:
+        server.join(10)
+    assert not server.is_alive()
+    assert not errors
+
+
+@pytest.mark.parametrize("lookup_service", [3], indirect=True)
+def test_async_lookup_waiting_for_rpc_slot_keeps_its_full_timeout(
+    lookup_service: tuple[worker.LookupKeyClient, zmq.Socket],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, peer = lookup_service
+    clock = [time.monotonic()]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    first_received = threading.Event()
+    release_first = threading.Event()
+    errors: list[Exception] = []
+
+    def serve() -> None:
+        try:
+            peer.recv_multipart()
+            first_received.set()
+            assert release_first.wait(5)
+            peer.send(encode_lookup_response(MooncakeLookupResult(32)))
+            peer.recv_multipart()
+            peer.send(encode_lookup_response(MooncakeLookupResult(16)))
+        except Exception as exc:
+            errors.append(exc)
+
+    server = threading.Thread(target=serve)
+    server.start()
+    try:
+        assert client.lookup("slow", 128, [], non_block=True) is None
+        assert first_received.wait(5)
+        assert client.lookup("waiting", 128, [], non_block=True) is None
+        clock[0] += LOOKUP_TIMEOUT_S + 1
+        assert client.lookup("slow", 128, [], non_block=True).hit_length == 0
+        client.executor.submit(lambda: None).result(timeout=5)
+        release_first.set()
+        with ThreadPoolExecutor(max_workers=1) as requests:
+            result = requests.submit(
+                _resolve_lookup, client, "waiting", "async"
+            ).result(5)
+        assert result.hit_length == 16
+        assert not client.circuit_breaker.is_open
+    finally:
+        release_first.set()
+        server.join(5)
+    assert not server.is_alive()
+    assert not errors
+
+
+@pytest.mark.parametrize("lookup_service", [3], indirect=True)
+@pytest.mark.parametrize("burst_size", [64, 512])
+def test_async_burst_recovers_after_one_timeout_without_cold_cascade(
+    lookup_service: tuple[worker.LookupKeyClient, zmq.Socket],
+    monkeypatch: pytest.MonkeyPatch,
+    burst_size: int,
+) -> None:
+    client, peer = lookup_service
+    real_clock = time.monotonic
+    clock = [real_clock()]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    first_received = threading.Event()
+    release_first = threading.Event()
+    stop = threading.Event()
+    errors: list[Exception] = []
+
+    def serve() -> None:
+        try:
+            peer.recv_multipart()
+            first_received.set()
+            assert release_first.wait(5)
+            peer.send(encode_lookup_response(MooncakeLookupResult(32)))
+            while not stop.is_set():
+                if peer.poll(100):
+                    peer.recv_multipart()
+                    peer.send(encode_lookup_response(MooncakeLookupResult(16)))
+        except Exception as exc:
+            errors.append(exc)
+
+    server = threading.Thread(target=serve)
+    server.start()
+    try:
+        assert client.lookup("slow", 128, [], non_block=True) is None
+        assert first_received.wait(5)
+        pending = {f"burst-{i}" for i in range(burst_size)}
+        for req_id in sorted(pending):
+            assert not client.prefetch(req_id, 128, [])
+            assert client.lookup(req_id, 128, [], non_block=True) is None
+        clock[0] += LOOKUP_TIMEOUT_S + 1
+        assert client.lookup("slow", 128, [], non_block=True).hit_length == 0
+        client.executor.submit(lambda: None).result(timeout=5)
+        release_first.set()
+        deadline = real_clock() + 15
+        while pending:
+            assert real_clock() < deadline, f"{len(pending)} lookups still waiting"
+            for req_id in sorted(pending):
+                result = client.lookup(req_id, 128, [], non_block=True)
+                if result is not None:
+                    assert result.hit_length == 16
+                    pending.remove(req_id)
+                    client.discard(req_id)
+            assert not client.circuit_breaker.is_open
+            stop.wait(0.001)
+    finally:
+        release_first.set()
+        stop.set()
+        server.join(5)
+    assert not server.is_alive()
+    assert not errors
 
 
 def test_circuit_breaker_reopens_after_failed_retry(

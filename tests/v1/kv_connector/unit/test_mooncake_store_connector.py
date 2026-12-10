@@ -1236,7 +1236,7 @@ def _make_lookup_client(extra_config=None):
 
 
 @pytest.mark.parametrize("limit", [None, 0, 1])
-def test_lookup_prefetch_cap_bounds_in_flight_prefetches(limit):
+def test_lookup_prefetch_cap_shares_rpc_slot_with_scheduler(limit):
     client, sock = _make_lookup_client(
         {} if limit is None else {"lookup_prefetch_limit": limit}
     )
@@ -1245,18 +1245,16 @@ def test_lookup_prefetch_cap_bounds_in_flight_prefetches(limit):
     try:
         assert client.prefetch("first", 48, []) == bool(limit)
         assert client.prefetch("second", 48, []) is False
-        assert "second" not in client._lookups
-        # Scheduler probes bypass the cap.
+        # A scheduler lookup waits for a busy prefetched RPC without spending
+        # its own timeout in the executor queue.
         assert client.lookup("next", 48, [], non_block=True) is None
-        assert "next" in client._lookups
+        gate.set()
         if limit:
-            gate.set()
-            client._lookups["first"].future.result(timeout=5)
-            deadline = time.monotonic() + 5.0
-            while not client.prefetch("later", 48, []):
-                assert time.monotonic() < deadline
-                time.sleep(0.005)
-            client._lookups["later"].future.result(timeout=5)
+            assert client.lookup("first", 48, []).hit_length == 32
+            client.executor.submit(lambda: None).result(timeout=5)
+            assert client.prefetch("later", 48, [])
+            assert client.lookup("later", 48, []).hit_length == 32
+        assert client.lookup("next", 48, []).hit_length == 32
     finally:
         gate.set()
         client.close()
