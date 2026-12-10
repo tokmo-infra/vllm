@@ -908,17 +908,17 @@ def test_gathered_context_step_matches_tp_shardq(cache_dtype, kernel, tmp_path):
 LAYER_MODEL = "deepseek-ai/DeepSeek-V2-Lite-Chat"
 LAYER_HEADS = 16
 LAYER_BLOCK = 4 * PAGE
-# Requests above the decode threshold of 4-8 local heads (1024 query tokens),
+# Requests above the decode thresholds of 4-8 local heads (1024/128 tokens),
 # longer than the top-k so the dense-MHA prefill never applies.
 LAYER_LENS = [(3000, 1100), (0, 2200), (700, 1500)]
 # Prefill steps that run as DCP ShardQ steps. A reordered batch starts with
-# its pieces of at most 1024 tokens, the leading ones of which the sparse MLA
+# its decode-sized pieces first, the leading ones of which the sparse MLA
 # backend takes as (uniform) decodes; the indexer takes them as prefill rows,
 # except one-token decode rows, which keep the DCP path in a mixed step.
 # Every sequence is longer than the top-k, so dense MHA never applies.
 LAYER_STEPS = {
     "long_pieces": LAYER_LENS,
-    "short_and_long_pieces": [(900, 300), (2500, 64), *LAYER_LENS],
+    "short_and_long_pieces": [(2500, 64), (900, 300), *LAYER_LENS],
     "short_pieces_only": [(3000, 700), (2000, 500)],
     "decodes_and_pieces": [(6000, 1), (2100, 1), (900, 300), *LAYER_LENS],
 }
@@ -1085,6 +1085,10 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel):
     torch.accelerator.set_device_index(rank)
     device = torch.device("cuda", rank)
     max_tokens = max(sum(c + n for c, n in lens) for lens in LAYER_STEPS.values())
+    # This layer has 16 heads: TP2 gives eight local heads (threshold 128),
+    # while TP4 gives four (threshold 1024). Keep the fixture reordered for
+    # both; treating a 300-token row as a decode is wrong on the 2-GPU job.
+    decode_threshold = 128 if world == 2 else 1024
     config = create_vllm_config(
         model_name=LAYER_MODEL,
         tensor_parallel_size=world,
@@ -1213,8 +1217,8 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel):
                 monitoring[0] = True
                 metadata = builder.build(0, step)
                 index_metadata = index_builder.build(0, index_step)
-                # Before admitting short pieces, MLA decodes kept the DCP path.
-                assert metadata.num_decodes == _leading(lens, 1024), name
+                assert builder.reorder_batch_threshold == decode_threshold
+                assert metadata.num_decodes == _leading(lens, decode_threshold), name
                 # The indexer scores the one-token rows as decodes, the rest
                 # as prefill rows.
                 assert index_metadata.num_decode_tokens == num_decode_tokens, name
