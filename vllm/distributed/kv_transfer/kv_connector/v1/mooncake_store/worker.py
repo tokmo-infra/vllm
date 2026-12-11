@@ -3359,6 +3359,8 @@ class LookupKeyServer:
 # Consecutive failed lookups that open the breaker, and how long it stays open.
 LOOKUP_BREAKER_FAILURE_THRESHOLD = 3
 LOOKUP_BREAKER_COOLDOWN_S = 30.0
+# Bound queued ordinary async lookups, including the currently running RPC.
+LOOKUP_MAX_OUTSTANDING = 64
 # Reset drains pending saves on the server before replying, so allow longer.
 RESET_TIMEOUT_S = 60.0
 
@@ -3367,7 +3369,7 @@ RESET_TIMEOUT_S = 60.0
 class LookupState:
     future: Future[MooncakeLookupResult]
     signature: tuple[int, int, bytes]
-    deadline: float
+    deadline: float | None = None
     # Freshness runs from when the RPC returned, not when it was queued.
     completed_at: float | None = None
     # Repeated reads of a cached outcome must not update the breaker again.
@@ -3393,9 +3395,6 @@ def _lookup_signature(
 
 class LookupKeyClient:
     """ZMQ client for prefix lookups, session ownership and reset commands."""
-
-    class _LookupExpired(TimeoutError):
-        """The deadline passed while queued, before any RPC was sent."""
 
     retention_enabled = False
 
@@ -3429,7 +3428,7 @@ class LookupKeyClient:
         self.executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="MooncakeLookupClient"
         )
-        self._pending_rpc: Future[MooncakeLookupResult] | None = None
+        self._lookup_slots = threading.BoundedSemaphore(LOOKUP_MAX_OUTSTANDING)
         self._lookups: dict[str, LookupState] = {}
         prefetch_limit = extra_config.get("lookup_prefetch_limit", 0)
         self._prefetch_slots = (
@@ -3585,18 +3584,59 @@ class LookupKeyClient:
         )
 
     def _lookup(
-        self, num_tokens: int, block_hashes: list[BlockHash], deadline: float
+        self,
+        req_id: str,
+        num_tokens: int,
+        block_hashes: list[BlockHash],
+        deadline: float | None,
     ) -> MooncakeLookupResult:
-        if time.monotonic() >= deadline:
-            raise self._LookupExpired("Mooncake lookup expired while queued")
+        now = time.monotonic()
+        if deadline is not None and now >= deadline:
+            return MooncakeLookupResult(0)
+        # The serial worker owns the breaker and starts the async RPC budget
+        # when it takes this request off the queue.
+        if not self.circuit_breaker.allow():
+            return MooncakeLookupResult(0)
+        if deadline is None:
+            deadline = now + self._lookup_timeout_s
         hash_len = len(block_hashes[0]) if block_hashes else 0
-        all_frames = (
+        frames = (
             LOOKUP_MSG,
             num_tokens.to_bytes(4, byteorder="big"),
             hash_len.to_bytes(2, byteorder="big"),
             b"".join(block_hashes),
         )
-        return decode_lookup_response(self._request(all_frames, deadline))
+        try:
+            result = decode_lookup_response(self._request(frames, deadline))
+        except Exception as error:
+            self.circuit_breaker.record_failure()
+            logger.error(
+                "Mooncake lookup failed for %s: %s "
+                "(tokens=%d, hashes=%d, timeout_s=%.3f)",
+                req_id,
+                str(error) or type(error).__name__,
+                num_tokens,
+                len(block_hashes),
+                self._lookup_timeout_s,
+            )
+            return MooncakeLookupResult(0)
+        self.circuit_breaker.record_success()
+        return result
+
+    def _submit_async_lookup(
+        self, req_id: str, num_tokens: int, block_hashes: list[BlockHash]
+    ) -> Future[MooncakeLookupResult] | None:
+        if not self._lookup_slots.acquire(blocking=False):
+            return None
+        try:
+            future = self.executor.submit(
+                self._lookup, req_id, num_tokens, list(block_hashes), None
+            )
+        except RuntimeError:
+            self._lookup_slots.release()
+            return None
+        future.add_done_callback(lambda _: self._lookup_slots.release())
+        return future
 
     def lookup(
         self,
@@ -3624,52 +3664,38 @@ class LookupKeyClient:
             self.discard(req_id)
             state = None
         if state is None:
-            # A serial RPC channel cannot start another lookup yet. Defer async
-            # admission instead of spending its timeout in the executor queue
-            # and incorrectly turning local congestion into a cache miss.
-            if (
-                non_block
-                and self._pending_rpc is not None
-                and not self._pending_rpc.done()
-            ):
-                return None
-            # Only new lookups are gated; pending ones are bounded by deadline.
-            if not self.circuit_breaker.allow():
+            if self.circuit_breaker.is_open:
                 return MooncakeLookupResult(0)
-            deadline = now + self._lookup_timeout_s
-            state = LookupState(
-                future=self.executor.submit(
-                    self._lookup, num_tokens, list(block_hashes), deadline
-                ),
-                signature=signature,
-                deadline=deadline,
-            )
-            self._pending_rpc = state.future
+            if non_block:
+                deadline = None
+                future = self._submit_async_lookup(req_id, num_tokens, block_hashes)
+                if future is None:
+                    return None
+            else:
+                deadline = now + self._lookup_timeout_s
+                future = self.executor.submit(
+                    self._lookup, req_id, num_tokens, list(block_hashes), deadline
+                )
+            state = LookupState(future=future, signature=signature, deadline=deadline)
             self._lookups[req_id] = state
         if state.result is None:
-            remaining_s = state.deadline - time.monotonic()
-            if non_block and not state.future.done() and remaining_s > 0:
+            if non_block and not state.future.done():
                 return None
+            remaining_s = (
+                max(0, state.deadline - time.monotonic())
+                if state.deadline is not None
+                else self._lookup_timeout_s
+            )
             try:
-                state.result = state.future.result(timeout=max(0, remaining_s))
-                self.circuit_breaker.record_success()
-            except Exception as e:
-                # Expiring queued behind other lookups says nothing about the
-                # store; cancel() is True only if the lookup never started.
-                if isinstance(e, self._LookupExpired) or state.future.cancel():
-                    logger.debug("Mooncake lookup expired for %s", req_id)
-                else:
-                    self.circuit_breaker.record_failure()
-                    logger.error(
-                        "Mooncake lookup failed for %s: %s "
-                        "(tokens=%d, hashes=%d, timeout_s=%.3f)",
-                        req_id,
-                        str(e) or type(e).__name__,
-                        num_tokens,
-                        len(block_hashes),
-                        self._lookup_timeout_s,
-                    )
-                state.result = MooncakeLookupResult(0)
+                state.result = state.future.result(timeout=remaining_s)
+            except TimeoutError:
+                # A blocking caller can abandon a lookup that is still queued.
+                # An already started RPC enforces its own deadline on the worker.
+                state.result = (
+                    MooncakeLookupResult(0)
+                    if state.future.cancel()
+                    else state.future.result()
+                )
         result = state.result
         if not non_block:
             self.discard(req_id)
@@ -3706,31 +3732,20 @@ class LookupKeyClient:
         """Start a lookup for a newly added request; a later lookup(req_id)
         reuses it. At most `lookup_prefetch_limit` prefetches are in flight;
         beyond that, returns False and the scheduler looks up as usual."""
-        if self.retention_enabled:
+        if self.retention_enabled or self.circuit_breaker.is_open:
             return False
         assert req_id not in self._lookups
-        if self._pending_rpc is not None and not self._pending_rpc.done():
-            return False
         slots = self._prefetch_slots
         if slots is None or not slots.acquire(blocking=False):
             return False
-        if not self.circuit_breaker.allow():
-            slots.release()
-            return False
-        try:
-            deadline = time.monotonic() + self._lookup_timeout_s
-            future = self.executor.submit(
-                self._lookup, num_tokens, list(block_hashes), deadline
-            )
-        except RuntimeError:  # executor shut down
+        future = self._submit_async_lookup(req_id, num_tokens, block_hashes)
+        if future is None:
             slots.release()
             return False
         future.add_done_callback(lambda _: slots.release())
-        self._pending_rpc = future
         self._lookups[req_id] = LookupState(
             future=future,
             signature=_lookup_signature(num_tokens, block_hashes),
-            deadline=deadline,
         )
         return True
 

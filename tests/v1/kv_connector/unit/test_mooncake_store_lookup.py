@@ -126,22 +126,17 @@ def test_slow_lookup_returns_miss_and_recovers_without_stale_reply(
     assert not errors
 
 
-@pytest.mark.parametrize("mode", ["blocking", "async", "prefetch"])
-def test_lookup_expiring_in_queue_returns_miss_without_failure(
-    lookup_service: tuple[worker.LookupKeyClient, zmq.Socket], mode: str
+def test_blocking_lookup_expiring_in_queue_returns_miss_without_failure(
+    lookup_service: tuple[worker.LookupKeyClient, zmq.Socket],
 ) -> None:
     client, _ = lookup_service
     release_executor = threading.Event()
     client.executor.submit(release_executor.wait)
-    with ThreadPoolExecutor(max_workers=1) as requests:
-        try:
-            result = requests.submit(_resolve_lookup, client, "queued", mode).result(5)
-            assert result.hit_length == 0
-            # The lookup never reached the store, so the breaker stays closed.
-            assert not client.circuit_breaker.is_open
-        finally:
-            client.discard("queued")
-            release_executor.set()
+    try:
+        assert client.lookup("queued", 128, []).hit_length == 0
+        assert not client.circuit_breaker.is_open
+    finally:
+        release_executor.set()
 
 
 @pytest.mark.parametrize("lookup_service", [3], indirect=True)
@@ -207,62 +202,11 @@ def test_late_reply_during_next_lookup_keeps_waiting_within_deadline(
 
 
 @pytest.mark.parametrize("lookup_service", [3], indirect=True)
-def test_async_lookup_waiting_for_rpc_slot_keeps_its_full_timeout(
-    lookup_service: tuple[worker.LookupKeyClient, zmq.Socket],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    client, peer = lookup_service
-    clock = [time.monotonic()]
-    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
-    first_received = threading.Event()
-    release_first = threading.Event()
-    errors: list[Exception] = []
-
-    def serve() -> None:
-        try:
-            peer.recv_multipart()
-            first_received.set()
-            assert release_first.wait(5)
-            peer.send(encode_lookup_response(MooncakeLookupResult(32)))
-            peer.recv_multipart()
-            peer.send(encode_lookup_response(MooncakeLookupResult(16)))
-        except Exception as exc:
-            errors.append(exc)
-
-    server = threading.Thread(target=serve)
-    server.start()
-    try:
-        assert client.lookup("slow", 128, [], non_block=True) is None
-        assert first_received.wait(5)
-        assert client.lookup("waiting", 128, [], non_block=True) is None
-        clock[0] += LOOKUP_TIMEOUT_S + 1
-        assert client.lookup("slow", 128, [], non_block=True).hit_length == 0
-        client.executor.submit(lambda: None).result(timeout=5)
-        release_first.set()
-        with ThreadPoolExecutor(max_workers=1) as requests:
-            result = requests.submit(
-                _resolve_lookup, client, "waiting", "async"
-            ).result(5)
-        assert result.hit_length == 16
-        assert not client.circuit_breaker.is_open
-    finally:
-        release_first.set()
-        server.join(5)
-    assert not server.is_alive()
-    assert not errors
-
-
-@pytest.mark.parametrize("lookup_service", [3], indirect=True)
 @pytest.mark.parametrize("burst_size", [64, 512])
-def test_async_burst_recovers_after_one_timeout_without_cold_cascade(
-    lookup_service: tuple[worker.LookupKeyClient, zmq.Socket],
-    monkeypatch: pytest.MonkeyPatch,
-    burst_size: int,
+def test_async_burst_queues_multiple_lookups_and_starts_each_rpc_budget_on_dispatch(
+    lookup_service: tuple[worker.LookupKeyClient, zmq.Socket], burst_size: int
 ) -> None:
     client, peer = lookup_service
-    real_clock = time.monotonic
-    clock = [real_clock()]
-    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
     first_received = threading.Event()
     release_first = threading.Event()
     stop = threading.Event()
@@ -286,18 +230,20 @@ def test_async_burst_recovers_after_one_timeout_without_cold_cascade(
     try:
         assert client.lookup("slow", 128, [], non_block=True) is None
         assert first_received.wait(5)
-        pending = {f"burst-{i}" for i in range(burst_size)}
-        for req_id in sorted(pending):
-            assert not client.prefetch(req_id, 128, [])
+        pending = [f"burst-{index}" for index in range(burst_size)]
+        assert client.prefetch(pending[0], 128, [])
+        for req_id in pending:
             assert client.lookup(req_id, 128, [], non_block=True) is None
-        clock[0] += LOOKUP_TIMEOUT_S + 1
-        assert client.lookup("slow", 128, [], non_block=True).hit_length == 0
-        client.executor.submit(lambda: None).result(timeout=5)
+        assert len(client._lookups) == worker.LOOKUP_MAX_OUTSTANDING
+        queued = client._lookups[pending[0]].future
+        assert not queued.running()
+        assert client._lookups["slow"].future.result(timeout=3).hit_length == 0
         release_first.set()
-        deadline = real_clock() + 15
+        assert queued.result(timeout=5).hit_length == 16
+        deadline = time.monotonic() + 15
         while pending:
-            assert real_clock() < deadline, f"{len(pending)} lookups still waiting"
-            for req_id in sorted(pending):
+            assert time.monotonic() < deadline, f"{len(pending)} lookups still waiting"
+            for req_id in pending[:]:
                 result = client.lookup(req_id, 128, [], non_block=True)
                 if result is not None:
                     assert result.hit_length == 16
@@ -365,23 +311,29 @@ def test_failed_lookup_counts_once_toward_threshold(
 
 
 @pytest.mark.parametrize("lookup_service", [2], indirect=True)
-def test_lookup_started_after_deadline_does_not_update_breaker(
+def test_discard_queued_lookup_releases_slot_without_updating_breaker(
     lookup_service: tuple[worker.LookupKeyClient, zmq.Socket],
 ) -> None:
     client, _ = lookup_service
     client.circuit_breaker.record_failure()
     release_executor = threading.Event()
     client.executor.submit(release_executor.wait)
+    queued = [f"queued-{index}" for index in range(worker.LOOKUP_MAX_OUTSTANDING)]
     try:
-        assert client.lookup("queued", 128, [], non_block=True) is None
-        # Skip polling past the deadline so the lookup starts late, not cancelled.
-        threading.Event().wait(LOOKUP_TIMEOUT_S + 0.1)
+        for req_id in queued:
+            assert client.lookup(req_id, 128, [], non_block=True) is None
+        assert client.lookup("replacement", 128, [], non_block=True) is None
+        assert "replacement" not in client._lookups
+        cancelled = client._lookups[queued[0]].future
+        client.discard(queued.pop(0))
+        assert cancelled.cancelled()
+        assert client.lookup("replacement", 128, [], non_block=True) is None
+        assert "replacement" in client._lookups
     finally:
+        for req_id in queued + ["replacement"]:
+            client.discard(req_id)
         release_executor.set()
-    client.executor.submit(lambda: None).result(timeout=5)
-    assert client.lookup("queued", 128, [], non_block=True).hit_length == 0
     assert not client.circuit_breaker.is_open
-    # Neither a failure nor a success: the earlier failure still counts.
     assert client.lookup("failed", 128, []).hit_length == 0
     assert client.circuit_breaker.is_open
 
