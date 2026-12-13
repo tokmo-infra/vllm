@@ -68,6 +68,7 @@ from vllm.sampling_params import (
     StructuredOutputsParams,
     ThinkingTokenBudget,
 )
+from vllm.tokenizers.kimi_partial import K31_PARTIAL_HEALING_KEY
 from vllm.utils import random_uuid
 
 if TYPE_CHECKING:
@@ -249,6 +250,7 @@ class ChatCompletionNamedToolChoiceParam(OpenAIBaseModel):
 
 class ChatCompletionRequest(OpenAIBaseModel):
     _k31_global_tool_count: int | None = PrivateAttr(default=None)
+    _k31_partial_space_healing: str | None = PrivateAttr(default=None)
 
     @property
     def template_tools(self) -> list[ChatCompletionToolsParam] | None:
@@ -712,13 +714,15 @@ class ChatCompletionRequest(OpenAIBaseModel):
         if reasoning_effort is not None and "enable_thinking" not in user_kwargs:
             extra_kwargs["enable_thinking"] = reasoning_effort != "none"
 
+        template_kwargs = merge_kwargs(self.chat_template_kwargs, extra_kwargs)
+        template_kwargs.pop(K31_PARTIAL_HEALING_KEY, None)
+        if self._k31_partial_space_healing:
+            template_kwargs[K31_PARTIAL_HEALING_KEY] = self._k31_partial_space_healing
+
         return ChatParams(
             chat_template=self.chat_template or default_template,
             chat_template_content_format=default_template_content_format,
-            chat_template_kwargs=merge_kwargs(
-                self.chat_template_kwargs,
-                extra_kwargs,
-            ),
+            chat_template_kwargs=template_kwargs,
             media_io_kwargs=self.media_io_kwargs,
             # No-tools requests default to tool_choice="none" at the API
             # layer. Collapse that default before rendering, so K3 emits a
@@ -829,6 +833,9 @@ class ChatCompletionRequest(OpenAIBaseModel):
 
         extra_args: dict[str, Any] = dict(self.vllm_xargs or {})
         extra_args.pop("k31_requested_cache_ttl", None)
+        extra_args.pop(K31_PARTIAL_HEALING_KEY, None)
+        if self._k31_partial_space_healing:
+            extra_args[K31_PARTIAL_HEALING_KEY] = self._k31_partial_space_healing
         if self.kv_transfer_params:
             # Pass in kv_transfer_params via extra_args
             extra_args["kv_transfer_params"] = self.kv_transfer_params

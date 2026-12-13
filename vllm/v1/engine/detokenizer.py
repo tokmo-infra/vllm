@@ -14,6 +14,7 @@ from vllm.tokenizers.detokenizer_utils import (
     convert_prompt_ids_to_tokens,
     detokenize_incrementally,
 )
+from vllm.tokenizers.kimi_partial import K31_PARTIAL_HEALING_KEY, PartialSpaceReplay
 from vllm.utils import length_from_prompt_token_ids_or_embeds
 from vllm.utils.gc_utils import gc_untrack, untracked_list
 from vllm.v1.engine import EngineCoreRequest
@@ -75,6 +76,8 @@ class BaseIncrementalDetokenizer(IncrementalDetokenizer, ABC):
         # Stop strings
         params = request.sampling_params
         assert params is not None
+        replay = (params.extra_args or {}).get(K31_PARTIAL_HEALING_KEY)
+        self._partial_space_replay = PartialSpaceReplay(replay) if replay else None
         if params.stop is None:
             self.stop = []
         elif isinstance(params.stop, str):
@@ -123,7 +126,10 @@ class BaseIncrementalDetokenizer(IncrementalDetokenizer, ABC):
         token_offsets = [len(self.output_text)] if self.stop else None
         for new_token_id in new_token_ids:
             self.token_ids.append(new_token_id)
-            self.output_text += self.decode_next(new_token_id)
+            decoded = self.decode_next(new_token_id)
+            if self._partial_space_replay is not None:
+                decoded = self._partial_space_replay.consume(decoded)
+            self.output_text += decoded
             if token_offsets is not None:
                 token_offsets.append(len(self.output_text))
                 marker = self._pending_stop_marker
@@ -309,7 +315,11 @@ class SlowIncrementalDetokenizer(BaseIncrementalDetokenizer):
         self.token_ids.extend(request.prompt_token_ids or [0] * self.prompt_len)
 
         self.skip_special_tokens = params.skip_special_tokens
-        self.spaces_between_special_tokens = params.spaces_between_special_tokens
+        # An empty rewound assistant prefix ends at an XTML special token.
+        # HF's synthetic separator would add a second space before the replay.
+        self.spaces_between_special_tokens = (
+            params.spaces_between_special_tokens and self._partial_space_replay is None
+        )
 
     @property
     def output_token_ids(self) -> list[int]:

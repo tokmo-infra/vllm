@@ -3,11 +3,16 @@
 """Kimi K3.1 API parameters shared by the OpenAI-compatible endpoints."""
 
 from copy import deepcopy
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from pydantic import BaseModel, ValidationError
 
 from vllm.exceptions import VLLMValidationError
+from vllm.tokenizers.kimi_partial import (
+    build_partial_prefix_mask,
+    needs_partial_space_healing,
+    split_partial_space_prefix,
+)
 
 if TYPE_CHECKING:
     from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
@@ -18,8 +23,72 @@ K31_SAMPLING = {"temperature": 1.0, "top_p": 0.95}
 K31_DEFAULT_OUTPUT_TOKENS = 131072
 
 
+def validate_k31_partial_space_healing(
+    request: "ChatCompletionRequest", tokenizer: Any, enabled: bool
+) -> str | None:
+    if not (
+        enabled
+        and request.continue_final_message
+        and request.messages
+        and needs_partial_space_healing(request.messages[-1].get("content"))
+    ):
+        return None
+    content = cast(str, request.messages[-1]["content"])
+    try:
+        _, replay = split_partial_space_prefix(tokenizer, content)
+    except ValueError as exc:
+        raise VLLMValidationError(str(exc), parameter="messages") from exc
+    if not replay:
+        return None
+    for name in ("use_beam_search", "truncate_prompt_tokens", "thinking_token_budget"):
+        value = getattr(request, name, None)
+        if value is not None and value is not False:
+            raise VLLMValidationError(
+                f"K31 partial space healing does not support {name}", parameter=name
+            )
+    if request.structured_outputs is not None or (
+        request.response_format is not None and request.response_format.type != "text"
+    ):
+        raise VLLMValidationError(
+            "Partial continuation with structured output constraints is not supported",
+            parameter="response_format",
+        )
+    if request.bad_words:
+        raise VLLMValidationError(
+            "K31 partial prefix healing does not support bad_words",
+            parameter="bad_words",
+        )
+    if request.allowed_token_ids is not None:
+        try:
+            build_partial_prefix_mask(
+                tokenizer.model._mergeable_ranks,
+                replay.encode("utf-8"),
+                tokenizer.model.n_vocab,
+                request.allowed_token_ids,
+            )
+        except ValueError as exc:
+            raise VLLMValidationError(str(exc), parameter="allowed_token_ids") from exc
+    return replay or None
+
+
+def validate_k31_healed_prompt(tokenizer, prompt_ids: list[int], content: str) -> None:
+    """Reject unhealed PD token reuse instead of replaying input twice."""
+    retained, replay = split_partial_space_prefix(tokenizer, content)
+    # Include the structural boundary. A fixed-size suffix alone cannot detect
+    # extra input tokens when a long whitespace run repeats the same token.
+    tail = tokenizer._encode_text_piece("<|open|>response<|sep|>") + retained
+    if not replay or prompt_ids[-len(tail) :] != tail:
+        raise VLLMValidationError(
+            "K31 partial healing prompt mismatch; use a matching prefill/decode pair",
+            parameter="kv_transfer_params.prompt_token_ids",
+        )
+
+
 def get_k31_stop_marker(
-    tokenizer: "TokenizerLike", prompt_token_ids: list[int] | None
+    tokenizer: "TokenizerLike",
+    prompt_token_ids: list[int] | None,
+    *,
+    continue_final_message: bool = False,
 ) -> list[int] | None:
     """Wait for the response channel only when it is not already open.
 
@@ -27,6 +96,8 @@ def get_k31_stop_marker(
     covers template-level thinking controls without interpreting them twice.
     A marker earlier in conversation history must not enable stops in thinking.
     """
+    if continue_final_message:
+        return None
     marker = tokenizer.encode("<|open|>response<|sep|>", add_special_tokens=False)
     if prompt_token_ids is not None and prompt_token_ids[-len(marker) :] == marker:
         return None

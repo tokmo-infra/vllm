@@ -221,6 +221,45 @@ in a partial request, set `tool_choice: "none"`. These combinations must not
 silently return a fresh JSON object or classify the continuation as reasoning.
 This is a documented remaining difference from the provider's full API.
 
+### Terminal-space continuation repair
+
+K31 can tokenize the final space of `"return a + "` separately. With a
+continuation the native tokenizer can instead encode `" b"` as a single
+token. The opt-in repair lets the model choose that token while returning
+only `"b"` to the caller.
+
+Enable the following processor on both sides of a K31 GPU V2 prefill/decode
+pair with the same local `tiktoken.model`. Keep mixed versions in separate
+router pools. Roll back both sides together.
+
+```sh
+--logits-processors vllm.v1.worker.gpu.sample.logits_processor.kimi_partial:KimiPartialSpaceLogitsProcessor
+```
+
+Only Chat assistant continuations ending in U+0020 trigger the repair.
+The renderer rewinds the final whitespace run to a whole token and UTF-8
+boundary, preserving the original bytes. This includes tabs and line breaks
+before the final space. The original path handles tails exceeding 512 bytes,
+bounding the size of the per-byte vocabulary masks. Ordinary requests,
+newline-only endings and render-only inputs keep their original prompt.
+
+The sampler constrains committed and speculative tokens until the prefix is
+complete. The detokenizer removes the replay before stop matching and SSE
+chunking. Sampled token IDs and logprobs still describe the actual tokens.
+Input usage reflects the rewound prompt. Output usage and token limits include
+replay tokens, so a small budget can end with an empty visible continuation
+and `finish_reason: length`.
+
+Healed requests reject beam search, truncation, bad words, thinking-token
+budgets and incompatible allowed-token lists. Existing partial restrictions
+on structured output and tools still apply. The server rejects mismatched
+prefill prompt IDs. Client template kwargs and `vllm_xargs` cannot enable
+replay.
+
+Test the paired deployment with exact whitespace, stop and streaming checks,
+then run the original code continuation and the protocol and cache suites
+through an isolated gateway.
+
 ## Reproducible deployment bundle
 
 The installer, manifest, CPU and online acceptance scripts are maintained in

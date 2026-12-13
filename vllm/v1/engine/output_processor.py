@@ -23,6 +23,7 @@ from vllm.outputs import (
 )
 from vllm.sampling_params import RequestOutputKind
 from vllm.tokenizers import TokenizerLike
+from vllm.tokenizers.kimi_partial import PartialSpaceReplayError
 from vllm.tracing import (
     SpanAttributes,
     SpanKind,
@@ -851,9 +852,24 @@ class OutputProcessor:
                     req_state.track_weight_version(weight_version)
                 # 2) Detokenize the token ids into text and perform stop checks.
                 num_prev_tokens = req_state.detokenizer.num_output_tokens()
-                stop_string = req_state.detokenizer.update(
-                    new_token_ids, finish_reason == FinishReason.STOP
-                )
+                try:
+                    stop_string = req_state.detokenizer.update(
+                        new_token_ids, finish_reason == FinishReason.STOP
+                    )
+                except PartialSpaceReplayError as exc:
+                    # A mismatched sampler must fail only this request, not the
+                    # shared output loop and every other request in the batch.
+                    stop_string = None
+                    finish_reason = FinishReason.ERROR
+                    stop_reason = "partial_prefix_mismatch"
+                    request_error = RequestError(
+                        code="partial_prefix_mismatch",
+                        message=str(exc),
+                        retryable=False,
+                    )
+                    self._trim_surplus_tokens(
+                        req_state, engine_core_output, num_prev_tokens
+                    )
                 if stop_string:
                     finish_reason = FinishReason.STOP
                     stop_reason = stop_string
@@ -889,7 +905,10 @@ class OutputProcessor:
 
                 if req_state.queue is not None:
                     # AsyncLLM: put into queue for handling by generate().
-                    req_state.queue.put(request_output)
+                    if request_error is not None and req_state.detokenizer is not None:
+                        req_state.queue.put(request_error.to_exception())
+                    else:
+                        req_state.queue.put(request_output)
                 else:
                     # LLMEngine: return list of RequestOutputs.
                     request_outputs.append(request_output)

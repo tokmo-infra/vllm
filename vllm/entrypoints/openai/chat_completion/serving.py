@@ -49,6 +49,8 @@ from vllm.entrypoints.openai.kimi_k31 import (
     K31_DEFAULT_OUTPUT_TOKENS,
     K31_SAMPLING,
     get_k31_stop_marker,
+    validate_k31_healed_prompt,
+    validate_k31_partial_space_healing,
     validate_k31_request,
 )
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
@@ -77,6 +79,7 @@ from vllm.renderers.chat_utils import (
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.sampling_params import BeamSearchParams, SamplingParams
 from vllm.tokenizers import TokenizerLike
+from vllm.tokenizers.kimi_partial import partial_space_healing_enabled
 from vllm.utils.collection_utils import as_list
 from vllm.utils.gc_utils import untracked_list
 from vllm.utils.serial_utils import numpy2base64
@@ -302,6 +305,11 @@ class OpenAIServingChat(GenerateBaseServing):
         if self.is_kimi_k31:
             try:
                 validate_k31_request(request, request.reasoning_effort)
+                request._k31_partial_space_healing = validate_k31_partial_space_healing(
+                    request,
+                    self.renderer.get_tokenizer(),
+                    partial_space_healing_enabled(self.model_config.logits_processors),
+                )
                 if request.tool_choice is not None and not isinstance(
                     request.tool_choice, str
                 ):
@@ -359,6 +367,16 @@ class OpenAIServingChat(GenerateBaseServing):
             return result
 
         conversation, engine_inputs = result
+        if request._k31_partial_space_healing:
+            try:
+                for engine_input in engine_inputs:
+                    validate_k31_healed_prompt(
+                        tokenizer,
+                        self._extract_prompt_components(engine_input).token_ids or [],
+                        cast(str, request.messages[-1]["content"]),
+                    )
+            except VLLMValidationError as exc:
+                return self.create_error_response(exc)
 
         request_id = (
             f"chatcmpl-{self._base_request_id(raw_request, request.request_id)}"
@@ -412,7 +430,9 @@ class OpenAIServingChat(GenerateBaseServing):
                 )
                 if self.is_kimi_k31 and request.stop:
                     sampling_params.stop_after_token_ids = get_k31_stop_marker(
-                        tokenizer, prompt_token_ids
+                        tokenizer,
+                        prompt_token_ids,
+                        continue_final_message=bool(request._k31_partial_space_healing),
                     )
 
             self._log_inputs(
@@ -1098,6 +1118,10 @@ class OpenAIServingChat(GenerateBaseServing):
                 enable_auto_tools=self.enable_auto_tools,
                 parser_cls=self.parser_cls,
             )
+            # A short budget can be spent entirely replaying the input.
+            # Preserve the empty text continuation across JSON and SSE.
+            if request._k31_partial_space_healing and fields.content is None:
+                fields = fields._replace(content="")
             message = self._create_chat_message(
                 role=role,
                 reasoning=fields.reasoning,

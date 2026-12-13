@@ -16,6 +16,12 @@ from vllm.renderers.chat_utils import (
 )
 from vllm.tokenizers.hf import HfTokenizer, ThreadSafeHFTokenizerMixin
 from vllm.tokenizers.kimi_k3_cache import attach_cache
+from vllm.tokenizers.kimi_partial import (
+    K31_PARTIAL_HEALING_KEY,
+    needs_partial_space_healing,
+    partial_space_healing_enabled,
+    split_partial_space_prefix,
+)
 from vllm.utils.async_utils import make_async
 
 from .base import BaseRenderer
@@ -190,7 +196,9 @@ def _normalize_k3_tool_messages(
     return normalized
 
 
-def _apply_k31_partial_template(tokenizer, conversation, kwargs) -> list[int]:
+def _apply_k31_partial_template(
+    tokenizer, conversation, kwargs, *, heal_space: str | bool = False
+) -> list[int]:
     """Keep the native assistant prefix open, with user text encoded ordinarily."""
     if not conversation or conversation[-1].get("role") != "assistant":
         raise VLLMValidationError(
@@ -215,17 +223,34 @@ def _apply_k31_partial_template(tokenizer, conversation, kwargs) -> list[int]:
     # These are native XTML control segments, not a search through user text.
     suffix = []
     for text, structural in (
-        ("<|close|>", True), ("response", False), ("<|sep|>", True),
-        ("<|close|>", True), ("message", False), ("<|sep|>", True),
+        ("<|close|>", True),
+        ("response", False),
+        ("<|sep|>", True),
+        ("<|close|>", True),
+        ("message", False),
+        ("<|sep|>", True),
         ("<|end_of_msg|>", True),
     ):
-        suffix.extend(tokenizer._encode_text_piece(text, allow_special_tokens=structural))
-    if not suffix or prefix_ids[-len(suffix):] != suffix:
+        suffix.extend(
+            tokenizer._encode_text_piece(text, allow_special_tokens=structural)
+        )
+    if not suffix or prefix_ids[-len(suffix) :] != suffix:
         raise VLLMValidationError(
             "Tokenizer does not expose the expected Kimi assistant suffix",
             parameter="messages",
         )
-    return history_ids + prefix_ids[:-len(suffix)]
+    prefix_ids = prefix_ids[: -len(suffix)]
+    if heal_space and needs_partial_space_healing(final["content"]):
+        retained, replay = split_partial_space_prefix(tokenizer, final["content"])
+        original = tokenizer._encode_text_piece(
+            final["content"], allow_special_tokens=False
+        )
+        if prefix_ids[-len(original) :] != original or (
+            isinstance(heal_space, str) and heal_space != replay
+        ):
+            raise VLLMValidationError("K31 partial healing render state mismatch")
+        prefix_ids = prefix_ids[: -len(original)] + retained
+    return history_ids + prefix_ids
 
 
 class KimiK3Renderer(BaseRenderer[HfTokenizer]):
@@ -284,6 +309,11 @@ class KimiK3Renderer(BaseRenderer[HfTokenizer]):
         # user/tool text as ordinary tokens, so we cannot defer to a plain
         # re-tokenization of the rendered string downstream.
         kwargs = params.get_apply_chat_template_kwargs()
+        heal_space = kwargs.pop(K31_PARTIAL_HEALING_KEY, False)
+        if heal_space and not partial_space_healing_enabled(
+            getattr(self.model_config, "logits_processors", None)
+        ):
+            raise VLLMValidationError("K31 partial healing sampler is not enabled")
         _apply_k3_thinking_kwargs(kwargs, self._thinking_efforts)
         if self.model_config.hf_config.model_type == "kimi_k31":
             kwargs.setdefault("thinking_effort", "max")
@@ -292,11 +322,15 @@ class KimiK3Renderer(BaseRenderer[HfTokenizer]):
         if params.response_format is not None:
             kwargs["response_format"] = _dump_k3_template_value(params.response_format)
         kwargs["tokenize"] = True
-        if (
-            self.model_config.hf_config.model_type == "kimi_k31"
-            and kwargs.get("continue_final_message")
+        if self.model_config.hf_config.model_type == "kimi_k31" and kwargs.get(
+            "continue_final_message"
         ):
-            return _apply_k31_partial_template(tokenizer, conversation, kwargs)
+            return _apply_k31_partial_template(
+                tokenizer,
+                conversation,
+                kwargs,
+                heal_space=heal_space,
+            )
         return tokenizer.apply_chat_template(conversation, **kwargs)
 
     def render_messages(
