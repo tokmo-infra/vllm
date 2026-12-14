@@ -1293,7 +1293,11 @@ class EngineCore:
         step = getattr(self.scheduler, "lab_step", None)
         if step is None or os.getenv("GLM_LAB_RESIDENT") != "1":
             raise RuntimeError("not a resident lab scheduler")
-        if self.batch_queue or self.scheduler.has_requests():
+        if (
+            self.batch_queue
+            or self.scheduler.has_requests()
+            or getattr(self, "engines_running", False)
+        ):
             if target == "idle" and action == "status":
                 return {"busy": True}
             raise RuntimeError("engine still busy")

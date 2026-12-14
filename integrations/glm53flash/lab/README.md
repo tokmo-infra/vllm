@@ -11,7 +11,36 @@
 | Mooncake Store 查找策略 | swap store | 原连接、注册内存、租约和缓存 |
 | TP1 BF16 输出投影 | swap gpu，局部重抓 | 主图、网络和其余模型 |
 | 更换整个 P 进程组 | handoff，预先另起一组 P | 独立 D 与共享的外部 KV |
-| 超过启动预算、KV 布局、通信、主图内部算子 | 完整重启 | 仅兼容的磁盘缓存和可选启动计划 |
+| 主模型 FULL 桶内的同接口算子、共享专家流顺序 | swap graph，重抓指定桶或切已有图 | 原图、权重、KV、EP 通信组、草稿图 |
+| 超过启动预算、KV 布局、换通信后端、改变专家分片 | 完整重启 | 仅兼容的磁盘缓存和可选启动计划 |
+
+## DEP16 主图快速迭代
+
+先按下文启动 resident 与 LabWorker。实验者只需要在两个宿主的 planners 目录放同一份受信任的插件，随后在主机发命令。以下均从 lab 目录执行。用 status 的 buckets 选形状，单位为每 rank 的 **padded tokens** 而非全局并发。K5 本次 C32 走 6、12；其他流量按实测重选。
+
+~~~bash
+# 两机分别安装，核对输出摘要一致，不要覆盖旧文件。
+src=examples/mla_projection.py
+sha=$(sha256sum "$src" | cut -d' ' -f1)
+echo "$sha"
+install -m444 "$src" "planners/$sha.py"
+
+# 只在主机操作，默认 C32 冷→热，切到新图后验证实际回放，最后退回基线。
+python -m glm_lab.swap --root ctrlWide graph
+python -m glm_lab.graph_check --root ctrlWide --url http://HEAD_IP:28773/v1/chat/completions \
+  --key-file /auth --out trial.json "$sha:6,12"
+
+# 可在两轮之间反复切换，不重抓；要装下一份代码再 drop。
+python -m glm_lab.swap --root ctrlWide graph "$sha:6,12"
+python -m glm_lab.swap --root ctrlWide graph baseline
+python -m glm_lab.swap --root ctrlWide graph drop
+~~~
+
+用 examples/shared_path.py 的 SERIAL=True 作为共享专家串行对照，改成 False 后另算摘要，检查各桶的 main/aux 次数。examples/shared_activation.py 拆开原有 clamp 融合，演示替换共享专家的激活；examples/mla_projection.py 切换 TP1 BF16 查询投影。它们是验证入口，不是更快的默认配置。辅助流被抓进图不等于已经量出通信与计算重叠时长。
+
+插件约定：prepare(model, sizes) 返回带 signature 与 install() 上下文的计划。准备期只做本地校验，禁止集合通信、永久改权重或替换注册缓存。各 rank 核对签名和描述符后才集体抓图。install 只在预热和抓图期间生效，退出须还原 Python 方法；返回按 token 数索引的实际捕获计数。保留原图与最多一套备选，单次 1–8 个已有 FULL 桶，独立池、沿用隐藏状态和辅助输出地址。drop 等 GPU 完成后释放备选引用。提交只替换目标图表，其他形状、PIECEWISE、eager 和草稿图不变。回放多一个 CPU 计数，无新设备同步；抓图时有预热、同步与额外显存占用。
+
+只用于隔离实验。不要在请求执行中切换；准备不一致全组丢弃，开始执行分布式抓图以后的异常按不确定处理，必须重启实验组。2 GiB 空闲检查只是下限。不得用它跨 ABI 更改通信、虚构命中、放开 EP/DBO/LoRA 或任意改 NVFP4 记录格式。graph_check 只测覆盖、回答和缓存复用，不拿冷/热两波直接比较速度。
 
 ## 热更新与回退
 

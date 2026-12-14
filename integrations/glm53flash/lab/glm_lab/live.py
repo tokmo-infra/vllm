@@ -140,7 +140,7 @@ async def operate(client, size, target, key):
     async def phase(action):
         return await client.call_utility_all_async("lab_step", target, action, key)
 
-    if target not in ("gpu", "store", "idle", "planner") or (
+    if target not in ("gpu", "store", "idle", "planner", "graph") or (
         target == "idle" and key != "status"
     ):
         raise Discarded("unknown operation")
@@ -180,10 +180,20 @@ async def operate(client, size, target, key):
     try:
         prepared = validate(await phase("prepare"), size)
         check_group(prepared)
+        if target == "graph" and len({r["plan"] for r in prepared}) != 1:
+            raise ValueError("different capture plans across ranks")
     except Exception as exc:
         rows = validate(await phase("discard"), size)
         check_group(rows)
         raise Discarded(str(exc)) from exc
-    rows = validate(await phase("commit"), size, key)
+    if target == "graph" and prepared[0]["plan"].startswith("capture:"):
+        # Forward contains collectives. Never enter capture while another rank
+        # could still fail a local preflight, and never retry a failed capture.
+        built = validate(await phase("capture"), size)
+        check_group(built)
+        if len({r["evidence"] for r in built}) != 1:
+            raise RuntimeError("graph coverage differs across ranks")
+    expected = "baseline" if target == "graph" and key == "drop" else key
+    rows = validate(await phase("commit"), size, expected)
     check_group(rows)
     return rows

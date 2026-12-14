@@ -81,6 +81,9 @@ class LabScheduler(AsyncScheduler):
         elif target == "gpu":
             (worker,) = rpc("lab_gpu_step", args=(action, key))
             result.update(worker)
+        elif target == "graph":
+            (worker,) = rpc("lab_graph_step", args=(action, key))
+            result.update(worker)
         elif target == "planner" and self._lab is None:
             result.update(self._wide_planner.run(action, key))
         elif target != "idle" or action != "status":

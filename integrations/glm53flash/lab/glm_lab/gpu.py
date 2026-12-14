@@ -88,6 +88,18 @@ class GraphHead:
 
 
 class LabWorker:
+    def lab_graph_step(self, action, key):
+        import torch
+
+        from .bank import GraphBank
+
+        if os.getenv("GLM_LAB_RESIDENT") != "1":
+            raise RuntimeError("not a lab replica")
+        with torch.inference_mode():
+            if not hasattr(self, "_lab_bank"):
+                self._lab_bank = GraphBank(self.model_runner)
+            return dict(worker_pid=os.getpid(), **self._lab_bank.run(action, key))
+
     def lab_gpu_step(self, action, key):
         import torch
 
