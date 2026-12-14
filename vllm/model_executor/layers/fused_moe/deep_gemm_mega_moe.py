@@ -10,6 +10,7 @@ scales each token by its own FP32 scale.
 """
 
 import math
+import os
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from inspect import signature
@@ -784,7 +785,12 @@ class DeepGemmMegaMoEExperts(nn.Module):
         from vllm.utils.deep_gemm import _import_deep_gemm
 
         deep_gemm = _import_deep_gemm()
+        wide = bool(os.environ.get("K31_EP16_HOSTS"))
         group = get_ep_group().device_group
+        if wide:
+            from vllm.distributed.k31_wide import setup
+
+            group = setup()[0].local_group
         key = (
             id(group),
             torch.accelerator.current_device_index(),
@@ -802,8 +808,8 @@ class DeepGemmMegaMoEExperts(nn.Module):
         if symm_buffer is None:
             args = (
                 group,
-                self.num_experts,
-                self.max_num_tokens,
+                self.num_experts // 2 if wide else self.num_experts,
+                2 * self.max_num_tokens if wide else self.max_num_tokens,
                 self.top_k,
                 self.hidden_size,
                 self.intermediate_size,
@@ -965,6 +971,19 @@ class DeepGemmMegaMoEExperts(nn.Module):
         deep_gemm = _import_deep_gemm()
         fmt = self.weight_format
         symm_buffer = self.get_symm_buffer()
+        if os.environ.get("K31_EP16_HOSTS"):
+            from vllm.distributed.k31_wide import launch
+
+            return launch(
+                self,
+                hidden_states,
+                topk_weights,
+                topk_ids,
+                is_padding,
+                shared_experts,
+                deep_gemm,
+                symm_buffer,
+            )
         kwargs = dict(self._kernel_kwargs)
         block_m_num_tokens = num_tokens
         if fmt == MEGA_MOE_MXFP4_SM90:

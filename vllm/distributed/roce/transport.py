@@ -21,6 +21,8 @@ _ALIGNMENT = 65536
 
 
 class _Endpoint(Protocol):
+    def fixed_pair(self, eager: bool, spin: bool) -> None: ...
+    def stripe(self, stripe: int) -> None: ...
     def info(self) -> dict[str, Any]: ...
     def connect(self, remote: dict[str, Any]) -> None: ...
     def register_job(
@@ -134,7 +136,7 @@ def _aligned_tensor(shape, dtype, device):
 
 @dataclass
 class Transfer:
-    endpoint: _Endpoint
+    endpoint: _PeerEndpoints
     id: int
     send: torch.Tensor
     receive: torch.Tensor
