@@ -7,6 +7,7 @@
   },
   "graph_patch_sha256": "a71637d1209e76cfed106cadeaa6dee17e8284637dbdae6fe7b3bb59ad45a5fd",
   "patch_sha256": {
+    "patches/before_kv_polling.patch": "da19203652a950fe00e201396aa14f5a82d9c1098d0c05494e208afccd95912c",
     "patches/dep16.patch": "43909d32ed1cfe7ff0e15e201c75c7d567727ce1ffecf83e232bb6e1e606180a",
     "patches/dep8-dwdp.patch": "d0f26c4d3f01fe0ef07f17cfba9a351bc2af454c143fe122a40b25389f43f80c",
     "patches/dp2-tp8.patch": "6a7d1f00b7ba8ca08dbe6b152862caa940209f97e186bdedc776db843a4b3f04",

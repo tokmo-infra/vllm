@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parent
 REPO = ROOT.parents[2]
 META = json.loads((ROOT / "manifest.json").read_text())
 WIRE = "distributed/k31_wide.py"
+PD_SOURCE = "distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py"
 
 
 def verify(path: Path, digest: str) -> None:
@@ -69,9 +70,12 @@ def build_overlay(
     for key in expected:
         if key in META["source_hashes"]:
             src = REPO / "vllm" / key
-            verify(src, META["source_hashes"][key])
             (package / key).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(src, package / key)
+            if key == PD_SOURCE:
+                # Historical overlays predate the optional PD polling hook.
+                apply_local(scratch, "patches/before_kv_polling.patch")
+            verify(package / key, META["source_hashes"][key])
     for name in META["profiles"][profile]:
         apply_local(scratch, f"patches/{name}.patch")
 

@@ -774,6 +774,15 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
             self.reqs_to_send[request_id] = (transfer_id, local_block_ids)
 
 
+def _drain_finished(items: set[ReqId]) -> set[ReqId]:
+    # Only the model thread drains these sets. Event loops may add IDs
+    # concurrently, so never iterate or clear a live set.
+    drained: set[ReqId] = set()
+    while items:
+        drained.add(items.pop())
+    return drained
+
+
 class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
     _cache_hit_source = CacheHitSource.P2P
 
@@ -939,6 +948,14 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
         """Get finished and failed sends/recvs from the worker."""
         assert self.connector_worker is not None
         return self.connector_worker.get_transfer_results()
+
+    @property
+    def supports_transfer_polling(self) -> bool:
+        return True
+
+    def poll_transfer_results(self) -> KVConnectorTransferResults:
+        assert self.connector_worker is not None
+        return self.connector_worker.get_transfer_results(poll=True)
 
     def get_block_ids_with_load_errors(self) -> set[int]:
         """Get block IDs whose remote KV load failed."""
@@ -2627,14 +2644,20 @@ class MooncakeConnectorWorker:
 
         return finished_sending_reqs or None, finished_recving_reqs or None
 
-    def get_transfer_results(self) -> KVConnectorTransferResults:
+    def get_transfer_results(self, *, poll: bool = False) -> KVConnectorTransferResults:
         """Get transfers that completed on this specific worker, including
         requests whose remote KV load failed.
 
         The scheduler process (via the MultiprocExecutor) will use this output
         to track which workers are done.
         """
-        finished_sending_reqs, finished_recving_reqs = self.get_finished()
+        if not poll:
+            finished_sending_reqs, finished_recving_reqs = self.get_finished()
+        else:
+            # Avoid round trips to both event loops on every poll. Their
+            # lease maintenance still runs on each normal model step.
+            finished_sending_reqs = _drain_finished(self.finished_sending_reqs)
+            finished_recving_reqs = _drain_finished(self.finished_recving_reqs)
 
         failed_recving_reqs: set[ReqId] = set()
         while True:
