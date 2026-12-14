@@ -1,0 +1,449 @@
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
+@@ -1797,49 +1797,65 @@
+             )
+             await sock.send_multipart((identity, self._encoder.encode(response)))
+             return
+-        if meta.layout_id and not meta.kv_caches_base_addr:
+-            stored = self._lookup_peer_layout(meta)
+-            if stored is None:
++        if self.tp_size==1 and meta.remote_tp_size==4:
++            import json,os
++            peer=(meta.remote_hostname,meta.remote_port,meta.remote_tp_rank,meta.layout_id)
++            if meta.kv_caches_base_addr:
++                self._lab_layouts[peer]=(list(meta.kv_caches_base_addr),list(meta.registered_layer_names),
++                    list(meta.registered_group_indices),list(meta.block_lens),list(meta.kv_block_lens),
++                    list(meta.registered_row_offsets),list(meta.registered_shared_group_ids))
++                with open(f"/runtime/consumer-{os.getpid()}-{meta.remote_tp_rank}.json","w") as f:
++                    json.dump(self._lab_layouts[peer][1:],f)
++            if peer not in self._lab_layouts:
++                await sock.send_multipart((identity,self._encoder.encode(MooncakeXferResponse(
++                    status=MooncakeXferResponseStatus.ERROR,err_msg="Missing TP4 layout"))))
++                return
++            local_regions=[]
++            remote_regions=[]
++        else:
++            if meta.layout_id and not meta.kv_caches_base_addr:
++                stored = self._lookup_peer_layout(meta)
++                if stored is None:
++                    response = MooncakeXferResponse(
++                        status=MooncakeXferResponseStatus.LAYOUT_MISS,
++                        err_msg=(
++                            f"Mooncake KV layout {meta.layout_id:#x} from "
++                            f"{meta.remote_hostname}:{meta.remote_port} is not cached."
++                        ),
++                    )
++                    await sock.send_multipart((identity, self._encoder.encode(response)))
++                    return
++                local_regions, remote_regions = stored
++            else:
++                local_regions, remote_regions, prep_err = self._prepare_transfer_regions(
++                    meta
++                )
++                if prep_err is not None:
++                    response = MooncakeXferResponse(
++                        status=MooncakeXferResponseStatus.ERROR,
++                        err_msg=prep_err,
++                    )
++                    await sock.send_multipart((identity, self._encoder.encode(response)))
++                    return
++            validation_err = _validate_asymmetric_region_lengths(
++                local_regions=local_regions,
++                remote_regions=remote_regions,
++                local_tp_size=self.tp_size,
++                remote_tp_size=meta.remote_tp_size,
++                producer_cache_replicated=self._producer_cache_is_replicated(),
++                total_num_kv_heads=(
++                    None
++                    if self.use_mla or self.kv_cache_config.has_mamba_layers
++                    else self.transfer_topo.total_num_kv_heads
++                ),
++            )
++            if validation_err is not None:
+                 response = MooncakeXferResponse(
+-                    status=MooncakeXferResponseStatus.LAYOUT_MISS,
+-                    err_msg=(
+-                        f"Mooncake KV layout {meta.layout_id:#x} from "
+-                        f"{meta.remote_hostname}:{meta.remote_port} is not cached."
+-                    ),
++                    status=MooncakeXferResponseStatus.ERROR,
++                    err_msg=validation_err,
+                 )
+                 await sock.send_multipart((identity, self._encoder.encode(response)))
+                 return
+-            local_regions, remote_regions = stored
+-        else:
+-            local_regions, remote_regions, prep_err = self._prepare_transfer_regions(
+-                meta
+-            )
+-            if prep_err is not None:
+-                response = MooncakeXferResponse(
+-                    status=MooncakeXferResponseStatus.ERROR,
+-                    err_msg=prep_err,
+-                )
+-                await sock.send_multipart((identity, self._encoder.encode(response)))
+-                return
+-        validation_err = _validate_asymmetric_region_lengths(
+-            local_regions=local_regions,
+-            remote_regions=remote_regions,
+-            local_tp_size=self.tp_size,
+-            remote_tp_size=meta.remote_tp_size,
+-            producer_cache_replicated=self._producer_cache_is_replicated(),
+-            total_num_kv_heads=(
+-                None
+-                if self.use_mla or self.kv_cache_config.has_mamba_layers
+-                else self.transfer_topo.total_num_kv_heads
+-            ),
+-        )
+-        if validation_err is not None:
+-            response = MooncakeXferResponse(
+-                status=MooncakeXferResponseStatus.ERROR,
+-                err_msg=validation_err,
+-            )
+-            await sock.send_multipart((identity, self._encoder.encode(response)))
+-            return
+         expired_reqs: list[ReqId] = []
+         for d_req_id, (transfer_id, _) in meta.req_blocks.items():
+             if transfer_id not in self.reqs_need_send:
+@@ -2048,6 +2064,14 @@
+         local_regions: list[TransferRegion],
+         remote_regions: list[TransferRegion],
+     ) -> tuple[list[int], list[int], list[int], list[ReqId], str | None]:
++        if self.tp_size==1 and agent_meta.remote_tp_size==4:
++            try:
++                from vllm.k31_pd.bridge import send
++                await self.sender_loop.run_in_executor(self._sender_executor,send,self,agent_meta,ready_reqs)
++                return [],[],[],[],None
++            except Exception as e:
++                logger.exception("K31 TP1 -> TP4 transfer failed")
++                return [],[],[],[r for r,_ in ready_reqs],str(e)
+         src_ptrs = []
+         dst_ptrs = []
+         lengths = []
+@@ -2493,6 +2517,23 @@
+             raise RuntimeError("Mooncake batch memory registration failed.")
+
+         self.device_kv_caches = kv_caches
++        if self.tp_size==1:
++            import json, os
++            spec={}
++            for name, cache in kv_caches.items():
++                v=self._layer_specs.get(name)
++                if v is None: continue
++                spec[name]=[type(v).__name__,list(cache.shape),list(cache.stride()),str(cache.dtype),
++                    v.block_size, v.page_size_bytes, str(getattr(v,"shapes",None)), str(getattr(v,"dtypes",None)),
++                    self.kv_cache_config.transfer_group_index_by_layer[name],v.dcp_sharded]
++            with open("/runtime/layout-"+str(os.getpid())+".json","w") as f:
++                json.dump(dict(spec=spec,physical=self._physical_blocks_per_logical_kv_block,
++                    num_blocks=self.kv_cache_config.num_blocks,block=self.block_size,
++                    names=self.registered_layer_names,groups=self.registered_group_indices,
++                    lens=self.block_len_per_layer,kv=self.kv_block_len_per_layer,
++                    offsets=self.region_row_offsets,shared=self.region_shared_groups),f)
++            self._lab_layouts={}
++
+         logger.debug(
+             "registered block_lens=%s kv_block_lens=%s",
+             self.block_len_per_layer,
+diff --git a/vllm/k31_dwdp.py b/vllm/k31_dwdp.py
+new file mode 100644
+--- /dev/null
++++ b/vllm/k31_dwdp.py
+@@ -0,0 +1,79 @@
++"""Inference-only BF16 dense weight sharding for one 8-GPU Kimi prefill replica."""
++import torch
++import torch.distributed as dist
++from vllm.distributed import get_ep_group
++
++def stage_dense(layer):
++    # Never split routed expert banks, KV-B used to construct MLA derived tensors,
++    # or small weights. Keep parameter subclasses and their packed weight loaders.
++    for name, p in layer.named_parameters():
++        if p.dtype != torch.bfloat16 or p.ndim != 2 or p.numel() < (1 << 20):
++            continue
++        if '.experts.' in name or 'kv_b_proj' in name or not name.endswith('.weight'):
++            continue
++        assert p.is_contiguous(), name
++        # Initial padding in the merged projections must remain zero.
++        p.data = torch.zeros_like(p,device='cpu')
++    return layer
++
++class Window:
++    @torch.no_grad()
++    def __init__(self,layers):
++        ep = get_ep_group()
++        self.pg = ep.device_group
++        assert ep.world_size == dist.get_world_size(self.pg) == 8
++        rank = dist.get_rank(self.pg)
++        dev = torch.device('cuda',torch.cuda.current_device())
++        dense = [[(n,p) for n,p in layer.named_parameters() if p.device.type=='cpu'] for layer in layers]
++        sizes = [sum(p.numel() for n,p in group) for group in dense]
++        assert min(sizes)>0 and all(x%8==0 for x in sizes),sizes
++        self.slots=[torch.empty(max(sizes),device=dev,dtype=torch.bfloat16) for _ in range(3)]
++        self.ready=[torch.cuda.Event() for _ in range(3)]
++        self.stream=torch.cuda.Stream()
++        for layer in layers: layer._lab_side=self.stream
++        self.local=[]
++        for i,(group,size) in enumerate(zip(dense,sizes)):
++            buf=self.slots[i%3]
++            offset=0
++            width=size//8
++            shard=torch.empty(width,device=dev,dtype=torch.bfloat16)
++            self.local.append(shard)
++            for name,p in group:
++                assert p.is_contiguous() and p.dtype==torch.bfloat16 and p.ndim==2,name
++                end=offset+p.numel()
++                a,b=max(offset,width*rank),min(end,width*(rank+1))
++                if a<b:
++                    shard[a-width*rank:b-width*rank].copy_(p.detach().view(-1)[a-offset:b-offset])
++                if i in (0,1,2,len(layers)-1):
++                    buf[offset:end].copy_(p.detach().view(-1))
++                p.data=buf[offset:end].view(p.shape)
++                offset=end
++            if i in (0,1,2,len(layers)-1):
++                check=torch.empty_like(buf[:size])
++                dist.all_gather_into_tensor(check,shard,group=self.pg)
++                assert torch.equal(check.view(torch.int16),buf[:size].view(torch.int16)),i
++                del check
++        print('K31 DWDP8 verified',rank,len(layers),'depth=2 total_B',sum(sizes)*2,
++              'local_B',sum(sizes)//4,'slot_B',max(sizes)*2,flush=True)
++    def fetch(self,i):
++        with torch.cuda.stream(self.stream):
++            src=self.local[i]
++            dist.all_gather_into_tensor(self.slots[i%3][:src.numel()*8],src,group=self.pg)
++            self.ready[i%3].record(self.stream)
++    def enter(self,i):
++        main=torch.cuda.current_stream()
++        if i==0:
++            self.stream.wait_stream(main)
++            self.fetch(0)
++            self.fetch(1)
++        main.wait_event(self.ready[i%3])
++        if i+2<len(self.local):
++            # The stream can overwrite slot i-1 only after its last consumer.
++            self.stream.wait_stream(main)
++            self.fetch(i+2)
++
++def install(model):
++    for m in model.modules():
++        if getattr(m,'_use_lab_window',False):
++            assert m.start_layer==0 and m.end_layer==len(m.layers)
++            m._lab_window=Window(m.layers)
+diff --git a/vllm/k31_pd/__init__.py b/vllm/k31_pd/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/vllm/k31_pd/bridge.py b/vllm/k31_pd/bridge.py
+new file mode 100644
+--- /dev/null
++++ b/vllm/k31_pd/bridge.py
+@@ -0,0 +1,157 @@
++"""Dedicated K31 TP1/DCP1 -> TP4/DCP4 lab transfer, one state per TP rank."""
++import threading, math, logging
++import numpy as np
++import torch
++from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
++from vllm.v1.kv_cache_interface import MambaSpec
++
++log=logging.getLogger(__name__)
++_gate=threading.Lock()
++def check(cond,*what):
++    if not cond:raise RuntimeError('K31 layout: '+str(what)[:280])
++
++def mapping(pages,src_stride,dst_stride,rank,tokens=64):
++    # Map each 4-byte word, maintaining the token-major MLA and the two
++    # sections of the blocked MXFP4 indexer independently. Unused bytes read zero.
++    check(0<=rank<4 and src_stride%4==dst_stride%4==0,'stride/rank')
++    gather=np.full(dst_stride//4,-1,dtype=np.int64)
++    r=np.arange(tokens)*4+rank
++    page,slot=divmod(r,tokens)
++    for so,do,width in pages:
++        check(so%4==do%4==0 and 0<=so<=src_stride-tokens*width and
++              0<=do<=dst_stride-tokens*width,'region',so,do,width)
++        sections=(64,4) if width==68 else (width,)
++        for n in sections:
++            check(n%4==0,'width',n)
++            x=(page*src_stride+so+slot*n)[:,None]//4+np.arange(n//4)
++            view=gather[do//4:(do+tokens*n)//4]
++            check((view<0).all(),'overlapping KV regions',do)
++            view[:]=x.flatten()
++            so+=tokens*n
++            do+=tokens*n
++    return gather
++
++def state_slices(shapes,dtypes,alignment,rank):
++    # Conv columns are Q|K|V; cut each weight band on its head boundary.
++    # The recurrent state is [heads, K, V] and needs a single head range.
++    (channels,steps),(heads,k,v)=shapes
++    check(channels==3*heads*k and v==k and heads%4==0 and steps<=16,'DS layout',shapes)
++    conv=channels*steps*dtypes[0].itemsize
++    recur=heads*k*v*dtypes[1].itemsize
++    def align(n):return (n+alignment-1)//alignment*alignment
++    span=conv//12
++    parts=[((4*i+rank)*span,i*span,span) for i in range(3)]
++    parts.append((align(conv)+rank*(recur//4),align(conv//4),recur//4))
++    return parts
++
++def build(c,m,layout):
++    rb,names,groups,strides,sizes,offsets,shared=layout
++    loc=c.registered_layer_names
++    check(len(set(names))==len(names) and set(names)==set(loc),'name mismatch',len(names),len(loc),list(set(names)^set(loc))[:3])
++    check(len(names)==len(rb)==len(groups)==len(strides)==len(sizes)==len(offsets),'region lengths')
++    k=m.remote_tp_rank
++    sf=c._physical_blocks_per_logical_kv_block
++    ma=[];att=[];fixed=None;storage=None
++    for j,name in enumerate(names):
++        i=loc.index(name)
++        spec=c._layer_specs[name]
++        gid=c.registered_group_indices[i]
++        check(groups[j]>=0 and gid>=0,'shared group',name)
++        sb=c.kv_caches_base_addr[i]
++        stride=c.block_len_per_layer[i]
++        size=c.kv_block_len_per_layer[i]
++        check(strides[j]>=sizes[j]>0 and stride>=size>0,'invalid page',name)
++        if isinstance(spec,MambaSpec):
++            parts=state_slices(spec.shapes,spec.dtypes,spec.state_alignment,k)
++            for a,b,n in parts:check(a+n<=size and b+n<=sizes[j],'state too large',name,size,sizes[j])
++            ma.append((gid,groups[j],sb,rb[j],stride,strides[j],parts))
++        else:
++            so,do=c.region_row_offsets[i],offsets[j]
++            check(so>=0 and do>=0 and size==4*sizes[j] and size%12288==0,'MLA',name,so,do,size,sizes[j])
++            check(spec.dcp_sharded and spec.block_size==12288 and sf==1,'dcp',name,spec.block_size,sf)
++            w=size//12288
++            check(w in (352,68,576,656),'cache dtype',name,w)
++            key=(gid,groups[j],sb-so,rb[j]-do,stride,strides[j])
++            if fixed is None:
++                fixed=key
++                storage=c.device_kv_caches[name].untyped_storage()
++            check(fixed==key,'MLA not a packed row',name,gid,groups[j],stride,strides[j])
++            att.append((so,do,w))
++    check(fixed and ma and att,'missing groups',len(ma),len(att))
++    gid,rid,base,remote,ss,ds=fixed
++    check(base==storage.data_ptr(),'source base')
++    order=np.full(ds//4,-1,dtype=np.int32)
++    for so,do,width in att:
++        check(so%4==do%4==0 and 0<=so<=ss-12288*width and 0<=do<=ds-3072*width,'bound',width)
++        view=order[do//4:do//4+3072*width//4]
++        check((view<0).all(),'overlap')
++        token=np.arange(3072,dtype=np.int32)*4+k
++        if width==68:
++            # A 64-token MXFP4 physical page has its scales after the values.
++            unit=64
++            q,r=divmod(token,unit)
++            packed=view.reshape(-1,17*unit)
++            packed[:,:16*unit]=((so//4+q*17*unit+r*16)[:,None]+np.arange(16)).reshape(-1,16*unit)
++            packed[:,16*unit:]=(so//4+q*17*unit+16*unit+r).reshape(-1,unit)
++        else:
++            u=width//4
++            view[:]=((so//4+token*u)[:,None]+np.arange(u)).reshape(-1)
++    rows=1
++    dev=c.device_kv_caches[names[0]].device
++    check(order.max()<ss//4 and order.min()>=-1,'index range')
++    pad=np.flatnonzero(order<0)
++    order[pad]=0
++    indices=torch.as_tensor(order,device=dev)
++    holes=torch.as_tensor(pad,device=dev) if pad.size else None
++    if not hasattr(c,'_lab_stage'):
++        stage=torch.empty((rows,ds//4),dtype=torch.int32,device=dev)
++        check(c.engine.batch_register_memory([stage.data_ptr()],[stage.nbytes])==0,'stage registration')
++        c._lab_stage=stage
++    check(c._lab_stage.nbytes==rows*ds,'D stride change')
++    return ma,fixed,storage,indices,holes,rows
++
++def pair(src,dst):
++    # D may have an earlier prefix. A destination page is filled only once.
++    if not dst:return []
++    check(len(src)>=len(dst),'prefix',len(src),len(dst))
++    return list(zip(src[-len(dst):],dst))
++
++@torch.inference_mode()
++def send(c,m,requests):
++    with _gate:
++        peer=(m.remote_hostname,m.remote_port,m.remote_tp_rank,m.layout_id)
++        if not hasattr(c,'_lab_plans'):c._lab_plans={}
++        if peer not in c._lab_plans:
++            c._lab_plans[peer]=build(c,m,c._lab_layouts[peer])
++        ma,fixed,storage,indices,holes,rows=c._lab_plans[peer]
++        gid,rid,base,remote,ss,ds=fixed
++        session=f'{m.remote_hostname}:{m.remote_port}'
++        def submit(src,dst,lens):
++            if src:
++                rc=c._send_blocks(session,src,dst,lens)
++                check(rc==0,'RDMA write',rc)
++        for req,send_meta in requests:
++            _,rb=m.req_blocks[req]
++            if not rb or not any(rb):continue
++            lb=send_meta.local_block_ids
++            check(len(lb)==len(rb)==len(c.kv_cache_config.transfer_groups),'groups')
++            src=[];dst=[];lens=[]
++            for sg,dg,sa,da,sp,dp,parts in ma:
++                x=[a for a in lb[sg] if a!=NULL_BLOCK_ID]
++                y=[a for a in rb[dg] if a!=NULL_BLOCK_ID]
++                for u,v in pair(x,y):
++                    check(0<=u<c.kv_cache_config.num_blocks and v>=0,'state page')
++                    for a,b,n in parts:
++                        src.append(sa+u*sp+a);dst.append(da+v*dp+b);lens.append(n)
++            submit(src,dst,lens)
++            check(bool(rb[rid]) or bool(src),'no valid pages')
++            for u,v in pair(lb[gid],rb[rid]):
++                check(0<=u<c.kv_cache_config.num_blocks and v>=0,'attention block')
++                stage=c._lab_stage
++                begin=u*rows*ss
++                check(begin+rows*ss<=storage.nbytes(),'source storage')
++                a=torch.empty(0,dtype=torch.int32,device=stage.device).set_(storage,begin//4,(rows,ss//4),(ss//4,1))
++                torch.index_select(a.view(-1),0,indices,out=stage.view(-1))
++                if holes is not None:stage.index_fill_(1,holes,0)
++                torch.cuda.current_stream().synchronize()
++                submit([stage.data_ptr()],[remote+v*rows*ds],[rows*ds])
+diff --git a/vllm/model_executor/model_loader/base_loader.py b/vllm/model_executor/model_loader/base_loader.py
+--- a/vllm/model_executor/model_loader/base_loader.py
++++ b/vllm/model_executor/model_loader/base_loader.py
+@@ -120,6 +120,8 @@
+                 finalize_layerwise_processing(model, model_config)
+
+             process_weights_after_loading(model, model_config, target_device)
++            from vllm.k31_dwdp import install
++            install(model)
+             log_online_quantization_time(vllm_config)
+
+             gc.collect()
+diff --git a/vllm/models/kimi_k3/nvidia/model.py b/vllm/models/kimi_k3/nvidia/model.py
+--- a/vllm/models/kimi_k3/nvidia/model.py
++++ b/vllm/models/kimi_k3/nvidia/model.py
+@@ -990,6 +990,8 @@
+
+         # Attention.
+         hidden_states = self._run_self_attn(positions, hidden_states)
++        if hasattr(self,'_lab_side'):
++            torch.cuda.current_stream().wait_stream(self._lab_side)
+
+         # GEMM-RS returns the local sequence shard; standard O-proj preserves M.
+         if self.use_sequence_parallel and hidden_states.shape[0] == M:
+@@ -1096,15 +1098,17 @@
+             )
+
+         def get_layer(prefix: str):
+-            return KimiDecoderLayer(
++            from vllm.k31_dwdp import stage_dense
++            return stage_dense(KimiDecoderLayer(
+                 config,
+                 vllm_config,
+                 prefix,
+                 aux_stream=aux_stream,
+                 run_gemm_rs_ar=self.run_gemm_rs_ar,
+                 topk_indices_buffer=self.topk_indices_buffer,
+-            )
+-
++            ))
++
++        self._use_lab_window = True
+         self.start_layer, self.end_layer, self.layers = make_layers(
+             config.num_hidden_layers,
+             get_layer,
+@@ -1300,6 +1304,7 @@
+             self.layers[self.start_layer : self.end_layer],
+             start=self.start_layer,
+         ):
++            self._lab_window.enter(layer_idx)
+             hidden_states, prefix_sum, residual = layer(
+                 positions=positions,
+                 hidden_states=hidden_states,
