@@ -642,6 +642,10 @@ class KVConnectorBase_V1(ABC):
         """
         pass
 
+    def lookup_hit_deadline(self, request: "Request", now: float) -> float | None:
+        """Return a completed hit's monotonic expiry without initiating a lookup."""
+        return None
+
     def on_new_request(self, request: "Request") -> None:
         """Called by the scheduler when a new request is added.
 
