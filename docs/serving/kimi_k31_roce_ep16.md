@@ -34,6 +34,43 @@ The supported shape is K3.1 with 896 routed experts, top 16, hidden size
 a different expert mapping or enable it on a shared worker.
 
 The measured run used an isolated deployment overlay with fixed addresses.
-The source integration adds an opt-in switch and address checks. The
-inference-engine experimental branch contains the measured implementation,
-patch checksums and the separate historical profiles.
+The source integration adds an opt-in switch and address checks.
+
+## Reproducing the measured files
+
+The replay tool reconstructs the tested source files in an empty destination.
+It verifies the input source, patch and template SHA-256 digests, substitutes
+the two host addresses locally, and compiles the generated Python files for
+syntax checks. It does not start workers or require a GPU.
+
+Use the source checkout containing this document. Supply the SM100 SiTU
+header from the DeepGEMM revision pinned in the manifest after applying the
+fixed-cost patch and before applying the replay reset. Keep the output
+directory outside the checkout. Provide the two host IPs in EP rank order.
+
+```bash
+tool=tools/ep_kernels/k31_ep16/replay.py
+.venv/bin/python "$tool" decode-dp2 --header "$HEADER" \
+    --hosts "$FIRST_HOST" "$SECOND_HOST" --destination "$OUTPUT/decode"
+.venv/bin/python "$tool" prefill-dep8-dwdp --header "$HEADER" \
+    --destination "$OUTPUT/prefill"
+.venv/bin/python "$tool" probes --destination "$OUTPUT/probes"
+```
+
+| Profile | Files reconstructed |
+| --- | --- |
+| `decode-dp2` | DP2 with TP8 and DCP8 per node, EP16 across both nodes |
+| `decode-dp4` | DP4 with TP4 and DCP4 per group, EP16 across both nodes |
+| `decode-dp4-fold` | DP4 with the KV layout adapter for TP8 prefill |
+| `decode-dep16` | One attention rank per GPU, with EP16 and a KV adapter |
+| `prefill-dep8-dwdp` | DEP8, dense weight sharding and prefetch, and KV transfer |
+| `probes` | Six standalone operator and layer benchmark scripts |
+
+Each model profile emits files relative to the vLLM package directory.
+The measured patches assume the original production source underneath
+the overlay. Use one profile at a time in an isolated test deployment.
+The historical decode overlays enter the wide path unconditionally.
+Some KV adapters also write layout diagnostics under `/runtime`. Keep that
+directory private. The benchmark scripts expect a model under `/model`,
+a writable `/work`, and distributed launch parameters. The archive contains
+no weights, host addresses, driver settings or benchmark traffic.

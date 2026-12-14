@@ -1,0 +1,122 @@
+{
+  "deepgemm": {
+    "after": "28095ef97f6f3b5e5069621023f7600a306b37b73003d53536d90c09792d6327",
+    "before": "f450dbbaa76bcf75006ee37bcdcc9537c88fca6ac51cb3b07c9f88e6dbe5370e",
+    "header": "third_party/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe_situ.cuh",
+    "upstream": "0f7698fe89811f5626266a1b79a53d1014b91cf0"
+  },
+  "graph_patch_sha256": "a71637d1209e76cfed106cadeaa6dee17e8284637dbdae6fe7b3bb59ad45a5fd",
+  "patch_sha256": {
+    "patches/dep16.patch": "43909d32ed1cfe7ff0e15e201c75c7d567727ce1ffecf83e232bb6e1e606180a",
+    "patches/dep8-dwdp.patch": "d0f26c4d3f01fe0ef07f17cfba9a351bc2af454c143fe122a40b25389f43f80c",
+    "patches/dp2-tp8.patch": "6a7d1f00b7ba8ca08dbe6b152862caa940209f97e186bdedc776db843a4b3f04",
+    "patches/dp4-tp4.patch": "4eb93761741b7a543386e149fbda57ef17976e25efe2b28ba3a1e97bd666411c",
+    "patches/ep16-common.patch": "3a92c318b207b68b1c045ef214a312043fecc26834aae58b59237103cd24a736",
+    "patches/fold-p8-d4.patch": "23b66f7f13d8a3fa78022fa4fb8067538042841fa1a009ffb9a1751063d481fc",
+    "probes/alone.patch": "11b93a58a510bf0dd2b2ea361645d2aaec3a17a746c5e59f34febc855891af73",
+    "probes/corebench.patch": "89ffa3b3b233c310aaed119d9c8339cad8178625aa02d7f03772d41d21a723f5",
+    "probes/full.patch": "0e4a0255b57a47f5c85839a7328e3c6405f6ac7f3e7fae23da2ed843dab1da24",
+    "probes/mix.patch": "f6a7a26238b139e5ba71b5c2e0c493c99ce2c422af3d959b04160eff3254cb95",
+    "probes/prefill.patch": "53d931009bea4a3e745788feb30c99b2bc602d4f9254907fc34c5c6fbec060e0",
+    "probes/probe.patch": "781e36e988d34889b0ffb5237235ed623c53e8c5bf0d5a025e6dd46ce5cc15e1"
+  },
+  "probe_hashes": {
+    "alone.py": "743d5108c1417d014511b67ccbe7fa9715cbf7bad1378bb94e14cc10c83f188d",
+    "corebench.py": "aadf0e244249b2d7016b31161d362dee0b7797afeca32312331bfb6131ea4583",
+    "full.py": "f813fa1eb30dc858e06ece4dafd495f525c5f5b0f333bf1e2819fb21fd55b48a",
+    "mix.py": "99c5823b8822e9d5750869f4793e7c6081a1fee1d2f521d518953feb4740d56e",
+    "prefill.py": "8186bca02fc781100e26c88ba4e00a2cf08347cbb42093dd435f8e34884520f5",
+    "probe.py": "7c0dd6980b1a2770101ebd70a88e1924f727d95c5eda086228e0c3b5f9ef8761"
+  },
+  "profiles": {
+    "decode-dep16": [
+      "ep16-common",
+      "dep16"
+    ],
+    "decode-dp2": [
+      "ep16-common",
+      "dp2-tp8"
+    ],
+    "decode-dp4": [
+      "ep16-common",
+      "dp2-tp8",
+      "dp4-tp4"
+    ],
+    "decode-dp4-fold": [
+      "ep16-common",
+      "dp2-tp8",
+      "dp4-tp4",
+      "fold-p8-d4"
+    ],
+    "prefill-dep8-dwdp": [
+      "dep8-dwdp"
+    ]
+  },
+  "source_hashes": {
+    "distributed/hierarchical_mega_moe.py": "3f209a6966b6356cc87aa5185cea9bc3411c47f14156da50fc6558d3693d8152",
+    "distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py": "1642f38c94c8e8171d72567926558e9fb10da99445539a96fbbbce3d4649a785",
+    "distributed/megamoe_rdma_ops.py": "061a82d3a407dafc1af8378358172fd56993cfc9003298d12638d7a3ba49fc9a",
+    "distributed/megamoe_transport.py": "1acee3fd8e4c04059cbc1ddab1816dc35154553d4be94067c5017ef643656a7b",
+    "distributed/roce/__init__.py": "e3c55cbb0d7a8bd47df6f3378835644645f5d3bc89b45793b5d5a02d013e5c58",
+    "distributed/roce/transport.py": "2b3d90977fad4e5bcb318c2b62fe1cab928f08f9cdae5c90f5d3704802cbd630",
+    "distributed/roce/verbs.cpp": "bd1dda05a03bf9df9576b4606a48c889f90600fb119bf5b3b67598f954e341f8",
+    "model_executor/layers/fused_moe/deep_gemm_mega_moe.py": "e07efe8a27fe065ee9a6718bf0021f300b122521e4ed02e4baff54e81c90cbff",
+    "model_executor/model_loader/base_loader.py": "b83362342b7d2d610aa7e78c29e2ad46f143177c712d65c5acec4bbe16c820ba",
+    "models/kimi_k3/nvidia/model.py": "d2ecac4865a155ff54715743704095fddbb8009e3f20efbcbddec040ca46b1ae"
+  },
+  "template_hashes": {
+    "decode-dep16": {
+      "distributed/hierarchical_mega_moe.py": "3f209a6966b6356cc87aa5185cea9bc3411c47f14156da50fc6558d3693d8152",
+      "distributed/k31_fold8.py": "b3a39d7395f54f56fcaf3f979cfc8892539312f6dc350e959a25eb425e2743ad",
+      "distributed/k31_wide.py": "5878ede54bd64e831d4f84107e18e88bba2ec2dbcba235d24c73a30600eb2a9b",
+      "distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py": "8774a10ecfd1ef28c941ddd79e2fa4e40c1f8defdfbbdc477eb254b40faa9330",
+      "distributed/megamoe_rdma_ops.py": "061a82d3a407dafc1af8378358172fd56993cfc9003298d12638d7a3ba49fc9a",
+      "distributed/megamoe_transport.py": "1acee3fd8e4c04059cbc1ddab1816dc35154553d4be94067c5017ef643656a7b",
+      "distributed/roce/__init__.py": "e3c55cbb0d7a8bd47df6f3378835644645f5d3bc89b45793b5d5a02d013e5c58",
+      "distributed/roce/transport.py": "67baabb63c68c66d5ba78e0e2ba0d5bf9e313437203e805c9ecbb198e59bd9d8",
+      "distributed/roce/verbs.cpp": "c70ebfe384e5426c5c0bd5251bdcdbd199628553598135f50f087f9200c032c8",
+      "model_executor/layers/fused_moe/deep_gemm_mega_moe.py": "6896e409a145286f8ae1982c763cfda74ce2bb09b36e0430c583d5c14010f653"
+    },
+    "decode-dp2": {
+      "distributed/hierarchical_mega_moe.py": "3f209a6966b6356cc87aa5185cea9bc3411c47f14156da50fc6558d3693d8152",
+      "distributed/k31_wide.py": "795356fbec8c4d8963e966cf77fc0e8a2bae5c84a15818fa71f67d3b8a72ab12",
+      "distributed/megamoe_rdma_ops.py": "061a82d3a407dafc1af8378358172fd56993cfc9003298d12638d7a3ba49fc9a",
+      "distributed/megamoe_transport.py": "1acee3fd8e4c04059cbc1ddab1816dc35154553d4be94067c5017ef643656a7b",
+      "distributed/roce/__init__.py": "e3c55cbb0d7a8bd47df6f3378835644645f5d3bc89b45793b5d5a02d013e5c58",
+      "distributed/roce/transport.py": "67baabb63c68c66d5ba78e0e2ba0d5bf9e313437203e805c9ecbb198e59bd9d8",
+      "distributed/roce/verbs.cpp": "c70ebfe384e5426c5c0bd5251bdcdbd199628553598135f50f087f9200c032c8",
+      "model_executor/layers/fused_moe/deep_gemm_mega_moe.py": "6896e409a145286f8ae1982c763cfda74ce2bb09b36e0430c583d5c14010f653"
+    },
+    "decode-dp4": {
+      "distributed/hierarchical_mega_moe.py": "3f209a6966b6356cc87aa5185cea9bc3411c47f14156da50fc6558d3693d8152",
+      "distributed/k31_wide.py": "6b117b4efddc95ddd7675e325f1c562b0dcb52396e5fa6e676080adba2811872",
+      "distributed/megamoe_rdma_ops.py": "061a82d3a407dafc1af8378358172fd56993cfc9003298d12638d7a3ba49fc9a",
+      "distributed/megamoe_transport.py": "1acee3fd8e4c04059cbc1ddab1816dc35154553d4be94067c5017ef643656a7b",
+      "distributed/roce/__init__.py": "e3c55cbb0d7a8bd47df6f3378835644645f5d3bc89b45793b5d5a02d013e5c58",
+      "distributed/roce/transport.py": "67baabb63c68c66d5ba78e0e2ba0d5bf9e313437203e805c9ecbb198e59bd9d8",
+      "distributed/roce/verbs.cpp": "c70ebfe384e5426c5c0bd5251bdcdbd199628553598135f50f087f9200c032c8",
+      "model_executor/layers/fused_moe/deep_gemm_mega_moe.py": "6896e409a145286f8ae1982c763cfda74ce2bb09b36e0430c583d5c14010f653"
+    },
+    "decode-dp4-fold": {
+      "distributed/hierarchical_mega_moe.py": "3f209a6966b6356cc87aa5185cea9bc3411c47f14156da50fc6558d3693d8152",
+      "distributed/k31_wide.py": "6b117b4efddc95ddd7675e325f1c562b0dcb52396e5fa6e676080adba2811872",
+      "distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py": "46358b49b5a98c9073f5a5d7b59075027a665e7c9da6510d3a496a89fb6ef2d9",
+      "distributed/megamoe_rdma_ops.py": "061a82d3a407dafc1af8378358172fd56993cfc9003298d12638d7a3ba49fc9a",
+      "distributed/megamoe_transport.py": "1acee3fd8e4c04059cbc1ddab1816dc35154553d4be94067c5017ef643656a7b",
+      "distributed/roce/__init__.py": "e3c55cbb0d7a8bd47df6f3378835644645f5d3bc89b45793b5d5a02d013e5c58",
+      "distributed/roce/transport.py": "67baabb63c68c66d5ba78e0e2ba0d5bf9e313437203e805c9ecbb198e59bd9d8",
+      "distributed/roce/verbs.cpp": "c70ebfe384e5426c5c0bd5251bdcdbd199628553598135f50f087f9200c032c8",
+      "k31_mix/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "k31_mix/fold.py": "3e23bd412aaae496985efef42f824174e0167e2b9e26844153bd5dbe0b2a927f",
+      "model_executor/layers/fused_moe/deep_gemm_mega_moe.py": "6896e409a145286f8ae1982c763cfda74ce2bb09b36e0430c583d5c14010f653"
+    },
+    "prefill-dep8-dwdp": {
+      "distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py": "1df8d7a74600944d92a410ae777f6845130816b44a13fd0886831de9fb93f2bf",
+      "k31_dwdp.py": "ac0b8c4e59a3b31443082f49dc556f812abe60411722e064e6d6808649bc3c35",
+      "k31_pd/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "k31_pd/bridge.py": "7ee6db1f2fa6e6366e81ea54d8cc82f46a5ff89b53c103d2e5596f5d8cbf12a9",
+      "model_executor/model_loader/base_loader.py": "15f6420dd9050dd185af252675c1a957169a148ecd41514159a0c666accd2fa1",
+      "models/kimi_k3/nvidia/model.py": "20c8e2bea2c1745ddf249ed4390b95ff40854a44fdbecf9b7d3423945735aa4d"
+    }
+  }
+}
