@@ -74,3 +74,91 @@ Some KV adapters also write layout diagnostics under `/runtime`. Keep that
 directory private. The benchmark scripts expect a model under `/model`,
 a writable `/work`, and distributed launch parameters. The archive contains
 no weights, host addresses, driver settings or benchmark traffic.
+
+## Prefill lookup experiments
+
+Use the current branch on both prefill instances. Keep their TP8, DCP8 and EP8
+layout, the decode deployment and the workload fixed. The historical overlays
+above can replace the new connector code. Check the imported package and any
+mounted Python overrides before testing. The controls below are opt-in and
+apply to asynchronous Mooncake Store requests with retention `all`.
+
+Pass the original prefill `--kv-transfer-config` JSON separately for each
+instance. Keep the input and output private. The tool writes the full settings
+to stdout and leaves endpoints, RPC timeout, arrival prefetch and KV layout
+unchanged.
+
+```bash
+umask 077
+tool=tools/ep_kernels/k31_ep16/prefill_config.py
+for profile in control uncapped ttl uncapped-ttl priority poll combined
+do
+    python3 "$tool" "$profile" < "$PREFILL_KV_JSON" > "$PRIVATE_DIR/$profile.json"
+done
+```
+
+| Profile | Outstanding jobs | Result TTL | FCFS window | Transfer polling |
+| --- | ---: | ---: | ---: | --- |
+| `control` | 64 | 2 s | 0 | off |
+| `uncapped` | Unlimited | 2 s | 0 | off |
+| `ttl` | 64 | 5 s | 0 | off |
+| `uncapped-ttl` | Unlimited | 5 s | 0 | off |
+| `priority` | Unlimited | 5 s | 32 | off |
+| `poll` | Unlimited | 5 s | 0 | on |
+| `combined` | Unlimited | 5 s | 32 | on |
+
+Start with `control` and `uncapped`. Only the Store child's
+`lookup_max_outstanding` changes. Zero removes the admission cap on ordinary
+async lookups. The single REQ socket still serves one RPC at a time. This
+follows [upstream admission](https://github.com/vllm-project/vllm/blob/c4c965a46504f71201084c4001657582f43a0e6c/vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/worker.py#L3013-L3022).
+[Upstream timeout handling](https://github.com/vllm-project/vllm/blob/c4c965a46504f71201084c4001657582f43a0e6c/vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/worker.py#L3075-L3105)
+can turn queue expiry into a miss. This branch keeps the RPC deadline anchored
+at dispatch for async requests. Queued work returns `None` until ready.
+Actual RPC failures and an open breaker can still cause recomputation.
+Uncapped submission can increase memory use and queue residence indefinitely
+under sustained overload. A client deadline can expire during that wait.
+
+Use `ttl` or `uncapped-ttl` to isolate completed-result reuse at each limit.
+The Store child's `lookup_prefetch_ttl_s` starts when the RPC completes.
+Reads do not extend it. A different token or hash signature triggers a fresh
+query. Check for stale hits, failed loads and recomputation if eviction is high.
+
+Compare `priority` and `poll` separately against `uncapped-ttl` before combining
+them. Their switches live in the outer MultiConnector extra config.
+
+- `lookup_ready_window` scans up to 32 contiguous, unstarted FCFS peers. The
+  oldest stays first. Valid positive hits expiring within
+  `lookup_ready_margin_s` (1.25 s) move ahead of other peers. The default
+  window is zero.
+- `enable_transfer_polling` enables the optional backport of
+  [vLLM #69701](https://github.com/vllm-project/vllm/pull/69701).
+  Check for `KV transfer polling active=True` on every worker. It requires
+  compatible child connectors, one pipeline stage and a generation runner.
+  Completions travel with eligible model outputs. Polling cannot create
+  scheduler capacity or preempt a running GPU step.
+
+### Reading the counters
+
+All profiles request cumulative counters every 30 seconds when active.
+Compare deltas per process over matched dataset progress and cache state.
+Keep client concurrency, active sessions and the warmup cutoff identical.
+
+- `Mooncake lookup counters` reports submission attempts rejected by the cap
+  (`slot_full`) and repeated checks of pending jobs (`pending`). A decrease
+  in either count alone does not establish faster service. Divide
+  `queue_wait_us_sum` by `dispatched` and `rpc_us_sum` by `rpc_completed`
+  for separate mean durations in microseconds. `queued_beyond_rpc_budget`
+  counts dispatched jobs whose wait exceeded the configured RPC interval.
+  Check `rpc_errors`, `rpc_timeouts` and `breaker_skipped` alongside hit rate.
+- Compare `expired_unread`, `expired_after_read`, `signature_changed`,
+  `submitted` and `consumed` to detect repeated work. Zero-valued counters
+  can be absent.
+- `KV admission counters` measures scheduler-observed completion to admission.
+  Divide `ready_wait_us_sum` by `ready_scheduled`. Check `ready_wait_ge_1s`
+  and `reordered_steps`. Time before the scheduler receives the notification
+  is outside this interval.
+
+Check user-visible TTFT percentiles, request timeouts, total TPM, TPOT,
+cache hit rate, load failures and process memory together. Stop an arm if its
+queue keeps growing or errors increase. Restore the original prefill JSON to
+disable all experiment switches and counters.
