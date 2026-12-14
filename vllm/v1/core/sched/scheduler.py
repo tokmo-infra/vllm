@@ -41,7 +41,6 @@ from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
-from vllm.v1.core.sched.lookup_admission import LookupAdmission
 from vllm.v1.core.sched.output import (
     CachedRequestData,
     GrammarOutput,
@@ -405,17 +404,6 @@ class Scheduler(SchedulerInterface):
             and self.cache_config.enable_prefix_caching
             else 0
         )
-        self.lookup_admission: LookupAdmission | None = None
-        if kv_transfer_config is not None:
-            extra = kv_transfer_config.kv_connector_extra_config
-            window = extra.get("lookup_ready_window", 0)
-            stats_interval = extra.get("kv_ready_stats_interval_s", 0)
-            if window or stats_interval:
-                self.lookup_admission = LookupAdmission(
-                    window if self.policy == SchedulingPolicy.FCFS else 0,
-                    extra.get("lookup_ready_margin_s", 1.0),
-                    stats_interval,
-                )
         self.cache_aware_threshold = (
             self.scheduler_config.cache_aware_admission_threshold
         )
@@ -498,17 +486,6 @@ class Scheduler(SchedulerInterface):
         )
         self._kv_fetch_counts: dict[str, int] = dict.fromkeys(KV_FETCH_STAGES, 0)
         self._aborted_kv_loads: set[str] = set()
-        # Requests with an async KV load in progress or blocks held for a send.
-        # Workers poll for finished transfers while it is non-empty.
-        self._kv_transfer_req_ids: set[str] | None = (
-            set()
-            if kv_transfer_config is not None
-            and kv_transfer_config.get_from_extra_config(
-                "enable_transfer_polling", False
-            )
-            is True
-            else None
-        )
 
     def _drafts_unused(
         self, request: Request, num_computed_tokens: int, num_new_tokens: int
@@ -1049,16 +1026,6 @@ class Scheduler(SchedulerInterface):
         if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
             if self.cache_aware_window and not defer_prefills:
                 self._reorder_waiting_by_cached_prefix()
-
-            if (
-                self.lookup_admission is not None
-                and self.lookup_admission.window
-                and not defer_prefills
-                and self.connector is not None
-            ):
-                self.lookup_admission.promote(
-                    self.waiting, self.connector.lookup_hit_deadline, time.monotonic()
-                )
 
             step_skipped_waiting: deque[Request] = deque()
             step_skipped_kv_holding: deque[Request] = deque()
@@ -1603,8 +1570,6 @@ class Scheduler(SchedulerInterface):
                     # If loading async, allocate memory and put request
                     # into the WAITING_FOR_REMOTE_KV state.
                     request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
-                    if self._kv_transfer_req_ids is not None:
-                        self._kv_transfer_req_ids.add(request.request_id)
                     num_async_kv_loads += 1
                     # Set num_computed_tokens even though KVs are not yet loaded.
                     # request.num_computed_tokens will not be used anywhere until
@@ -1811,7 +1776,6 @@ class Scheduler(SchedulerInterface):
             ),
             new_block_ids_to_zero=self._get_new_block_ids_to_zero(),
             has_sync_kv_loads=has_sync_kv_loads,
-            has_pending_kv_transfers=bool(self._kv_transfer_req_ids),
             kv_cache_block_copies=pending_kv_cache_block_copies,
             kv_connector_block_state=kv_connector_block_state,
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
@@ -3202,8 +3166,6 @@ class Scheduler(SchedulerInterface):
         if self.finished_req_ids_dict is not None:
             self.finished_req_ids_dict[request.client_index].add(request_id)
 
-        if connector_delay_free_blocks and self._kv_transfer_req_ids is not None:
-            self._kv_transfer_req_ids.add(request_id)
         delay_free_blocks |= connector_delay_free_blocks
         if not delay_free_blocks:
             self._free_blocks(request)
@@ -3214,8 +3176,6 @@ class Scheduler(SchedulerInterface):
         assert request.is_finished()
         self._free_request_blocks(request)
         del self.requests[request.request_id]
-        if self._kv_transfer_req_ids is not None:
-            self._kv_transfer_req_ids.discard(request.request_id)
 
     @property
     def pause_state(self) -> PauseState:
@@ -3565,8 +3525,6 @@ class Scheduler(SchedulerInterface):
         )
 
     def _set_kv_fetch_stage(self, request: Request, stage: str | None) -> None:
-        if self.lookup_admission is not None and self.lookup_admission.stats_interval_s:
-            self.lookup_admission.observe(request, stage, time.monotonic())
         kv_fetch_stages = self._kv_fetch_stages
         if kv_fetch_stages is not None:
             prev_stage = kv_fetch_stages.pop(request, None)
@@ -3732,8 +3690,6 @@ class Scheduler(SchedulerInterface):
         for req_id in kv_connector_output.finished_recving or ():
             logger.debug("Finished recving KV transfer for request %s", req_id)
             assert req_id in self.requests
-            if self._kv_transfer_req_ids is not None:
-                self._kv_transfer_req_ids.discard(req_id)
             req = self.requests[req_id]
             if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
                 self.finished_recving_kv_req_ids.add(req_id)

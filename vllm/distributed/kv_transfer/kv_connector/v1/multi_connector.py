@@ -216,12 +216,6 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             c.supports_divergent_local_hybrid_hits for c in self._connectors
         )
 
-    @property
-    def supports_transfer_polling(self) -> bool:
-        return bool(self._connectors) and all(
-            c.supports_transfer_polling for c in self._connectors
-        )
-
     @classmethod
     def supports_lookahead_block_hashes(
         cls, kv_transfer_config: "KVTransferConfig"
@@ -422,21 +416,9 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     def get_transfer_results(
         self, finished_req_ids: set[str]
     ) -> KVConnectorTransferResults:
-        return self._collect_transfer_results(finished_req_ids)
-
-    def poll_transfer_results(self) -> KVConnectorTransferResults:
-        return self._collect_transfer_results(None)
-
-    def _collect_transfer_results(
-        self, finished_req_ids: set[str] | None
-    ) -> KVConnectorTransferResults:
         results = KVConnectorTransferResults()
         for connector in self._connectors:
-            child_results = (
-                connector.poll_transfer_results()
-                if finished_req_ids is None
-                else connector.get_transfer_results(finished_req_ids)
-            )
+            child_results = connector.get_transfer_results(finished_req_ids)
             results.finished_recving.update(child_results.finished_recving)
             results.failed_recving.update(child_results.failed_recving)
             for req_id in child_results.finished_sending:
@@ -551,13 +533,6 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             else:
                 # Other connectors still receive the request's real blocks
                 c.update_state_after_alloc(request, blocks, 0)
-
-    def lookup_hit_deadline(self, request: "Request", now: float) -> float | None:
-        for child in self._connectors:
-            deadline = child.lookup_hit_deadline(request, now)
-            if deadline is not None:
-                return deadline
-        return None
 
     def on_new_request(self, request: "Request") -> None:
         for c in self._connectors:

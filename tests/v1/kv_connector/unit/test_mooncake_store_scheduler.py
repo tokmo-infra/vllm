@@ -1006,8 +1006,6 @@ class _StubLookupClient:
     def discard(self, req_id):
         self.discarded.append(req_id)
 
-    consume = discard
-
     def prefetch(self, req_id: str, num_tokens: int, block_hashes: list[bytes]):
         self.prefetched.append((req_id, num_tokens))
         return True

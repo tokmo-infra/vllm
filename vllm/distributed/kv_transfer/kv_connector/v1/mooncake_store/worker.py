@@ -19,7 +19,6 @@ import queue
 import socket
 import threading
 import time
-from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager
@@ -2651,7 +2650,7 @@ class MooncakeStoreWorker:
             self.kv_send_thread.add_request(request)
 
     def get_finished(
-        self, finished_req_ids: set[str], meta: MooncakeStoreConnectorMetadata | None
+        self, finished_req_ids: set[str], meta: MooncakeStoreConnectorMetadata
     ) -> tuple[set[str], set[str]]:
         """Get completed send/recv request IDs.
 
@@ -2660,7 +2659,7 @@ class MooncakeStoreWorker:
         if self._capacity_only:
             return set(), set()
 
-        if self.can_put and meta is not None:
+        if self.can_put:
             self._close_ended_store_requests(finished_req_ids, meta)
 
         # Blocks read by a store job are released by the scheduler when the job
@@ -2672,10 +2671,12 @@ class MooncakeStoreWorker:
             for recv_thread in self.kv_recv_threads:
                 done_recving |= recv_thread.get_and_clear_finished_requests()
 
-        if done_recving:
-            logger.debug(
-                "Completed recv: %d, tp_rank: %d", len(done_recving), self.tp_rank
-            )
+        logger.debug(
+            "Completed send: %d, recv: %d, tp_rank: %d",
+            len(done_sending),
+            len(done_recving),
+            self.tp_rank,
+        )
         return done_sending, done_recving
 
     def get_block_ids_with_load_errors(self) -> set[int]:
@@ -2685,12 +2686,9 @@ class MooncakeStoreWorker:
         return block_ids
 
     def get_transfer_results(
-        self, finished_req_ids: set[str], meta: MooncakeStoreConnectorMetadata | None
+        self, finished_req_ids: set[str], meta: MooncakeStoreConnectorMetadata
     ) -> KVConnectorTransferResults:
-        """Get completed sends/recvs plus requests whose remote KV load failed.
-
-        `meta` is None when polling between steps.
-        """
+        """Get completed sends/recvs plus requests whose remote KV load failed."""
         done_sending, done_recving = self.get_finished(finished_req_ids, meta)
 
         if self._capacity_only:
@@ -3403,17 +3401,6 @@ class LookupKeyClient:
     def __init__(self, vllm_config: VllmConfig):
         assert vllm_config.kv_transfer_config is not None
         extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
-        self._stats_interval = float(extra_config.get("lookup_stats_interval_s", 0))
-        if not math.isfinite(self._stats_interval) or self._stats_interval < 0:
-            raise ValueError("lookup_stats_interval_s must be finite and nonnegative")
-        self._next_stats = time.monotonic() + self._stats_interval
-        self.lookup_counters: Counter[str] = Counter()
-        # Written only by the single RPC worker. The scheduler periodically
-        # snapshots it alongside its own submission and TTL counters.
-        self._rpc_counters: Counter[str] = Counter()
-        limit = extra_config.get("lookup_max_outstanding", LOOKUP_MAX_OUTSTANDING)
-        if type(limit) is not int or limit < 0:
-            raise ValueError("lookup_max_outstanding must be a nonnegative integer")
         self._lookup_timeout_s = extra_config.get("lookup_timeout_s", 1.0)
         assert self._lookup_timeout_s > 0, "lookup_timeout_s must be positive"
         self.circuit_breaker = CircuitBreaker(
@@ -3441,7 +3428,7 @@ class LookupKeyClient:
         self.executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="MooncakeLookupClient"
         )
-        self._lookup_slots = threading.BoundedSemaphore(limit) if limit else None
+        self._lookup_slots = threading.BoundedSemaphore(LOOKUP_MAX_OUTSTANDING)
         self._lookups: dict[str, LookupState] = {}
         prefetch_limit = extra_config.get("lookup_prefetch_limit", 0)
         self._prefetch_slots = (
@@ -3602,22 +3589,13 @@ class LookupKeyClient:
         num_tokens: int,
         block_hashes: list[BlockHash],
         deadline: float | None,
-        enqueued_at: float | None = None,
     ) -> MooncakeLookupResult:
         now = time.monotonic()
-        if enqueued_at is not None:
-            wait_s = now - enqueued_at
-            self._rpc_counters["dispatched"] += 1
-            self._rpc_counters["queue_wait_us_sum"] += int(wait_s * 1e6)
-            if wait_s >= self._lookup_timeout_s:
-                self._rpc_counters["queued_beyond_rpc_budget"] += 1
         if deadline is not None and now >= deadline:
             return MooncakeLookupResult(0)
         # The serial worker owns the breaker and starts the async RPC budget
         # when it takes this request off the queue.
         if not self.circuit_breaker.allow():
-            if enqueued_at is not None:
-                self._rpc_counters["breaker_skipped"] += 1
             return MooncakeLookupResult(0)
         if deadline is None:
             deadline = now + self._lookup_timeout_s
@@ -3631,10 +3609,6 @@ class LookupKeyClient:
         try:
             result = decode_lookup_response(self._request(frames, deadline))
         except Exception as error:
-            if enqueued_at is not None:
-                self._rpc_counters["rpc_errors"] += 1
-                if isinstance(error, TimeoutError):
-                    self._rpc_counters["rpc_timeouts"] += 1
             self.circuit_breaker.record_failure()
             logger.error(
                 "Mooncake lookup failed for %s: %s "
@@ -3646,80 +3620,23 @@ class LookupKeyClient:
                 self._lookup_timeout_s,
             )
             return MooncakeLookupResult(0)
-        finally:
-            if enqueued_at is not None:
-                self._rpc_counters["rpc_completed"] += 1
-                self._rpc_counters["rpc_us_sum"] += int((time.monotonic() - now) * 1e6)
         self.circuit_breaker.record_success()
         return result
-
-    def lookup_stats(self) -> Counter[str]:
-        """Return cumulative scheduler and worker counts for this client."""
-        return self.lookup_counters + self._rpc_counters.copy()
 
     def _submit_async_lookup(
         self, req_id: str, num_tokens: int, block_hashes: list[BlockHash]
     ) -> Future[MooncakeLookupResult] | None:
-        slots = self._lookup_slots
-        if slots is not None and not slots.acquire(blocking=False):
-            if self._stats_interval:
-                self.lookup_counters["slot_full"] += 1
+        if not self._lookup_slots.acquire(blocking=False):
             return None
         try:
-            # Uncapped admission still uses one REQ socket and one worker.
-            # Queue residence never consumes the asynchronous RPC timeout.
             future = self.executor.submit(
-                self._lookup,
-                req_id,
-                num_tokens,
-                list(block_hashes),
-                None,
-                time.monotonic() if self._stats_interval else None,
+                self._lookup, req_id, num_tokens, list(block_hashes), None
             )
         except RuntimeError:
-            if slots is not None:
-                slots.release()
+            self._lookup_slots.release()
             return None
-        if slots is not None:
-            future.add_done_callback(lambda _: slots.release())
-        if self._stats_interval:
-            self.lookup_counters["submitted"] += 1
+        future.add_done_callback(lambda _: self._lookup_slots.release())
         return future
-
-    def lookup_hit_deadline(
-        self,
-        req_id: str,
-        num_tokens: int,
-        block_hashes: list[BlockHash],
-        now: float,
-    ) -> float | None:
-        """Read the expiry of a usable positive result without starting an RPC."""
-        state = self._lookups.get(req_id)
-        if state is None or state.completed_at is None:
-            return None
-        deadline = state.completed_at + self._lookup_ttl_s
-        if deadline <= now or state.signature != _lookup_signature(
-            num_tokens, block_hashes
-        ):
-            return None
-        # completed_at is only set by the future's completion callback.
-        if state.future.cancelled() or state.future.exception(timeout=0) is not None:
-            return None
-        result = (
-            state.result if state.result is not None else state.future.result(timeout=0)
-        )
-        return deadline if result.hit_length > 0 else None
-
-    def consume(self, req_id: str) -> None:
-        """Release the cached lookup after successful block allocation."""
-        if self._stats_interval:
-            state = self._lookups.get(req_id)
-            if state is not None and state.completed_at is not None:
-                self.lookup_counters["consumed"] += 1
-                self.lookup_counters["age_us_sum"] += int(
-                    (time.monotonic() - state.completed_at) * 1e6
-                )
-        self.discard(req_id)
 
     def lookup(
         self,
@@ -3735,9 +3652,6 @@ class LookupKeyClient:
                 req_id, num_tokens, block_hashes, non_block
             )
         now = time.monotonic()
-        if self._stats_interval and now >= self._next_stats:
-            self._next_stats = now + self._stats_interval
-            logger.info("Mooncake lookup counters %s", dict(self.lookup_stats()))
         signature = _lookup_signature(num_tokens, block_hashes)
         state = self._lookups.get(req_id)
         if state is not None and (
@@ -3747,14 +3661,6 @@ class LookupKeyClient:
                 and now - state.completed_at > self._lookup_ttl_s
             )
         ):
-            if self._stats_interval:
-                if state.signature != signature:
-                    reason = "signature_changed"
-                elif state.result is None:
-                    reason = "expired_unread"
-                else:
-                    reason = "expired_after_read"
-                self.lookup_counters[reason] += 1
             self.discard(req_id)
             state = None
         if state is None:
@@ -3774,8 +3680,6 @@ class LookupKeyClient:
             self._lookups[req_id] = state
         if state.result is None:
             if non_block and not state.future.done():
-                if self._stats_interval:
-                    self.lookup_counters["pending"] += 1
                 return None
             remaining_s = (
                 max(0, state.deadline - time.monotonic())
@@ -3792,8 +3696,6 @@ class LookupKeyClient:
                     if state.future.cancel()
                     else state.future.result()
                 )
-        elif self._stats_interval:
-            self.lookup_counters["reused"] += 1
         result = state.result
         if not non_block:
             self.discard(req_id)

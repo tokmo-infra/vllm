@@ -187,17 +187,6 @@ class KVConnectorBase_V1(ABC):
     _cache_hit_source = CacheHitSource.EXTERNAL_UNSPECIFIED
 
     @property
-    def supports_transfer_polling(self) -> bool:
-        """Whether the worker may call `poll_transfer_results()` and
-        `get_block_ids_with_load_errors()` between steps, as often as every
-        fraction of a millisecond and with no finished request IDs, to report
-        finished transfers sooner, followed by `build_connector_worker_meta()`
-        when they find any. These calls are made on the thread that runs the
-        model, on its stream. Defaults to False.
-        """
-        return False
-
-    @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
         """Whether external hits can complete divergent local hybrid hits.
 
@@ -466,10 +455,6 @@ class KVConnectorBase_V1(ABC):
             finished_recving=set(finished_recving or ()),
         )
 
-    def poll_transfer_results(self) -> KVConnectorTransferResults:
-        """Collect completions between steps, without closing any requests."""
-        return self.get_transfer_results(set())
-
     def get_block_ids_with_load_errors(self) -> set[int]:
         """Get the set of block IDs that failed to load.
 
@@ -656,10 +641,6 @@ class KVConnectorBase_V1(ABC):
 
         """
         pass
-
-    def lookup_hit_deadline(self, request: "Request", now: float) -> float | None:
-        """Return a completed hit's monotonic expiry without initiating a lookup."""
-        return None
 
     def on_new_request(self, request: "Request") -> None:
         """Called by the scheduler when a new request is added.

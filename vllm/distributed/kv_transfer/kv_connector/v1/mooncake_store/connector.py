@@ -135,10 +135,6 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         # Registers the device KV cache with an RDMA engine.
         return KVCacheAccess.REGISTERS
 
-    @property
-    def supports_transfer_polling(self) -> bool:
-        return True
-
     @classmethod
     def supports_sleep_mode(cls, kv_transfer_config: KVTransferConfig) -> bool:
         extra_config = kv_transfer_config.kv_connector_extra_config
@@ -247,20 +243,6 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
     # ============================================================
     # Scheduler-side methods
     # ============================================================
-
-    def lookup_hit_deadline(self, request: Request, now: float) -> float | None:
-        scheduler = self.connector_scheduler
-        assert scheduler is not None
-        if (
-            not scheduler.enable_lookup
-            or not scheduler.lookup_async
-            or scheduler.retention_config is not None
-            or request.skip_reading_external_kv
-        ):
-            return None
-        return scheduler.client.lookup_hit_deadline(
-            request.request_id, request.num_tokens, request.block_hashes, now
-        )
 
     def on_new_request(self, request: Request) -> None:
         assert self.connector_scheduler is not None
@@ -444,10 +426,6 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         metadata = self._get_connector_metadata()
         assert isinstance(metadata, MooncakeStoreConnectorMetadata)
         return self.connector_worker.get_transfer_results(finished_req_ids, metadata)
-
-    def poll_transfer_results(self) -> KVConnectorTransferResults:
-        assert self.connector_worker is not None
-        return self.connector_worker.get_transfer_results(set(), None)
 
     def get_block_ids_with_load_errors(self) -> set[int]:
         assert self.connector_worker is not None
