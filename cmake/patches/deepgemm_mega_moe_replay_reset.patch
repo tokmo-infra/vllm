@@ -1,0 +1,15 @@
+--- a/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe_situ.cuh
++++ b/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe_situ.cuh
+@@ -425,6 +425,12 @@
+         ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
+
+         // Write source indices (~2 us with 512 tokens)
++        // Each replay of the same CUDA Graph node can reuse the grid ID.
++        // Clear local readiness before all dispatch CTAs join the grid sync
++        // and publish this launch to peers, for both pull barrier variants.
++        if (sm_idx == 0 && thread_idx < kNumRanks)
++            ptx::st_rel_sys(workspace.get_combine_ready_grid_idx_ptr(thread_idx), uint64_t(0));
++
+         // Barrier status of this launch's pre-pull barrier (read before the grid sync below; SM 0 advances the counter
+         // only after it)
+         const uint32_t nvl_counter = *workspace.get_nvl_barrier_counter_ptr();

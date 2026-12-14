@@ -74,8 +74,14 @@ else()
   #   FP8/FP4 SiTU Mega MoE kernel for decode-sized launches; outputs are
   #   bitwise identical.
   find_package(Git REQUIRED)
-  foreach(_dg_patch
+  set(_dg_patches
       "${CMAKE_SOURCE_DIR}/cmake/patches/deepgemm_mega_moe_situ_fixed_cost.patch")
+  option(K31_EP16_GRAPH_RESET "Reset DeepGEMM readiness on graph replay" OFF)
+  if(K31_EP16_GRAPH_RESET)
+    list(APPEND _dg_patches
+      "${CMAKE_SOURCE_DIR}/cmake/patches/deepgemm_mega_moe_replay_reset.patch")
+  endif()
+  foreach(_dg_patch IN LISTS _dg_patches)
     execute_process(
       COMMAND "${GIT_EXECUTABLE}" apply --reverse --check "${_dg_patch}"
       WORKING_DIRECTORY "${deepgemm_SOURCE_DIR}"
