@@ -45,3 +45,12 @@ class LabScheduler(AsyncScheduler):
     def add_request(self, request):
         with self._lab.admission:
             return super().add_request(request)
+
+    @staticmethod
+    def wrap_frontend_poller(stack, poller, sockets, payload):
+        if os.getenv("GLM_LAB_RESIDENT") != "1":
+            return poller
+        from .reconnect import Reconnect
+
+        (dealer,) = sockets
+        return Reconnect(stack, poller, dealer, payload)

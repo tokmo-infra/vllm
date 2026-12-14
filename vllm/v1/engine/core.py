@@ -2301,6 +2301,12 @@ class EngineCoreProc(EngineCore):
                 input_socket.send(ready_payload)
                 poller.register(input_socket, zmq.POLLIN)
 
+            # Optional local API replacement. Keep the DEALER and its monitor
+            # on this IO thread, never on the scheduler or model execution path.
+            wrap = getattr(self.scheduler, "wrap_frontend_poller", None)
+            if wrap is not None:
+                poller = wrap(stack, poller, input_sockets, ready_payload)
+
             if coord_socket is not None:
                 # Wait for ready message from coordinator.
                 assert coord_socket.recv() == b"READY"

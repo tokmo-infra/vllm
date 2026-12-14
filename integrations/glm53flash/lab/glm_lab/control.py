@@ -90,6 +90,12 @@ class Endpoint:
         if cmd == {"op": "status"}:
             send(stream, self.status())
             return
+        if cmd == {"op": "idle"}:
+            with self.admission:
+                if not self.idle():
+                    raise ValueError(f"rank {self.rank} busy")
+                send(stream, self.status())
+            return
         epoch = cmd.get("epoch", "")
         if len(epoch) != 32 or uuid.UUID(hex=epoch).hex != epoch:
             raise ValueError("bad transaction")
@@ -113,7 +119,7 @@ class Endpoint:
             send(stream, self.status())
 
 
-def transact(root, size, policy=None, *, screening=False):
+def transact(root, size, policy=None, *, screening=False, idle=False):
     private(root)
     start = time.monotonic_ns()
     with contextlib.ExitStack() as stack:
@@ -131,7 +137,7 @@ def transact(root, size, policy=None, *, screening=False):
             policy = old["previous"]
         epoch = uuid.uuid4().hex
         pending = root / epoch
-        cmd = {"op": "status"}
+        cmd = {"op": "idle" if idle else "status"}
         if policy is not None:
             new = dict(epoch=epoch, policy=policy, previous=old["policy"])
             with pending.open("x") as file:

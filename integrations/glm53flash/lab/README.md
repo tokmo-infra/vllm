@@ -1,6 +1,32 @@
-# GLM-5.3-Flash 调度实验室
+# GLM-5.3-Flash 调优实验室
 
 以 C300 余量回填的 P overlay 为准。实验栈加载一次模型，在请求波次之间切换单请求阈值、均分和双请求回填策略。默认部署不导入本目录。调参不重启 GPU Worker，也不重建 CUDA Graph、Mooncake 或 D。
+
+按改动范围选最小动作：
+
+| 改动 | 操作 | 保留什么 |
+| --- | --- | --- |
+| P 阈值、双请求余量规划函数 | control 热切换 | 全进程 |
+| API 解析、渲染、HTTP 中间件代码 | resident + restart，换 API PID | EngineCore、GPU Worker、模型、图、P/D 交接 |
+| 预算、模型、算子、KV 布局、通信、引擎实现 | 完整重启 | 仅兼容的磁盘缓存和可选启动计划 |
+
+## API 进程秒级切换
+
+仅用于独占实验。使用下面「接入一次」的挂载、参数和环境，单 HTTP API、内部 DP、mp 后端。直接安装本分支时，将 vllm serve 换成 python -B -m glm_lab.resident serve。旧 C300 P 镜像可免重建：额外挂载本分支 vllm/v1/engine/core.py、vllm/v1/worker/startup_plan.py 与本目录 start-c300.sh 到 /opt/lab/ 下同名文件（只读），以 bash /opt/lab/start-c300.sh 为入口，保留 serve 和其余参数。脚本先做原镜像校验，再建立临时源码视图，不覆盖安装目录；建议使用一次性容器或临时 /tmp。
+
+~~~bash
+# 从本目录运行；修改 API 侧代码后再 prepare，旧进程此时仍在服务。
+.venv/bin/python -m glm_lab.restart --root ctrl prepare
+# 暂停本轮送流，待在途结束后切换；带 Router 参数会实测首个 OK。
+.venv/bin/python -m glm_lab.restart --root ctrl switch --port 18319 --key-file /auth
+# 也可直接计入整个新进程创建、预热和切换过程：
+.venv/bin/python -m glm_lab.restart --root ctrl restart --port 18319 --key-file /auth
+~~~
+
+- prepare 用 spawn 加载新进程的 Python、配置、分词器和多模态预热，不接管监听。要调试中间件，可预先指定 --middleware 包名.类名 并将受信任的源码目录挂到 PYTHONPATH，修改后用新进程重新导入。不要在准备过程中改源码。支持 status 或 discard；准备失败不终止旧 API。
+- switch 只在 HTTP（含 SSE）无在途且全部 P rank 空闲时执行。旧进程退出后，新进程接管相同的监听描述符。EngineCore 在本机 IPC 重连握手后重发各自的真实初始化响应。控制器复核健康和 rank 实例、策略；可选真实回答另计。切换期间可能返回 503 或等待；旧进程退出后的故障需要停止实验、恢复代码后重启，不做自动重放。此工具不是线上无损滚动更新。
+- 准备与切换要分开看：switch_to_health_s 不含 prepare；要比较从改完代码开始的总耗时，用 restart 的 total_to_health_s 和 total_to_ok_s。API 进程的指标、渲染缓存会重置，不可跨 PID 对指标求差。不要通过此入口改引擎、协议、GPU 代码或模型结构。不能恢复已退出的 GPU 进程。
+- 可选 VLLM_ENABLE_STARTUP_PLAN=1，持久化 VLLM_CACHE_ROOT。首次完整初始化后按 DP、TP、显存预算等保存计划，再次完整重启满足条件才复用。仍需加载权重、profile_run 和真实抓图。分隔不同镜像、驱动和编译参数的缓存，参见下文。默认关闭。
 
 ## 接入一次
 
@@ -77,7 +103,7 @@ report.json 记录每轮 rank、实例标识、切换时间、逐请求首模型
 ## 测试
 
 ~~~bash
-.venv/bin/python -m unittest -v test_lab
+.venv/bin/python -m unittest -v test_lab test_resident  # 后者需 pyzmq
 ~~~
 
 实机范围及计时见 [验证记录](QA.md)。

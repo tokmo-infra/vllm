@@ -241,6 +241,8 @@ _MAX_SPLIT_SIZE_MB = 21
 
 
 class Worker(WorkerBase):
+    _startup_plan_fingerprint: str
+
     def __init__(
         self,
         vllm_config: VllmConfig,

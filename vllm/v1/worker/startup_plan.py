@@ -36,7 +36,7 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-PLAN_SCHEMA_VERSION = 2
+PLAN_SCHEMA_VERSION = 3
 
 
 def _pp_transport_in_use(worker: "Worker") -> str:
@@ -73,6 +73,11 @@ def compute_plan_fingerprint(
         "torch": torch.__version__,
         "cuda": torch.version.cuda or "",
         "rank": rank,
+        # TP-local rank can be zero on *every* DP engine. EP shards can
+        # consume different memory, even on identical devices.
+        "dp_index": vllm_config.parallel_config.data_parallel_index,
+        # Intentionally excluded from compile_factors, not from sizing.
+        "utilization": vllm_config.cache_config.resolved_gpu_memory_utilization,
         "world_size": world_size,
         # The PP transport in use changes the memory reserved beside the KV
         # cache, and "auto" may pick either.
@@ -104,7 +109,8 @@ def _load_plan(fingerprint: str) -> dict | None:
         logger.warning("Ignoring unreadable startup plan %s: %s", path, e)
         return None
     if (
-        plan.get("schema") != PLAN_SCHEMA_VERSION
+        not isinstance(plan, dict)
+        or plan.get("schema") != PLAN_SCHEMA_VERSION
         or plan.get("fingerprint") != fingerprint
     ):
         return None
@@ -123,9 +129,9 @@ def _applicable_kv_cache_memory_bytes(
     """
     kv_bytes = plan.get("kv_cache_memory_bytes")
     baseline = plan.get("free_memory_baseline")
-    if not isinstance(kv_bytes, int) or not isinstance(baseline, int):
+    if type(kv_bytes) is not int or type(baseline) is not int:
         return None
-    if kv_bytes <= 0:
+    if not 0 < kv_bytes <= baseline:
         return None
     if current_free_memory < baseline:
         logger.info(
@@ -154,6 +160,8 @@ def maybe_apply_startup_plan(worker: "Worker") -> None:
         worker.parallel_config.world_size,
         _pp_transport_in_use(worker),
     )
+    # Cache the lookup key before profiling mutates the initialized config.
+    worker._startup_plan_fingerprint = fingerprint
     plan = _load_plan(fingerprint)
     if plan is None:
         return
@@ -181,7 +189,16 @@ def maybe_save_startup_plan(worker: "Worker", kv_cache_memory_bytes: int) -> Non
     never raised."""
     if not envs.VLLM_ENABLE_STARTUP_PLAN:
         return
-    fingerprint = compute_plan_fingerprint(
+    # The post-capture *suggestion* can exceed the KV budget actually used
+    # on this boot. Never silently grow KV or change the warm-run workload.
+    kv_cache_memory_bytes = min(
+        kv_cache_memory_bytes, worker.available_kv_cache_memory_bytes
+    )
+    if kv_cache_memory_bytes <= 0:
+        return
+    fingerprint = getattr(
+        worker, "_startup_plan_fingerprint", None
+    ) or compute_plan_fingerprint(
         worker.vllm_config,
         worker.rank,
         worker.parallel_config.world_size,

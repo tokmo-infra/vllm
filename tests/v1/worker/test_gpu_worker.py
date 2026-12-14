@@ -241,9 +241,15 @@ def test_memory_profile_bounds_decode_logits_rows(monkeypatch, kv_cache_memory_b
 def _plan_worker(config_hash="abc123", free_memory=78 * GiB_bytes, kv_bytes=None):
     """The minimal Worker surface the startup-plan entry points touch."""
     return SimpleNamespace(
-        vllm_config=SimpleNamespace(compute_hash=lambda: config_hash),
+        vllm_config=SimpleNamespace(
+            compile_factors=lambda: {"test": config_hash},
+            parallel_config=SimpleNamespace(data_parallel_index=0),
+            cache_config=SimpleNamespace(resolved_gpu_memory_utilization=0.95),
+        ),
         rank=0,
         parallel_config=SimpleNamespace(world_size=1),
+        _pp_transport=None,
+        available_kv_cache_memory_bytes=50 * GiB_bytes,
         init_snapshot=SimpleNamespace(free_memory=free_memory),
         cache_config=SimpleNamespace(kv_cache_memory_bytes=kv_bytes),
     )
@@ -274,6 +280,12 @@ def test_startup_plan_fingerprint_sensitivity(plan_env):
     assert base == fp(_plan_worker().vllm_config, 0, 1)
     assert base != fp(_plan_worker("other").vllm_config, 0, 1)
     assert base != fp(_plan_worker().vllm_config, 1, 2)
+    other_dp = _plan_worker().vllm_config
+    other_dp.parallel_config.data_parallel_index = 1
+    assert base != fp(other_dp, 0, 1)
+    less_memory = _plan_worker().vllm_config
+    less_memory.cache_config.resolved_gpu_memory_utilization = 0.8
+    assert base != fp(less_memory, 0, 1)
     with patch.object(startup_plan, "current_platform", _plan_platform("NVIDIA A100")):
         assert base != fp(_plan_worker().vllm_config, 0, 1)
     with patch("vllm.__version__", "0.0.0+plan-test"):
@@ -282,11 +294,16 @@ def test_startup_plan_fingerprint_sensitivity(plan_env):
 
 def test_startup_plan_apply_gate(plan_env):
     """Only a fingerprint-matching, memory-safe plan is ever applied."""
-    maybe_save_startup_plan(_plan_worker(), 50 * GiB_bytes)
+    maybe_save_startup_plan(_plan_worker(), 55 * GiB_bytes)
 
     applied = _plan_worker()
     maybe_apply_startup_plan(applied)
     assert applied.cache_config.kv_cache_memory_bytes == 50 * GiB_bytes
+
+    different_rank = _plan_worker()
+    different_rank.vllm_config.parallel_config.data_parallel_index = 1
+    maybe_apply_startup_plan(different_rank)
+    assert different_rank.cache_config.kv_cache_memory_bytes is None
 
     less_memory = _plan_worker(free_memory=60 * GiB_bytes)
     other_config = _plan_worker(config_hash="zzz999")
