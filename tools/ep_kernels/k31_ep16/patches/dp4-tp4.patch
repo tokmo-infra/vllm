@@ -1,0 +1,12 @@
+diff --git a/vllm/distributed/k31_wide.py b/vllm/distributed/k31_wide.py
+--- a/vllm/distributed/k31_wide.py
++++ b/vllm/distributed/k31_wide.py
+@@ -65,7 +65,7 @@
+         need=rows
+     else:
+         meta=get_forward_context().dp_metadata if is_forward_context_available() else None
+-        need=(int(meta.num_tokens_across_dp_cpu.max())+7)//8 if meta is not None else m.max_num_tokens
++        need=(int(meta.num_tokens_across_dp_cpu.max())+3)//4 if meta is not None else m.max_num_tokens
+     t=next(size for size in SHAPES if size>=need)
+     assert rows<=t<=m.max_num_tokens and x.size(1)==H,(rows,t,m.max_num_tokens)
+     if padding is not None:

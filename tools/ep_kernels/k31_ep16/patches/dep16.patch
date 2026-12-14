@@ -1,0 +1,274 @@
+diff --git a/vllm/distributed/k31_fold8.py b/vllm/distributed/k31_fold8.py
+new file mode 100644
+--- /dev/null
++++ b/vllm/distributed/k31_fold8.py
+@@ -0,0 +1,121 @@
++"""Present eight disjoint receive regions to stock TP8 K31 producers.
++Each D rank waits for all senders, then interleaves DCP tokens and KDA states
++in its own blocks. No staging buffers or extra RDMA on the P side.
++"""
++import numpy as np
++
++def make_order(stride, entries):
++    assert stride % 32 == 0
++    lane = stride//32
++    order = np.zeros(stride//4,dtype=np.int32)
++    last=0
++    for off,size,state in sorted(entries):
++        assert last <= off and (off|size)%32==0 and off+size<=stride
++        last=off+size
++        base=off//32
++        out=order[off//4:last//4]
++        if state:
++            assert size==6807552
++            # 3 channel bands of 96 heads x 128 x 7 BF16 then 96x128x128 FP32.
++            q=96*128*7*2//32
++            rec=96*128*128//8
++            assert (3*q+rec)*8==len(out)
++            for rank in range(8):
++                src=lane*rank+base
++                for band in range(3):
++                    t=(band*8+rank)*q
++                    out[t:t+q]=src+band*q+np.arange(q,dtype=np.int32)
++                t=q*24+rank*rec
++                out[t:t+rec]=src+q*3+np.arange(rec,dtype=np.int32)
++        else:
++            width,rem=divmod(size,12288)
++            assert rem==0 and width in (68,352,576)
++            tok=np.arange(12288,dtype=np.int32)
++            row=base+lane*(tok%8)
++            idx=tok//8
++            if width==68:
++                # Separate MXFP4 payload and scale planes in every 64-token page.
++                idx0=row+(idx//64)*(64*17)
++                pages=out.reshape(-1,64*17)
++                pages[:,:1024]=((idx0+idx%64*16)[:,None]+np.arange(16,dtype=np.int32)).reshape(-1,1024)
++                pages[:,1024:]=(idx0+1024+idx%64).reshape(-1,64)
++            else:
++                w=width//4
++                out.reshape(-1,w)[:]=(row+idx*w)[:,None]+np.arange(w,dtype=np.int32)
++    assert order.min()>=0 and order.max()<len(order)
++    return order
++
++class Fold:
++    def __init__(self,c):
++        import torch
++        from vllm.v1.kv_cache_interface import MambaSpec
++        assert c.tp_size==c.pp_size==c._physical_blocks_per_logical_kv_block==1
++        self.n=c.kv_cache_config.num_blocks
++        self.stride,=set(c.block_len_per_layer)
++        self.reg={}
++        self.bases=[]
++        self.sizes=[]
++        self.maps={}
++        self.count=0
++        by_group={}
++        for i,name in enumerate(c.registered_layer_names):
++            spec=c._layer_specs[name]
++            group=c.registered_group_indices[i]
++            t=c.device_kv_caches[name]
++            store=t.untyped_storage()
++            off=c.kv_caches_base_addr[i]-store.data_ptr()
++            size=c.kv_block_len_per_layer[i]
++            state=isinstance(spec,MambaSpec)
++            assert spec.block_size==12288 and list(c.region_shared_groups[i])==[group]
++            if state:
++                assert tuple(map(tuple,spec.shapes))==((36864,7),(96,128,128)) and 64512%spec.state_alignment==0
++            else:
++                assert c.region_row_offsets[i]==off and spec.dcp_sharded
++            assert self.stride*self.n<=store.nbytes()
++            assert off%32==size%32==self.stride%32==0
++            self.bases.append(store.data_ptr()+off//8)
++            self.sizes.append(size//8)
++            by_group.setdefault(group,[]).append((off,size,state))
++            if group not in self.reg:
++                self.dev=t.device
++                self.reg[group]=torch.empty(0,dtype=torch.int32,device=self.dev).set_(store,0,(self.n,self.stride//4),(self.stride//4,1))
++            assert self.reg[group].data_ptr()==store.data_ptr()
++        assert len(by_group)==4
++        self.stream=torch.cuda.Stream(device=self.dev)
++        plans={}
++        with torch.cuda.stream(self.stream):
++            for g,entries in by_group.items():
++                key=tuple(sorted(entries))
++                if key not in plans:
++                    plans[key]=torch.as_tensor(make_order(self.stride,key),device=self.dev)
++                self.maps[g]=plans[key]
++            self.tmp=torch.empty(self.stride//4,dtype=torch.int32,device=self.dev)
++        self.stream.synchronize()
++        print("K31 D fold TP8-ready",self.stride,len(plans),self.n,flush=True)
++    def view(self,meta,rank):
++        assert 0<=rank<8
++        meta.remote_tp_size=8
++        meta.remote_tp_rank=rank
++        if meta.kv_caches_base_addr:
++            meta.kv_caches_base_addr=[p+rank*(self.stride//8) for p in self.bases]
++            meta.kv_block_lens=self.sizes
++            meta.registered_row_offsets=[-1]*len(self.bases)
++    def finish(self,blocks):
++        import torch,time
++        from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
++        st=time.monotonic()
++        assert len(blocks)==len(self.maps)
++        count=0
++        with torch.inference_mode(),torch.cuda.device(self.dev),torch.cuda.stream(self.stream):
++            for group,ids in enumerate(blocks):
++                for block in dict.fromkeys(ids):
++                    if block==NULL_BLOCK_ID:continue
++                    assert 0<=block<self.n
++                    dst=self.reg[group][block]
++                    torch.index_select(dst,0,self.maps[group],out=self.tmp)
++                    dst.copy_(self.tmp)
++                    count+=1
++            self.stream.synchronize()
++        self.count+=1
++        if self.count<=3 or not self.count%100:
++            print("K31 folded",self.count,count,round((time.monotonic()-st)*1000,3),flush=True)
+diff --git a/vllm/distributed/k31_wide.py b/vllm/distributed/k31_wide.py
+new file mode 100644
+--- /dev/null
++++ b/vllm/distributed/k31_wide.py
+@@ -0,0 +1,91 @@
++import os,functools
++import torch
++import torch.distributed as dist
++from vllm.distributed import get_ep_group
++from vllm.distributed.hierarchical_mega_moe import HierarchicalGroups
++from vllm.distributed.megamoe_rdma_ops import pack_fixed,stage_mxfp8
++H,E=3584,896
++SHAPES=(4,8,12,16,20,24,32,40,48,60,70,80,90,100,110,120,130,140,150,160,192,256)
++from vllm.distributed.roce.transport import VerbsTransport
++class Rails:
++ def __init__(self,groups,n,qps,reverse=0,option=0):
++  self.n=n;self.links=[];self.eps=[];self.ids={}
++  for i in range(n):
++   hc=tuple('mlx5_'+str(int(s)^i^(reverse==1))+':1' for s in os.environ['K31_HCAS'].split(','))
++   tr=VerbsTransport(groups,hcas=hc,gid_index=3,qps=qps,traffic_class=106,timeout_seconds=45,host_staging=(reverse==3 or (reverse==2 and N==0)),copy_self=False)
++   self.links.append(tr)
++   ep=tr.endpoint.peers[1-N]
++   if option:ep.fixed_pair(bool(option&1),bool(option&2))
++   if n==2:ep.stripe(i)
++   self.eps.append(ep)
++ def plan(self,t):
++  slot=self.links[0].plan(t,H,3824,torch.bfloat16,'bfloat16')[0]
++  for v in (slot.dispatch,slot.returning):
++   self.ids[v.id]=[v.id]
++   for tr in self.links[1:]:
++    meta=tr.endpoint.register_job(v.send.data_ptr(),v.receive.data_ptr(),v.regions[0].numel(),v.send.numel()*v.send.element_size()//2,v.send[0].numel()*v.send.element_size())
++    tr.endpoint.connect_job(meta['id'],tr._peers(meta))
++    self.ids[v.id].append(meta['id'])
++  return slot.dispatch,slot.returning
++ def post(self,v):
++  s=torch.cuda.current_stream().cuda_stream
++  for ep,idx in zip(self.eps,self.ids[v.id]):ep.submit(idx,s,0)
++ def wait(self,v):
++  s=torch.cuda.current_stream().cuda_stream
++  for ep,idx in zip(self.eps,self.ids[v.id]):ep.wait(idx,s,0)
++ def close(self):
++  for tr in reversed(self.links):tr.close()
++def stage(q,z,rows):
++ stage_mxfp8(z[:,:3696],z[:,3696:3760].view(torch.float32),z[:,3760:].view(torch.int32),q.x[rows],q.x_sf[rows],q.topk_idx[rows],q.topk_weights[rows])
++
++@functools.cache
++def setup():
++    global N
++    ep=get_ep_group()
++    assert ep.world_size==16
++    rank=dist.get_rank(ep.device_group)
++    N=rank//8
++    assert os.environ['VLLM_HOST_IP']==('__K31_HOST0__','__K31_HOST1__')[N]
++    groups=HierarchicalGroups.create(dist.get_process_group_ranks(ep.device_group),[j//8 for j in range(16)],rank,'nccl',ep.device_group)
++    tables=groups.topology.tables(torch.device('cuda',torch.cuda.current_device()))
++    link=Rails(groups,1,1,0,3)
++    for cap in SHAPES: link.plan(cap)
++    print('K31 EP16 NCCL+RoCE',rank,N,flush=True)
++    return groups,tables,link
++
++def launch(m,x,g,i,padding,shared,dg,q):
++    groups,tables,link=setup()
++    assert not m.has_fused_shared_experts and m.num_experts==E and m.top_k==16
++    assert m.weight_format.kernel=='fp8_fp4_mega_moe'
++    rows=x.size(0)
++    from vllm.forward_context import get_forward_context, is_forward_context_available
++    # A captured graph has the same padded shape on every EP rank. During
++    # eager execution use the synchronized DP maximum, including idle ranks.
++    if torch.cuda.is_current_stream_capturing():
++        need=rows
++    else:
++        meta=get_forward_context().dp_metadata if is_forward_context_available() else None
++        need=int(meta.num_tokens_across_dp_cpu.max()) if meta is not None else m.max_num_tokens
++    t=next(size for size in SHAPES if size>=need)
++    assert rows<=t<=m.max_num_tokens and x.size(1)==H,(rows,t,m.max_num_tokens)
++    if padding is not None:
++        i=i.masked_fill(padding.reshape(-1,1),-1)
++    if rows<t:
++        pad=torch.nn.functional.pad
++        x=pad(x,(0,0,0,t-rows))
++        g=pad(g,(0,0,0,t-rows))
++        i=pad(i,(0,0,0,t-rows),value=-1)
++    a,b=link.plan(t)
++    near=slice(N*t,(N+1)*t)
++    far=slice((1-N)*t,(2-N)*t)
++    pack_fixed(x,g,i,tables,E,16,'mxfp8',out=a.send)
++    link.post(a)
++    stage(q,a.send[near],near)
++    link.wait(a)
++    stage(q,a.receive[far],far)
++    dg.fp8_fp4_mega_moe(b.send,m.l1_weights,m.l2_weights,q,fast_math=m.fast_math,**m._kernel_kwargs)
++    link.post(b)
++    y=shared(x[:rows]) if shared is not None else None
++    link.wait(b)
++    z=b.send[near][:rows]+b.receive[far][:rows]
++    return z if y is None else z.add_(y)
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
+@@ -2493,6 +2493,8 @@
+             raise RuntimeError("Mooncake batch memory registration failed.")
+
+         self.device_kv_caches = kv_caches
++        self._k31_fold = None
++        self._k31_peers = {}
+         logger.debug(
+             "registered block_lens=%s kv_block_lens=%s",
+             self.block_len_per_layer,
+@@ -2673,6 +2675,10 @@
+             metadata = self._build_pull_metadata(
+                 pull_metas, include_layout=include_layout
+             )
++            from vllm.distributed.k31_fold8 import Fold
++            if self._k31_fold is None:
++                self._k31_fold = Fold(self)
++            self._k31_fold.view(metadata,self._k31_peers[worker_addr])
+             encoded_data = self._encoder.encode(metadata)
+             logger.debug(
+                 "MooncakeXferMetadata to %s is %d bytes (%s).",
+@@ -2782,6 +2788,14 @@
+         if pull_meta.pull_tasks_count > 0:
+             pull_meta.pull_tasks_count -= 1
+         if pull_meta.pull_tasks_count == 0 and any(pull_meta.local_block_ids):
++            if not pull_meta.failed:
++                try:
++                    self._k31_fold.finish(pull_meta.local_block_ids)
++                except Exception:
++                    logger.exception("K31 D fold failed")
++                    pull_meta.failed=True
++                    self._failed_recv_reqs.put(pull_meta.d_req_id)
++                    self.xfer_stats.record_failed_recv()
+             self.finished_recving_reqs.add(pull_meta.d_req_id)
+
+     def get_block_ids_with_load_errors(self) -> set[int]:
+@@ -2867,9 +2881,10 @@
+         self, remote_engine_id: EngineId
+     ) -> dict[int, list[int]]:
+         """Return the producer PP ranks to pull from, by producer TP rank."""
+-        remote_tp_ranks = self.transfer_topo.handshake_target_ranks(
+-            self._tp_size[remote_engine_id]
+-        )
++        assert self.tp_size==1 and self._tp_size[remote_engine_id]==8
++        remote_tp_ranks = list(range(8))
++        for r in remote_tp_ranks:
++            self._k31_peers[self._remote_agents[remote_engine_id][r][0]] = r
+         selected_remote_pp: dict[int, list[int]] = {}
+         for remote_tp_rank in remote_tp_ranks:
+             pp_to_addr = self._remote_agents[remote_engine_id][remote_tp_rank]

@@ -1,0 +1,276 @@
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
+@@ -2493,6 +2493,9 @@
+             raise RuntimeError("Mooncake batch memory registration failed.")
+
+         self.device_kv_caches = kv_caches
++        self._k31_fold = None
++        self._k31_peers = {}
++        self._k31_pending = set()
+         logger.debug(
+             "registered block_lens=%s kv_block_lens=%s",
+             self.block_len_per_layer,
+@@ -2673,6 +2676,10 @@
+             metadata = self._build_pull_metadata(
+                 pull_metas, include_layout=include_layout
+             )
++            from vllm.k31_mix.fold import Fold
++            if self._k31_fold is None:
++                self._k31_fold = Fold(self)
++            self._k31_fold.view(metadata,self._k31_peers[worker_addr])
+             encoded_data = self._encoder.encode(metadata)
+             logger.debug(
+                 "MooncakeXferMetadata to %s is %d bytes (%s).",
+@@ -2782,6 +2789,22 @@
+         if pull_meta.pull_tasks_count > 0:
+             pull_meta.pull_tasks_count -= 1
+         if pull_meta.pull_tasks_count == 0 and any(pull_meta.local_block_ids):
++            if pull_meta.failed:
++                self.finished_recving_reqs.add(pull_meta.d_req_id)
++                return
++            task=asyncio.create_task(self._k31_complete(pull_meta))
++            self._k31_pending.add(task)
++            task.add_done_callback(self._k31_pending.discard)
++
++    async def _k31_complete(self,pull_meta):
++        try:
++            await self._k31_fold.finish(pull_meta)
++        except Exception:
++            logger.exception("K31 D fold failed")
++            pull_meta.failed=True
++            self._failed_recv_reqs.put(pull_meta.d_req_id)
++            self.xfer_stats.record_failed_recv()
++        finally:
+             self.finished_recving_reqs.add(pull_meta.d_req_id)
+
+     def get_block_ids_with_load_errors(self) -> set[int]:
+@@ -2867,9 +2890,10 @@
+         self, remote_engine_id: EngineId
+     ) -> dict[int, list[int]]:
+         """Return the producer PP ranks to pull from, by producer TP rank."""
+-        remote_tp_ranks = self.transfer_topo.handshake_target_ranks(
+-            self._tp_size[remote_engine_id]
+-        )
++        assert self.tp_size==4 and self._tp_size[remote_engine_id]==8
++        remote_tp_ranks = [self.tp_rank, self.tp_rank+4]
++        for r in remote_tp_ranks:
++            self._k31_peers[self._remote_agents[remote_engine_id][r][0]] = r
+         selected_remote_pp: dict[int, list[int]] = {}
+         for remote_tp_rank in remote_tp_ranks:
+             pp_to_addr = self._remote_agents[remote_engine_id][remote_tp_rank]
+diff --git a/vllm/k31_mix/__init__.py b/vllm/k31_mix/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/vllm/k31_mix/fold.py b/vllm/k31_mix/fold.py
+new file mode 100644
+--- /dev/null
++++ b/vllm/k31_mix/fold.py
+@@ -0,0 +1,207 @@
++"""TP8/DCP8 → TP4/DCP4. Receive r,r+4 for attention and redistribute KDA
++over local GPU IPC to put contiguous global head ranges on each TP rank.
++Only tiny rendezvous records go through the container's private /dev/shm.
++"""
++import numpy as np
++import ctypes as C
++import os, asyncio, hashlib, time
++from pathlib import Path
++V=C.c_void_p
++class Handle(C.Structure):
++    _fields_=[("buf",C.c_ubyte*64)]
++def check(rc):
++    if rc: raise RuntimeError("K31 CUDA IPC error %s"%rc)
++
++def order(stride,entries):
++    assert stride%8==0
++    lane=stride//8
++    out=np.zeros(stride//4,dtype=np.int32)
++    last=0
++    for off,size,state in sorted(entries):
++        assert last<=off and (off|size)%8==0 and off+size<=stride
++        last=off+size
++        view=out[off//4:last//4]
++        base=off//8
++        if state:
++            assert size==1701888
++            q=12*128*7*2//4
++            rec=12*128*128
++            assert (3*q+rec)*2==len(view)
++            for rank in range(2):
++                src=lane*rank+base
++                for band in range(3):
++                    t=(band*2+rank)*q
++                    view[t:t+q]=src+band*q+np.arange(q,dtype=np.int32)
++                t=q*6+rank*rec
++                view[t:t+rec]=src+q*3+np.arange(rec,dtype=np.int32)
++        else:
++            width,rem=divmod(size,3072)
++            assert rem==0 and width in (68,352,576)
++            t=np.arange(3072,dtype=np.int32)
++            row=base+lane*(t%2)
++            i=t//2
++            if width==68:
++                # Every 64-token MXFP4 payload is followed by its scale plane.
++                b=row+(i//64)*(64*17)
++                p=view.reshape(-1,64*17)
++                p[:,:1024]=((b+i%64*16)[:,None]+np.arange(16,dtype=np.int32)).reshape(-1,1024)
++                p[:,1024:]=(b+1024+i%64).reshape(-1,64)
++            else:
++                w=width//4
++                view.reshape(-1,w)[:]=(row+i*w)[:,None]+np.arange(w,dtype=np.int32)
++    assert out.min()>=0 and out.max()<len(out)
++    return out
++
++def sources(rank):
++    # For KDA on D rank r, the global TP8 inputs are 2r, 2r+1.
++    return [((2*rank+j)%4,(2*rank+j)//4) for j in (0,1)]
++class Fold:
++    def __init__(self,c):
++        import torch
++        from vllm.v1.kv_cache_interface import MambaSpec
++        assert c.tp_size==4 and c.pp_size==c._physical_blocks_per_logical_kv_block==1
++        self.rank=c.tp_rank
++        self.n=c.kv_cache_config.num_blocks
++        self.stride,=set(c.block_len_per_layer)
++        self.reg={}
++        self.bases=[]
++        self.sizes=[]
++        self.maps={}
++        self.count=0
++        self.pending={}
++        self.slots=[]
++        self.peers={}
++        self.root=Path('/dev/shm')/('k31-fold4-'+str(c.dp_rank))
++        self.root.mkdir(mode=0o700,exist_ok=True)
++        by_group={}
++        self.kda=set()
++        for i,name in enumerate(c.registered_layer_names):
++            spec=c._layer_specs[name]
++            g=c.registered_group_indices[i]
++            t=c.device_kv_caches[name]
++            store=t.untyped_storage()
++            off=c.kv_caches_base_addr[i]-store.data_ptr()
++            size=c.kv_block_len_per_layer[i]
++            state=isinstance(spec,MambaSpec)
++            assert list(c.region_shared_groups[i])==[g] and spec.block_size in (3072,12288)
++            if state:
++                self.kda.add(g)
++                assert tuple(map(tuple,spec.shapes))==((9216,7),(24,128,128)) and 64512%spec.state_alignment==0
++            else:
++                assert c.region_row_offsets[i]==off and spec.dcp_sharded
++            assert self.stride*self.n<=store.nbytes()
++            assert (off|size|self.stride)%8==0
++            self.bases.append(store.data_ptr()+off//2)
++            self.sizes.append(size//2)
++            by_group.setdefault(g,[]).append((off,size,state))
++            if g not in self.reg:
++                self.dev=t.device
++                self.reg[g]=torch.empty(0,dtype=torch.int32,device=self.dev).set_(store,0,(self.n,self.stride//4),(self.stride//4,1))
++            assert self.reg[g].data_ptr()==store.data_ptr()
++        assert len(by_group)==4 and len(self.kda)==3
++        torch.cuda.set_device(self.dev)
++        self.stream=torch.cuda.Stream(device=self.dev)
++        self.raw=V(self.stream.cuda_stream)
++        plans={}
++        with torch.cuda.stream(self.stream):
++            for g,entries in by_group.items():
++                key=tuple(sorted(entries))
++                if key not in plans:
++                    plans[key]=torch.as_tensor(order(self.stride,key),device=self.dev)
++                self.maps[g]=plans[key]
++            self.tmp=torch.empty(self.stride//4,dtype=torch.int32,device=self.dev)
++        self.stream.synchronize()
++        self.cu=C.CDLL("libcudart.so.13")
++        self.cu.cudaIpcOpenMemHandle.argtypes=[C.POINTER(V),Handle,C.c_uint]
++        self.cu.cudaMemcpyAsync.argtypes=[V,V,C.c_size_t,C.c_int,V]
++        print("K31 D TP8 to TP4 ready",self.rank,self.stride,len(plans),self.n,flush=True)
++    def view(self,meta,rank):
++        assert 0<=rank<8 and rank%4==self.rank
++        meta.remote_tp_size=8
++        meta.remote_tp_rank=rank
++        if meta.kv_caches_base_addr:
++            meta.kv_caches_base_addr=[p+(rank//4)*(self.stride//2) for p in self.bases]
++            meta.kv_block_lens=self.sizes
++            meta.registered_row_offsets=[-1]*len(self.bases)
++    def copy(self,dst,src,size):
++        check(self.cu.cudaMemcpyAsync(dst,src,size,3,self.raw))
++    def borrow(self,size):
++        for slot,paths in list(self.pending.items()):
++            if not any(p.exists() for p in paths): del self.pending[slot]
++        for j,(p,h,capacity) in enumerate(self.slots):
++            if j not in self.pending and capacity>=size:return j,p,h
++        size=max(size,3*self.stride)
++        if size+sum(x[2] for x in self.slots)>3*2**30:
++            raise RuntimeError("K31 IPC slot limit")
++        v=V()
++        check(self.cu.cudaMalloc(C.byref(v),C.c_size_t(size)))
++        h=Handle()
++        check(self.cu.cudaIpcGetMemHandle(C.byref(h),v))
++        self.slots.append((v.value,bytes(h),size))
++        return len(self.slots)-1,v.value,bytes(h)
++    def resolve(self,h):
++        if h not in self.peers:
++            p=V()
++            check(self.cu.cudaIpcOpenMemHandle(C.byref(p),Handle.from_buffer_copy(h),1))
++            self.peers[h]=p.value
++        return self.peers[h]
++    def reorder(self,pages):
++        import torch
++        for group,block in pages:
++            dst=self.reg[group][block]
++            torch.index_select(dst,0,self.maps[group],out=self.tmp)
++            dst.copy_(self.tmp)
++    async def finish(self,m):
++        import torch
++        from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
++        t0=time.monotonic()
++        states,attn=[],[]
++        assert len(m.local_block_ids)==4
++        for g,ids in enumerate(m.local_block_ids):
++            for b in dict.fromkeys(ids):
++                if b==NULL_BLOCK_ID: continue
++                assert 0<=b<self.n
++                (states if g in self.kda else attn).append((g,b))
++        # TP ranks have the same block tables, but may see the requests in
++        # different orders. Match by transfer id and full state-block list.
++        def key(x):return hashlib.sha256(repr(x).encode()).hexdigest()[:32]
++        nonce=key((m.remote_engine_id,m.transfer_id,states))
++        def flag(r,part):return self.root/(nonce+'-'+str(r)+'-'+str(part))
++        torch.cuda.set_device(self.dev)
++        with torch.inference_mode(),torch.cuda.stream(self.stream):
++            if states:
++                slot,base,h=self.borrow(len(states)*self.stride)
++                for j,(g,b) in enumerate(states):
++                    self.copy(base+j*self.stride,self.reg[g][b].data_ptr(),self.stride)
++                self.stream.synchronize()
++                paths=[flag(self.rank,i) for i in (0,1)]
++                self.pending[slot]=paths
++                for path in paths:
++                    tmp=path.with_suffix('.tmp')
++                    tmp.write_bytes(h)
++                    os.replace(tmp,path)
++            self.reorder(attn)
++            self.stream.synchronize()
++        t1=time.monotonic()
++        if states:
++            needed=[(r,part,flag(r,part)) for r,part in sources(self.rank)]
++            while not all(p.exists() for r,part,p in needed):
++                if time.monotonic()-t0>30:raise TimeoutError('TP4 KDA rendezvous '+str(self.rank))
++                await asyncio.sleep(0.0005)
++            t2=time.monotonic()
++            half=self.stride//2
++            with torch.inference_mode(),torch.cuda.stream(self.stream):
++                for k,(r,part,p) in enumerate(needed):
++                    addr=base if r==self.rank else self.resolve(p.read_bytes())
++                    for j,(g,b) in enumerate(states):
++                        self.copy(self.reg[g][b].data_ptr()+k*half,addr+j*self.stride+part*half,half)
++                self.reorder(states)
++                self.stream.synchronize()
++            # A given (rank,part) has one reader. Reuse only after both reads.
++            for r,part,p in needed:p.unlink()
++        else:
++            t2=t1
++        self.count+=1
++        if self.count<=4 or self.count%50==0:
++            print("K31 TP4 folded",self.count,len(attn),len(states),len(self.slots),
++                round((time.monotonic()-t0)*1000,3),round((t2-t1)*1000,3),flush=True)

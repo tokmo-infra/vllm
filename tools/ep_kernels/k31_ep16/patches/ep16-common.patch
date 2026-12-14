@@ -1,0 +1,156 @@
+diff --git a/vllm/distributed/roce/transport.py b/vllm/distributed/roce/transport.py
+--- a/vllm/distributed/roce/transport.py
++++ b/vllm/distributed/roce/transport.py
+@@ -21,8 +21,6 @@
+
+
+ class _Endpoint(Protocol):
+-    def fixed_pair(self, eager: bool, spin: bool) -> None: ...
+-    def stripe(self, stripe: int) -> None: ...
+     def info(self) -> dict[str, Any]: ...
+     def connect(self, remote: dict[str, Any]) -> None: ...
+     def register_job(
+@@ -136,7 +134,7 @@
+
+ @dataclass
+ class Transfer:
+-    endpoint: _PeerEndpoints
++    endpoint: _Endpoint
+     id: int
+     send: torch.Tensor
+     receive: torch.Tensor
+diff --git a/vllm/distributed/roce/verbs.cpp b/vllm/distributed/roce/verbs.cpp
+--- a/vllm/distributed/roce/verbs.cpp
++++ b/vllm/distributed/roce/verbs.cpp
+@@ -373,8 +373,7 @@
+   // This can never be used by a generic sparse transfer or by a single job.
+   void fixed_pair(bool eager, bool spin) {
+     std::lock_guard<std::mutex> lock(mutex_);
+-    require(jobs_.empty() && world_ == 2 && !copy_self_ && !wait_mod_,
+-            "need fresh 2-way endpoint");
++    require(jobs_.empty() && world_ == 2 && !copy_self_ && !wait_mod_, "need fresh 2-way endpoint");
+     fixed_ = true;
+     eager_ = eager;
+     if (!spin) return;
+@@ -395,9 +394,8 @@
+   ret;
+ }
+ )ptx";
+-    cuda_check(cuModuleLoadData(&wait_mod_, ptx), "load wait kernel");
+-    cuda_check(cuModuleGetFunction(&wait_fn_, wait_mod_, "wait_rdma"),
+-               "resolve wait kernel");
++    cuda_check(cuModuleLoadData(&wait_mod_, ptx),"load wait kernel");
++    cuda_check(cuModuleGetFunction(&wait_fn_,wait_mod_,"wait_rdma"),"resolve wait kernel");
+   }
+   void stripe(int stripe) {
+     std::lock_guard<std::mutex> lock(mutex_);
+@@ -481,11 +479,9 @@
+     if (staged)
+       cuda_check(cuStreamWaitEvent(stream, staged, 0), "join send staging");
+     if (wait_fn_) {
+-      require(!rows_pointer, "fixed pair has no counts");
++      require(!rows_pointer,"fixed pair has no counts");
+       void* args[] = {&done};
+-      cuda_check(
+-          cuLaunchKernel(wait_fn_, 1, 1, 1, 1, 1, 1, 0, stream, args, nullptr),
+-          "wait for CQ");
++      cuda_check(cuLaunchKernel(wait_fn_,1,1,1,1,1,1,0,stream,args,nullptr),"wait for CQ");
+       return;
+     }
+     cuda_check(cuStreamWaitValue32(stream, done, 1, CU_STREAM_WAIT_VALUE_EQ),
+@@ -567,7 +563,7 @@
+                 "only fixed length GPU transfers can be striped");
+         const int i = stripe_ * count_ + q;
+         begin = job.bytes * i / (2 * count_);
+-        end = job.bytes * (i + 1) / (2 * count_);
++        end = job.bytes * (i+1) / (2 * count_);
+         require(end > begin, "empty stripe");
+       }
+       if (begin == end) {
+@@ -656,22 +652,18 @@
+                       "RDMA epoch overflow");
+               ++job.epoch;
+               job.active_bytes =
+-                  fixed_ ? job.bytes
+-                         : size_t(load(&job.flags->send_rows)) * job.row_bytes;
++                  fixed_ ? job.bytes : size_t(load(&job.flags->send_rows)) * job.row_bytes;
+               require(job.active_bytes <= job.bytes,
+                       "Outgoing row count exceeds registered capacity");
+               job.active = true;
+               job.request_ns = now_ns();
+               if (eager_) {
+-                require((!expect_return_ && id % 2 == 0) ||
+-                            (expect_return_ && id == expected_job_),
+-                        "nonalternating fixed transfers");
++                require((!expect_return_ && id%2==0) || (expect_return_ && id==expected_job_), "nonalternating fixed transfers");
+                 expect_return_ = !expect_return_;
+-                expected_job_ = id + 1;
++                expected_job_ = id+1;
+                 job.peer_epoch = job.epoch;
+                 job.peer_bytes[job.epoch % 2] = job.bytes;
+-              } else
+-                advertise(id, job);
++              } else advertise(id, job);
+             }
+             if (!job.active) continue;
+             require(now_ns() - job.request_ns <= timeout_ns_,
+diff --git a/vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py b/vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py
+--- a/vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py
++++ b/vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py
+@@ -10,7 +10,6 @@
+ """
+
+ import math
+-import os
+ from collections.abc import Callable, Iterable
+ from dataclasses import dataclass, replace
+ from inspect import signature
+@@ -785,12 +784,8 @@
+         from vllm.utils.deep_gemm import _import_deep_gemm
+
+         deep_gemm = _import_deep_gemm()
+-        wide = bool(os.environ.get("K31_EP16_HOSTS"))
+-        group = get_ep_group().device_group
+-        if wide:
+-            from vllm.distributed.k31_wide import setup
+-
+-            group = setup()[0].local_group
++        from vllm.distributed.k31_wide import setup
++        group = setup()[0].local_group
+         key = (
+             id(group),
+             torch.accelerator.current_device_index(),
+@@ -808,8 +803,8 @@
+         if symm_buffer is None:
+             args = (
+                 group,
+-                self.num_experts // 2 if wide else self.num_experts,
+-                2 * self.max_num_tokens if wide else self.max_num_tokens,
++                self.num_experts // 2,
++                2 * self.max_num_tokens,
+                 self.top_k,
+                 self.hidden_size,
+                 self.intermediate_size,
+@@ -971,19 +966,9 @@
+         deep_gemm = _import_deep_gemm()
+         fmt = self.weight_format
+         symm_buffer = self.get_symm_buffer()
+-        if os.environ.get("K31_EP16_HOSTS"):
+-            from vllm.distributed.k31_wide import launch
+-
+-            return launch(
+-                self,
+-                hidden_states,
+-                topk_weights,
+-                topk_ids,
+-                is_padding,
+-                shared_experts,
+-                deep_gemm,
+-                symm_buffer,
+-            )
++        from vllm.distributed.k31_wide import launch
++        return launch(self,hidden_states,topk_weights,topk_ids,is_padding,
++                      shared_experts,deep_gemm,symm_buffer)
+         kwargs = dict(self._kernel_kwargs)
+         block_m_num_tokens = num_tokens
+         if fmt == MEGA_MOE_MXFP4_SM90:
