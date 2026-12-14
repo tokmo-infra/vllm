@@ -435,11 +435,10 @@ Strict isolation requires a Mooncake master started with `--enable_multi_tenants
 
 ### Lookup timeout and circuit breaker
 
-Each admitted prefix lookup (blocking, async, and arrival-time prefetch) waits
-at most `lookup_timeout_s` (see below). Async lookups wait for the serial RPC
-channel before starting this deadline; waiting for another lookup does not
-turn the request into a cache miss. Arrival-time prefetch declines new work
-while that channel is occupied, leaving the scheduler to retry it.
+Async lookups start the `lookup_timeout_s` deadline when the serial worker
+takes a job off its queue. A pending job stays pending even if it has already
+waited longer than that interval. Blocking requests include queue time.
+Arrival-time prefetch uses a separate admission limit.
 A timeout or lookup error returns a cache miss so the request computes locally.
 Only lookups that reached the store count as failures; lookups that expire
 while queued behind others do not. After 3 consecutive failures, lookups are
@@ -456,7 +455,7 @@ Lookups taking at least 500 ms also log token/key counts and stage durations;
 prompt contents and cache keys are not logged. Size the RPC timeout using the
 full lookup duration for the deployment's longest supported prompts.
 
-This bounds the scheduler's wait for prefix lookup. It does not cancel a master
+The RPC timeout does not bound asynchronous queue residence or cancel a master
 RPC already running inside the worker or apply to KV loads and saves. Store
 reset waits at most 60 seconds.
 
@@ -472,8 +471,9 @@ Store reads.
 
 - `load_async` (bool): Enable asynchronous loading for better compute-I/O overlap. Default: `true`.
 - `lookup_async` (bool): Run the external prefix-cache lookup on a background thread without waiting for its result. With a positive `lookup_prefetch_limit`, lookup starts as soon as the request is added to the scheduler, so it overlaps the time the request waits in the queue. GPU KV allocation and loading still happen through the scheduler. Default: `false`.
-- `lookup_prefetch_limit` (int): Maximum number of arrival-time lookups in flight. The serial RPC worker accepts up to 64 outstanding async lookups including queued work. A full queue defers new lookups to a later scheduler step. Set to a positive value to enable arrival-time lookup. Default: `0` (disabled).
-- `lookup_stats_interval_s` (float): Set a positive value to log cumulative scheduler-side lookup counts at most once per interval. The default is `0` (disabled). Pending polls and rejected submissions are attempts. Only `submitted` counts accepted async jobs. `expired_unread` and `expired_after_read` distinguish a stale result before and after the scheduler has read it. `age_us_sum` sums result ages in microseconds at block allocation for `consumed` lookups.
+- `lookup_prefetch_limit` (int) limits arrival-time prefetches. The default of `0` disables arrival-time prefetch. Other requests wait for a scheduler lookup.
+- `lookup_max_outstanding` (int) limits running and queued ordinary async lookups per client, including prefetches. The default of `64` defers excess work to a later scheduling step. Set it to `0` for uncapped admission on this experimental branch. RPCs still run serially. Queue memory and waiting time can grow under sustained overload. Session retention uses a separate path.
+- `lookup_stats_interval_s` (float): Set a positive value to log cumulative scheduler and worker lookup counts at most once per interval. The default is `0` (disabled). Pending polls and rejected submissions are attempts. Only `submitted` counts accepted async jobs. `expired_unread` and `expired_after_read` distinguish a stale result before and after the scheduler has read it. `age_us_sum` sums result ages in microseconds at block allocation for `consumed` lookups.
 - `lookup_prefetch_ttl_s` (float): Maximum age of a completed async lookup result, measured from when its RPC returned. Older results are looked up again, as are lookups whose token/hash range changed. Pending lookups use the separate lookup timeout above. Default: `2.0` seconds.
 - `lookup_timeout_s` (float): Maximum wait for an admitted prefix lookup. Async scheduler wait for the occupied RPC channel does not consume this budget. Default: `1.0` seconds.
 - `lookup_rpc_port` (int): Custom port for the ZMQ lookup RPC socket. Default: `0`.
