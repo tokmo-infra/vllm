@@ -1,0 +1,7 @@
+# The benchmark snapshots use this identifier for a tuple of linear weights.
+[default.extend-identifiers]
+lins = "lins"
+
+# Preserve the repository's dictionary entry for torch.arange.
+[default.extend-words]
+arange = "arange"

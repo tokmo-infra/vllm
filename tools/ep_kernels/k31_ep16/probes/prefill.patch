@@ -1,0 +1,198 @@
+diff --git a/vllm/prefill.py b/vllm/prefill.py
+--- a/vllm/prefill.py
++++ b/vllm/prefill.py
+@@ -128,7 +128,8 @@
+  def __init__(self,group,ids,layer):
+   e=len(ids)
+   self.dg=_import_deep_gemm()
+-  self.b=self.dg.get_symm_buffer_for_mega_moe(group,e*8,320,16,H,I,mma_type="fp8xfp4",activation="situ")
++  if not hasattr(Native,"buf"):Native.buf=self.dg.get_symm_buffer_for_mega_moe(group,e*8,8192,16,H,I,mma_type="fp8xfp4",activation="situ")
++  self.b=Native.buf
+   def alloc(n,k):
+    return (torch.empty((e,n,k//2),device='cuda',dtype=torch.int8),torch.empty((e,k//128,n),device='cuda',dtype=torch.int32).transpose(-1,-2))
+   self.w1=alloc(2*I,H); self.w2=alloc(H,I)
+@@ -154,11 +155,11 @@
+   return self.launch(torch.empty((t,H),device='cuda',dtype=torch.bfloat16) if out is None else out)
+  def direct(self,x,g,i):return self(x,g,i,True)
+ def timed(fn,mode,t,ref=None,loops=28,samples=7):
+- for _ in range(4):result=fn()
++ for _ in range(2):result=fn()
+  torch.cuda.synchronize();dist.barrier(group=cpu)
+  graph=torch.cuda.CUDAGraph()
+  with torch.cuda.graph(graph):result=fn()
+- for _ in range(20):graph.replay()
++ for _ in range(3):graph.replay()
+  torch.cuda.synchronize()
+  vals=[]
+  for _ in range(samples):
+@@ -172,7 +173,7 @@
+  if ref is not None:
+   err=(result.float()-ref.float()).norm()/ref.float().norm().clamp(min=1e-8)
+   error=float(err)
+- group=[None]*16
++ group=[None]*8
+  dist.all_gather_object(group,(vals,error),group=cpu)
+  worst=[max(p[0][j] for p in group) for j in range(samples)]
+  errs=[p[1] for p in group if p[1] is not None]
+@@ -186,95 +187,76 @@
+ @torch.no_grad()
+ def main():
+  global cpu,records
+- torch.cuda.set_device(L); torch.manual_seed((19281 if tag.endswith("rev") else 59281)+R)
+- dist.init_process_group("nccl",device_id=torch.device("cuda",L),timeout=datetime.timedelta(seconds=150))
++ torch.cuda.set_device(L);torch.manual_seed(67213+L)
++ dist.init_process_group("nccl",device_id=torch.device("cuda",L),timeout=datetime.timedelta(seconds=180))
+  cpu=dist.new_group(backend='gloo')
+- groups=HierarchicalGroups.create(list(range(16)),[j//8 for j in range(16)],R,'nccl',dist.group.WORLD)
+- log('groups ready')
+- fourth=group_tp(4)
+- tp={1:None,4:fourth,8:groups.local_group}
++ group=dist.group.WORLD
+  records=[]
+- rev=tag.endswith('rev')
+- layers=[10,11,45,80]
+- shapes=[100,40,160,80,120,60,10,20,5]
+- if rev:
+-  layers.reverse();shapes.reverse()
++ layers=[14,13,12,10,9,8]
+  weights=[]
++ tp=8
+  for layer in layers:
+-  a=Native(groups.local_group,range(112*L,112*(L+1)),layer)
+-  b=Native(groups.local_group,range(56*R,56*(R+1)),layer)
+   w=read_mlp(layer)
+-  shared_dict={p:split_shared(w,p) for p in tp}
+-  lins={p:linears(layer,p) for p in tp}
+-  weights.append((a,b,w,shared_dict,lins))
+-  log('loaded',layer)
+- tables=groups.topology.tables(torch.device('cuda',L))
+- net=Rails(groups,1,1,0,3)
+- for t in shapes:
+-  data=torch.randn(4,t,7168,device='cuda',dtype=torch.bfloat16)
+-  a1,b1=net.plan(t)
+-  near=slice(N*t,(N+1)*t);far=slice((1-N)*t,(2-N)*t)
+-  def bench(p,wide_ep,late):
+-   result=[]
+-   for j,(small,wide,w,sh,_) in enumerate(weights):
+-    x0=data[j]
+-    if p==1:
+-     z,g,i,front=parts(x0,w)
++  f=linears(layer,1)
++  meta=[a.shape for a in f]
++  full=torch.cat([a.view(-1) for a in f])
++  assert full.numel()%8==0
++  tp_w=linears(layer,8)
++  shard=full.chunk(8)[L].clone()
++  assert torch.equal(shard,full.chunk(8)[L])
++  del f,full
++  native=Native(group,range(112*L,112*(L+1)),layer)
++  weights.append((w,split_shared(w,8),tp_w,shard,native))
++  log('loaded',layer,'shard',shard.numel()*2)
++ side=torch.cuda.Stream()
++ slots=[shard.new_empty(shard.numel()*8) for _ in range(3)]
++ def view(x):
++  return [a.view(s) for a,s in zip(x.split([m.numel() for m in meta]),meta)]
++ def pull(j):
++  dist.all_gather_into_tensor(slots[j%3],weights[j][3],group=group)
++ pull(0);pull(1)
++ # Both layouts read exactly the same synthetic inputs for attention projections and the independent MoE.
++ for t in (512,2048,8192,4096,1024):
++  x=torch.randn(t,7168,device='cuda',dtype=torch.bfloat16)
++  values=torch.randn(t,12288,device='cuda',dtype=torch.bfloat16)
++  split_values=gather(values,8,group).chunk(8,1)[L].contiguous()
++  def run(mode):
++   main=torch.cuda.current_stream()
++   if mode==2:side.wait_stream(main)
++   for j,(w,sh,tw,local,expert) in enumerate(weights):
++    if mode in (0,3):
++     output=dense_cost(x,8,group,tw,split_values)
++     if mode==0:
++      z,g,i=route(x,w)
++      y=sp_shared(x,sh,8,group)
++     else:
++      z,g,i,front=parts(x,w)
++      y=shared(front,w)
+     else:
+-     z,g,i=route(x0,w)
+-    if wide_ep:
+-     pack_fixed(z,g,i,tables,E,16,'mxfp8',out=a1.send)
+-     net.post(a1);stage(wide.b,a1.send[near],near)
+-     if not late:y=shared(front,w) if p==1 else sp_shared(x0,sh[p],p,tp[p])
+-     net.wait(a1);stage(wide.b,a1.receive[far],far)
+-     wide.launch(b1.send)
+-     net.post(b1)
+-     if late:y=shared(front,w) if p==1 else sp_shared(x0,sh[p],p,tp[p])
+-     net.wait(b1)
+-     r=b1.send[near]+b1.receive[far]
+-    else:
+-     y=shared(front,w) if p==1 else sp_shared(x0,sh[p],p,tp[p])
+-     r=small(z,g,i)
+-    result.append(end(r,w,y))
+-   return torch.stack(result)
+-  methods={'base8':(8,False,False),'base4':(4,False,False),
+-   'wide8':(8,True,True),'wide4':(4,True,True),'wide1':(1,True,True),
+-   'first4':(4,True,False),'first8':(8,True,False)}
+-  if rev:methods=dict(reversed(list(methods.items())))
+-  ref=timed(lambda:bench(1,False,False),'ref8',t)
+-  graphs=[]
+-  for name,args in methods.items():
+-   timed(lambda args=args:bench(*args),name,t,ref)
+-   graph=torch.cuda.CUDAGraph()
+-   with torch.cuda.graph(graph):y=bench(*args)
+-   graphs.append((graph,y))
+-  timed(lambda:bench(8,False,False),'base8_again',t,ref)
+-  errors=[]
+-  for j in range(32):
+-   data.normal_()
+-   target=bench(1,False,False)
+-   row=[]
+-   for graph,y in graphs:
+-    graph.replay()
+-    d=(target.float()-y.float()).flatten(1).norm(dim=1)
+-    row.append(d/target.float().flatten(1).norm(dim=1).clamp(min=1.e-8))
+-   errors.append(torch.stack(row))
+-  worst=torch.stack(errors).amax(dim=0).cpu()
+-  dist.all_reduce(worst,op=dist.ReduceOp.MAX,group=cpu)
+-  log('MLP_CHECK',t,list(methods),worst.amax(dim=1).tolist())
+-  assert worst.max()<.015,worst
+-  del graph,graphs
+-  if t>=20:
+-   values=torch.randn(4,t,12288,device='cuda',dtype=torch.bfloat16)
+-   for p in ([8,4,1] if rev else [1,4,8]):
+-    inputs=[gather(v,p,tp[p]).chunk(p,1)[L%p].contiguous() for v in values]
+-    def projection():
+-     return torch.stack([dense_cost(data[j],p,tp[p],w[-1][p],inputs[j]) for j,w in enumerate(weights)])
+-    if (not rev and p==1) or (rev and p==8):dref=timed(projection,'proj'+str(p),t)
+-    else:timed(projection,'proj'+str(p),t,dref)
+-  torch.cuda.synchronize();dist.barrier(group=cpu)
+- net.close()
+- dist.destroy_process_group(fourth)
+- groups.close()
+- dist.destroy_process_group(cpu);dist.destroy_process_group();log('PASS')
++     if mode==1:pull(j)
++     else:
++      # Wait for the outstanding fetch before reusing the oldest stage.
++      # A different buffer supplies this layer while the next+1 layer arrives.
++      main.wait_stream(side)
++      side.wait_stream(main)
++      with torch.cuda.stream(side):pull((j+2)%len(layers))
++     output=dense_cost(x,1,None,view(slots[j%3]),values)
++     z,g,i,front=parts(x,w)
++     y=shared(front,w)
++    result=end(expert(z,g,i),w,y)
++   if mode==2:main.wait_stream(side)
++   return torch.cat([output,result],dim=0)
++  count=3 if t>=4096 else 5
++  ref=timed(lambda:run(2),'DWDP8_ahead',t,loops=count,samples=5)
++  serial=timed(lambda:run(1),'DWDP8_sync',t,ref,loops=count,samples=5)
++  pull(0);pull(1)
++  timed(lambda:run(3),'TP8_full_shared',t,ref,loops=count,samples=5)
++  timed(lambda:run(0),'TP8_EP8',t,ref,loops=count,samples=5)
++  async_result=ref
++  assert torch.equal(serial,async_result)
++  log('verify',t,'final outputs identical, maximum allocated GiB',round(torch.cuda.max_memory_allocated()/2**30,3))
++  dist.barrier(group=cpu)
++ torch.cuda.synchronize()
++ dist.destroy_process_group(cpu);dist.destroy_process_group()
++ log('PASS')
+ if __name__=='__main__':main()

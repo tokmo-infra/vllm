@@ -1,0 +1,285 @@
+diff --git a/vllm/probe.py b/vllm/probe.py
+new file mode 100644
+--- /dev/null
++++ b/vllm/probe.py
+@@ -0,0 +1,280 @@
++"""K31 routed layer. Each host has one NVLink group. Only the two GPU peers exchange rows."""
++import os,json,time,statistics,contextlib,datetime
++from pathlib import Path
++import torch,torch.distributed as dist
++from safetensors import safe_open
++from vllm.utils.deep_gemm import _import_deep_gemm
++from vllm.distributed.hierarchical_mega_moe import HierarchicalGroups,HierarchicalMegaMoE
++from vllm.distributed.megamoe_rdma_ops import pack_fixed,stage_mxfp8
++from vllm.distributed.roce.transport import get_verbs_transport
++from vllm.model_executor.layers.fused_moe.prepare_megamoe import prepare_megamoe_inputs
++from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import DeepGemmMegaMoEExperts as Layout
++H,I,E,K=3584,3072,896,16
++R=int(os.environ["RANK"]);L=R%8;N=R//8
++tag=os.environ["RUN"]
++def log(*args):
++ if L==0: print(N,*args,flush=True)
++from vllm.distributed.roce.transport import VerbsTransport
++class Rails:
++ def __init__(self,groups,n,qps,reverse=0,option=0):
++  self.n=n;self.links=[];self.eps=[];self.ids={}
++  for i in range(n):
++   hc=tuple('mlx5_'+str(int(s)^i^(reverse==1))+':1' for s in os.environ['K31_HCAS'].split(','))
++   tr=VerbsTransport(groups,hcas=hc,gid_index=3,qps=qps,traffic_class=106,timeout_seconds=45,host_staging=(reverse==3 or (reverse==2 and N==0)),copy_self=False)
++   self.links.append(tr)
++   ep=tr.endpoint.peers[1-N]
++   if option:ep.fixed_pair(bool(option&1),bool(option&2))
++   if n==2:ep.stripe(i)
++   self.eps.append(ep)
++ def plan(self,t):
++  slot=self.links[0].plan(t,H,3824,torch.bfloat16,'bfloat16')[0]
++  for v in (slot.dispatch,slot.returning):
++   self.ids[v.id]=[v.id]
++   for tr in self.links[1:]:
++    meta=tr.endpoint.register_job(v.send.data_ptr(),v.receive.data_ptr(),v.regions[0].numel(),v.send.numel()*v.send.element_size()//2,v.send[0].numel()*v.send.element_size())
++    tr.endpoint.connect_job(meta['id'],tr._peers(meta))
++    self.ids[v.id].append(meta['id'])
++  return slot.dispatch,slot.returning
++ def post(self,v):
++  s=torch.cuda.current_stream().cuda_stream
++  for ep,idx in zip(self.eps,self.ids[v.id]):ep.submit(idx,s,0)
++ def wait(self,v):
++  s=torch.cuda.current_stream().cuda_stream
++  for ep,idx in zip(self.eps,self.ids[v.id]):ep.wait(idx,s,0)
++ def close(self):
++  for tr in reversed(self.links):tr.close()
++from vllm import _custom_ops as ops
++from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import fused_grouped_topk
++def read_mlp(layer):
++ files=json.loads(Path('/model/model.safetensors.index.json').read_text())['weight_map']
++ def get(k):
++  name=f'language_model.model.layers.{layer}.block_sparse_moe.'+k
++  with safe_open('/model/'+files[name],framework='pt',device='cpu') as f:return f.get_tensor(name).cuda()
++ shared='shared_experts.'
++ return dict(gate=get('gate.weight'),bias=get('gate.e_score_correction_bias'),front=torch.cat([get(shared+'gate_proj.weight'),get(shared+'up_proj.weight'),get('routed_expert_down_proj.weight')]),down=get(shared+'down_proj.weight'),norm=get('routed_expert_norm.weight'),up=get('routed_expert_up_proj.weight'))
++def parts(x,w):
++ logits=torch.mm(x,w['gate'].t(),out_dtype=torch.float32)
++ gates,ids=fused_grouped_topk(x,logits,16,True,w['bias'],1,1,'sigmoid',1.)
++ front=torch.mm(x,w['front'].t())
++ return front[:,12288:].contiguous(),gates,ids,front
++def shared(front,w):
++ tmp=front.new_empty((front.shape[0],6144))
++ torch.ops._C.situ_and_mul(tmp,front[:,:12288].contiguous(),4.,25.)
++ return torch.mm(tmp,w['down'].t())
++def end(z,w,y):
++ normed=torch.empty_like(z)
++ ops.rms_norm(normed,z,w['norm'],1.e-5)
++ return y.addmm_(normed,w['up'].t())
++def group_tp(size):
++ # All ranks call the group constructors in the same order.
++ handle=None
++ for start in range(0,16,size):
++  members=list(range(start,start+size))
++  sub=dist.new_group(ranks=members,backend='nccl',timeout=datetime.timedelta(seconds=100))
++  if R in members:handle=sub
++ return handle
++def split_shared(w,p):
++ rank=L%p
++ local=lambda a:a.chunk(p,0)[rank].contiguous()
++ return (torch.cat([local(w['front'][:6144]),local(w['front'][6144:12288])]),w['down'].chunk(p,1)[rank].contiguous())
++def gather(x,p,group):
++ if p==1:return x
++ out=x.new_empty(p*x.shape[0],x.shape[1])
++ dist.all_gather_into_tensor(out,x,group=group)
++ return out
++def scatter(x,p,group):
++ if p==1:return x
++ out=x.new_empty(x.shape[0]//p,x.shape[1])
++ dist.reduce_scatter_tensor(out,x,group=group)
++ return out
++def sp_shared(x,state,p,group):
++ gateup,down=state
++ inp=gather(x,p,group)
++ inter=inp@ gateup.T
++ tmp=x.new_empty((inp.shape[0],6144//p))
++ torch.ops._C.situ_and_mul(tmp,inter,4.,25.)
++ return scatter(tmp@down.T,p,group)
++def route(x,w):
++ scores=torch.mm(x,w['gate'].T,out_dtype=torch.float32)
++ gates,ids=fused_grouped_topk(x,scores,16,True,w['bias'],1,1,'sigmoid',1.)
++ return x@w['front'][12288:].T,gates,ids
++def stage(q,z,rows):
++ stage_mxfp8(z[:,:3696],z[:,3696:3760].view(torch.float32),z[:,3760:].view(torch.int32),q.x[rows],q.x_sf[rows],q.topk_idx[rows],q.topk_weights[rows])
++def linears(layer,p):
++ files=json.loads(Path('/model/model.safetensors.index.json').read_text())['weight_map']
++ def get(k,mode=0):
++  name=f'language_model.model.layers.{layer}.self_attn.'+k+'.weight'
++  with safe_open('/model/'+files[name],framework='pt',device='cpu') as f:
++   a=f.get_tensor(name)
++   return (a if mode<0 else a.chunk(p,mode)[L%p]).contiguous().cuda()
++ if layer!=11:
++  w=torch.cat([get(k) for k in ('q_proj','k_proj','v_proj','g_proj','b_proj')]+[get('f_a_proj',-1)])
++  return (w,get('f_b_proj'),get('o_proj',1))
++ w=torch.cat([get('q_a_proj',-1),get('kv_a_proj_with_mqa',-1),get('g_proj')])
++ return (w,get('q_b_proj'),get('o_proj',1))
++def dense_cost(x,p,group,lins,values):
++ # Measure only the dominant input/output projection and TP collectives.
++ # Independent synthetic post-attention values exclude attention kernels.
++ inp=gather(x,p,group)
++ a,b,out=lins
++ v=inp@a.T
++ if b.shape[1]==128:aux=v[:,-128:].contiguous()@b.T
++ else:aux=v[:,:1536].contiguous()@b.T
++ return scatter(values@out.T,p,group)
++
++class Native:
++ _kernel_layout_shard=staticmethod(Layout._kernel_layout_shard)
++ _pack_scale=staticmethod(Layout._pack_scale)
++ def __init__(self,group,ids,layer):
++  e=len(ids)
++  self.dg=_import_deep_gemm()
++  self.b=self.dg.get_symm_buffer_for_mega_moe(group,e*8,320,16,H,I,mma_type="fp8xfp4",activation="situ")
++  def alloc(n,k):
++   return (torch.empty((e,n,k//2),device='cuda',dtype=torch.int8),torch.empty((e,k//128,n),device='cuda',dtype=torch.int32).transpose(-1,-2))
++  self.w1=alloc(2*I,H); self.w2=alloc(H,I)
++  files=json.loads(Path('/model/model.safetensors.index.json').read_text())['weight_map']
++  handles={}
++  with contextlib.ExitStack() as ctx:
++   for slot,idx in enumerate(ids):
++    for shard in ('w1','w2','w3'):
++     w=self.w2 if shard=='w2' else self.w1
++     for scale,tail in enumerate(('packed','scale')):
++      key=f'language_model.model.layers.{layer}.block_sparse_moe.experts.{idx}.{shard}.weight_{tail}'
++      f=files[key]
++      if f not in handles:handles[f]=ctx.enter_context(safe_open('/model/'+f,framework='pt',device='cpu'))
++      src=handles[f].get_tensor(key).cuda()
++      Layout._load_weight(self,w[scale][slot],src,shard,bool(scale))
++  torch.cuda.synchronize()
++ def launch(self,out):
++  self.dg.fp8_fp4_mega_moe(out,self.w1,self.w2,self.b,activation='situ',activation_alpha=4.,activation_beta=25.,activation_clamp=None,fast_math=True)
++  return out
++ def __call__(self,x,g,i,direct=False,out=None):
++  t=x.shape[0];b=self.b
++  (stage_mxfp8 if direct else prepare_megamoe_inputs)(x,g,i,b.x[:t],b.x_sf[:t],b.topk_idx[:t],b.topk_weights[:t])
++  return self.launch(torch.empty((t,H),device='cuda',dtype=torch.bfloat16) if out is None else out)
++ def direct(self,x,g,i):return self(x,g,i,True)
++def timed(fn,mode,t,ref=None,loops=28,samples=7):
++ for _ in range(4):result=fn()
++ torch.cuda.synchronize();dist.barrier(group=cpu)
++ graph=torch.cuda.CUDAGraph()
++ with torch.cuda.graph(graph):result=fn()
++ for _ in range(20):graph.replay()
++ torch.cuda.synchronize()
++ vals=[]
++ for _ in range(samples):
++  dist.barrier(group=cpu)
++  a,b=torch.cuda.Event(enable_timing=True),torch.cuda.Event(enable_timing=True)
++  a.record()
++  for it in range(loops):graph.replay()
++  b.record();b.synchronize()
++  vals.append(a.elapsed_time(b)*1000/loops)
++ error=None
++ if ref is not None:
++  err=(result.float()-ref.float()).norm()/ref.float().norm().clamp(min=1e-8)
++  error=float(err)
++ group=[None]*16
++ dist.all_gather_object(group,(vals,error),group=cpu)
++ worst=[max(p[0][j] for p in group) for j in range(samples)]
++ errs=[p[1] for p in group if p[1] is not None]
++ if errs:assert all(0<=e<0.025 for e in errs),(mode,errs)
++ rec=dict(rows=t,mode=mode,rank_samples=[g[0] for g in group],worst_us=worst,rank_medians=[statistics.median(g[0]) for g in group],median_us=statistics.median(worst),max_rel_l2=max(errs,default=None))
++ records.append(rec)
++ if L==0:
++  Path('/work/'+tag+'.json').write_text(json.dumps(records,indent=2))
++  log(t,mode,round(rec['median_us'],2),rec['max_rel_l2'])
++ return result.clone() if result is not None else None
++@torch.no_grad()
++def main():
++ global cpu,records
++ torch.cuda.set_device(L); torch.manual_seed((19281 if tag.endswith("rev") else 59281)+R)
++ dist.init_process_group("nccl",device_id=torch.device("cuda",L),timeout=datetime.timedelta(seconds=150))
++ cpu=dist.new_group(backend='gloo')
++ groups=HierarchicalGroups.create(list(range(16)),[j//8 for j in range(16)],R,'nccl',dist.group.WORLD)
++ log('groups ready')
++ fourth=group_tp(4)
++ tp={1:None,4:fourth,8:groups.local_group}
++ records=[]
++ rev=tag.endswith('rev')
++ layers=[10,11,45,80]
++ shapes=[100,40,160,80,120,60,10,20,5]
++ if rev:
++  layers.reverse();shapes.reverse()
++ weights=[]
++ for layer in layers:
++  a=Native(groups.local_group,range(112*L,112*(L+1)),layer)
++  b=Native(groups.local_group,range(56*R,56*(R+1)),layer)
++  w=read_mlp(layer)
++  shared_dict={p:split_shared(w,p) for p in tp}
++  lins={p:linears(layer,p) for p in tp}
++  weights.append((a,b,w,shared_dict,lins))
++  log('loaded',layer)
++ tables=groups.topology.tables(torch.device('cuda',L))
++ net=Rails(groups,1,1,0,3)
++ for t in shapes:
++  data=torch.randn(4,t,7168,device='cuda',dtype=torch.bfloat16)
++  a1,b1=net.plan(t)
++  near=slice(N*t,(N+1)*t);far=slice((1-N)*t,(2-N)*t)
++  def bench(p,wide_ep,late):
++   result=[]
++   for j,(small,wide,w,sh,_) in enumerate(weights):
++    x0=data[j]
++    if p==1:
++     z,g,i,front=parts(x0,w)
++    else:
++     z,g,i=route(x0,w)
++    if wide_ep:
++     pack_fixed(z,g,i,tables,E,16,'mxfp8',out=a1.send)
++     net.post(a1);stage(wide.b,a1.send[near],near)
++     if not late:y=shared(front,w) if p==1 else sp_shared(x0,sh[p],p,tp[p])
++     net.wait(a1);stage(wide.b,a1.receive[far],far)
++     wide.launch(b1.send)
++     net.post(b1)
++     if late:y=shared(front,w) if p==1 else sp_shared(x0,sh[p],p,tp[p])
++     net.wait(b1)
++     r=b1.send[near]+b1.receive[far]
++    else:
++     y=shared(front,w) if p==1 else sp_shared(x0,sh[p],p,tp[p])
++     r=small(z,g,i)
++    result.append(end(r,w,y))
++   return torch.stack(result)
++  methods={'base8':(8,False,False),'base4':(4,False,False),
++   'wide8':(8,True,True),'wide4':(4,True,True),'wide1':(1,True,True),
++   'first4':(4,True,False),'first8':(8,True,False)}
++  if rev:methods=dict(reversed(list(methods.items())))
++  ref=timed(lambda:bench(1,False,False),'ref8',t)
++  graphs=[]
++  for name,args in methods.items():
++   timed(lambda args=args:bench(*args),name,t,ref)
++   graph=torch.cuda.CUDAGraph()
++   with torch.cuda.graph(graph):y=bench(*args)
++   graphs.append((graph,y))
++  timed(lambda:bench(8,False,False),'base8_again',t,ref)
++  errors=[]
++  for j in range(32):
++   data.normal_()
++   target=bench(1,False,False)
++   row=[]
++   for graph,y in graphs:
++    graph.replay()
++    d=(target.float()-y.float()).flatten(1).norm(dim=1)
++    row.append(d/target.float().flatten(1).norm(dim=1).clamp(min=1.e-8))
++   errors.append(torch.stack(row))
++  worst=torch.stack(errors).amax(dim=0).cpu()
++  dist.all_reduce(worst,op=dist.ReduceOp.MAX,group=cpu)
++  log('MLP_CHECK',t,list(methods),worst.amax(dim=1).tolist())
++  assert worst.max()<.015,worst
++  del graph,graphs
++  if t>=20:
++   values=torch.randn(4,t,12288,device='cuda',dtype=torch.bfloat16)
++   for p in ([8,4,1] if rev else [1,4,8]):
++    inputs=[gather(v,p,tp[p]).chunk(p,1)[L%p].contiguous() for v in values]
++    def projection():
++     return torch.stack([dense_cost(data[j],p,tp[p],w[-1][p],inputs[j]) for j,w in enumerate(weights)])
++    if (not rev and p==1) or (rev and p==8):dref=timed(projection,'proj'+str(p),t)
++    else:timed(projection,'proj'+str(p),t,dref)
++  torch.cuda.synchronize();dist.barrier(group=cpu)
++ net.close()
++ dist.destroy_process_group(fourth)
++ groups.close()
++ dist.destroy_process_group(cpu);dist.destroy_process_group();log('PASS')
++if __name__=='__main__':main()

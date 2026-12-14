@@ -1,0 +1,129 @@
+diff --git a/vllm/alone.py b/vllm/alone.py
+--- a/vllm/alone.py
++++ b/vllm/alone.py
+@@ -68,7 +68,7 @@
+ def group_tp(size):
+  # All ranks call the group constructors in the same order.
+  handle=None
+- for start in range(0,16,size):
++ for start in range(0,8,size):
+   members=list(range(start,start+size))
+   sub=dist.new_group(ranks=members,backend='nccl',timeout=datetime.timedelta(seconds=100))
+   if R in members:handle=sub
+@@ -172,7 +172,7 @@
+  if ref is not None:
+   err=(result.float()-ref.float()).norm()/ref.float().norm().clamp(min=1e-8)
+   error=float(err)
+- group=[None]*16
++ group=[None]*8
+  dist.all_gather_object(group,(vals,error),group=cpu)
+  worst=[max(p[0][j] for p in group) for j in range(samples)]
+  errs=[p[1] for p in group if p[1] is not None]
+@@ -189,92 +189,37 @@
+  torch.cuda.set_device(L); torch.manual_seed((19281 if tag.endswith("rev") else 59281)+R)
+  dist.init_process_group("nccl",device_id=torch.device("cuda",L),timeout=datetime.timedelta(seconds=150))
+  cpu=dist.new_group(backend='gloo')
+- groups=HierarchicalGroups.create(list(range(16)),[j//8 for j in range(16)],R,'nccl',dist.group.WORLD)
+- log('groups ready')
++
+  fourth=group_tp(4)
+- tp={1:None,4:fourth,8:groups.local_group}
++ tp={1:None,4:fourth,8:dist.group.WORLD}
+  records=[]
+- rev=tag.endswith('rev')
+  layers=[10,11,45,80]
+- shapes=[100,40,160,80,120,60,10,20,5]
+- if rev:
+-  layers.reverse();shapes.reverse()
+  weights=[]
+  for layer in layers:
+-  a=Native(groups.local_group,range(112*L,112*(L+1)),layer)
+-  b=Native(groups.local_group,range(56*R,56*(R+1)),layer)
++  a=Native(tp[8],range(112*L,112*(L+1)),layer)
+   w=read_mlp(layer)
+-  shared_dict={p:split_shared(w,p) for p in tp}
+-  lins={p:linears(layer,p) for p in tp}
+-  weights.append((a,b,w,shared_dict,lins))
++  weights.append((a,w,{p:split_shared(w,p) for p in (4,8)}))
+   log('loaded',layer)
+- tables=groups.topology.tables(torch.device('cuda',L))
+- net=Rails(groups,1,1,0,3)
+- for t in shapes:
++ torch.manual_seed(59281+R+8)
++ for t in (100,40,160,80,120,60,10,20,5,200,240,320):
+   data=torch.randn(4,t,7168,device='cuda',dtype=torch.bfloat16)
+-  a1,b1=net.plan(t)
+-  near=slice(N*t,(N+1)*t);far=slice((1-N)*t,(2-N)*t)
+-  def bench(p,wide_ep,late):
++  def bench(p):
+    result=[]
+-   for j,(small,wide,w,sh,_) in enumerate(weights):
++   for j,(small,w,sh) in enumerate(weights):
+     x0=data[j]
+     if p==1:
+      z,g,i,front=parts(x0,w)
++     y=shared(front,w)
+     else:
+      z,g,i=route(x0,w)
+-    if wide_ep:
+-     pack_fixed(z,g,i,tables,E,16,'mxfp8',out=a1.send)
+-     net.post(a1);stage(wide.b,a1.send[near],near)
+-     if not late:y=shared(front,w) if p==1 else sp_shared(x0,sh[p],p,tp[p])
+-     net.wait(a1);stage(wide.b,a1.receive[far],far)
+-     wide.launch(b1.send)
+-     net.post(b1)
+-     if late:y=shared(front,w) if p==1 else sp_shared(x0,sh[p],p,tp[p])
+-     net.wait(b1)
+-     r=b1.send[near]+b1.receive[far]
+-    else:
+-     y=shared(front,w) if p==1 else sp_shared(x0,sh[p],p,tp[p])
+-     r=small(z,g,i)
+-    result.append(end(r,w,y))
++     y=sp_shared(x0,sh[p],p,tp[p])
++    result.append(end(small(z,g,i),w,y))
+    return torch.stack(result)
+-  methods={'base8':(8,False,False),'base4':(4,False,False),
+-   'wide8':(8,True,True),'wide4':(4,True,True),'wide1':(1,True,True),
+-   'first4':(4,True,False),'first8':(8,True,False)}
+-  if rev:methods=dict(reversed(list(methods.items())))
+-  ref=timed(lambda:bench(1,False,False),'ref8',t)
+-  graphs=[]
+-  for name,args in methods.items():
+-   timed(lambda args=args:bench(*args),name,t,ref)
+-   graph=torch.cuda.CUDAGraph()
+-   with torch.cuda.graph(graph):y=bench(*args)
+-   graphs.append((graph,y))
+-  timed(lambda:bench(8,False,False),'base8_again',t,ref)
+-  errors=[]
+-  for j in range(32):
+-   data.normal_()
+-   target=bench(1,False,False)
+-   row=[]
+-   for graph,y in graphs:
+-    graph.replay()
+-    d=(target.float()-y.float()).flatten(1).norm(dim=1)
+-    row.append(d/target.float().flatten(1).norm(dim=1).clamp(min=1.e-8))
+-   errors.append(torch.stack(row))
+-  worst=torch.stack(errors).amax(dim=0).cpu()
+-  dist.all_reduce(worst,op=dist.ReduceOp.MAX,group=cpu)
+-  log('MLP_CHECK',t,list(methods),worst.amax(dim=1).tolist())
+-  assert worst.max()<.015,worst
+-  del graph,graphs
+-  if t>=20:
+-   values=torch.randn(4,t,12288,device='cuda',dtype=torch.bfloat16)
+-   for p in ([8,4,1] if rev else [1,4,8]):
+-    inputs=[gather(v,p,tp[p]).chunk(p,1)[L%p].contiguous() for v in values]
+-    def projection():
+-     return torch.stack([dense_cost(data[j],p,tp[p],w[-1][p],inputs[j]) for j,w in enumerate(weights)])
+-    if (not rev and p==1) or (rev and p==8):dref=timed(projection,'proj'+str(p),t)
+-    else:timed(projection,'proj'+str(p),t,dref)
++  ref=timed(lambda:bench(1),'ref8',t)
++  for p in (8,4):
++   timed(lambda p=p:bench(p),'base'+str(p),t,ref)
++  timed(lambda:bench(8),'base8_again',t,ref)
+   torch.cuda.synchronize();dist.barrier(group=cpu)
+- net.close()
+  dist.destroy_process_group(fourth)
+- groups.close()
+  dist.destroy_process_group(cpu);dist.destroy_process_group();log('PASS')
+ if __name__=='__main__':main()

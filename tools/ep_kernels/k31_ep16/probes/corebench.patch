@@ -1,0 +1,176 @@
+diff --git a/vllm/corebench.py b/vllm/corebench.py
+--- a/vllm/corebench.py
++++ b/vllm/corebench.py
+@@ -186,17 +186,18 @@
+ @torch.no_grad()
+ def main():
+  global cpu,records
+- torch.cuda.set_device(L); torch.manual_seed((19281 if tag.endswith("rev") else 59281)+R)
++ torch.cuda.set_device(L); torch.manual_seed((39481 if tag.endswith("rev") else 79283)+R)
+  dist.init_process_group("nccl",device_id=torch.device("cuda",L),timeout=datetime.timedelta(seconds=150))
+  cpu=dist.new_group(backend='gloo')
+  groups=HierarchicalGroups.create(list(range(16)),[j//8 for j in range(16)],R,'nccl',dist.group.WORLD)
+  log('groups ready')
++ from vllm.models.kimi_k3.nvidia.ops.third_party.kda import fused_recurrent_kda
+  fourth=group_tp(4)
+  tp={1:None,4:fourth,8:groups.local_group}
+  records=[]
+  rev=tag.endswith('rev')
+  layers=[10,11,45,80]
+- shapes=[100,40,160,80,120,60,10,20,5]
++ shapes=[100,160,80,120,40,60,20]
+  if rev:
+   layers.reverse();shapes.reverse()
+  weights=[]
+@@ -209,15 +210,67 @@
+   weights.append((a,b,w,shared_dict,lins))
+   log('loaded',layer)
+  tables=groups.topology.tables(torch.device('cuda',L))
++ def tids():return {int(p.name) for p in Path('/proc/self/task').iterdir()}
++ before=tids()
+  net=Rails(groups,1,1,0,3)
++ time.sleep(.08)
++ changed=tids()-before
++ dev=int(os.environ['CUDA_VISIBLE_DEVICES'].split(',')[L])
++ target_core=dev*16+14
++ def ticks(tid):
++  try:return sum(map(int,Path(f'/proc/self/task/{tid}/stat').read_text().split()[13:15]))
++  except OSError:return 0
++ if changed:
++  proxy=max(changed,key=ticks)
++  if ticks(proxy) and target_core in os.sched_getaffinity(proxy):
++   os.sched_setaffinity(proxy,{target_core})
++   print('AFFINITY',R,proxy,target_core,len(changed),flush=True)
++ ep=net.eps[0]
+  for t in shapes:
+   data=torch.randn(4,t,7168,device='cuda',dtype=torch.bfloat16)
+   a1,b1=net.plan(t)
+   near=slice(N*t,(N+1)*t);far=slice((1-N)*t,(2-N)*t)
+-  def bench(p,wide_ep,late):
++  values=torch.randn(4,t,12288,device='cuda',dtype=torch.bfloat16)
++  inputs={v:[gather(z,v,tp[v]).chunk(v,1)[L%v].contiguous() for z in values] for v in tp}
++  side=torch.cuda.Stream()
++  # Synthetic KDA inputs of identical shape globally, 5 positions/request.
++  source=torch.randn(5,t,12288,device='cuda',dtype=torch.bfloat16)
++  source[3].add_(3)
++  def init_k(v):
++   tr=v*t; heads=96//v
++   q,k,vv,gate,beta=[gather(z,v,tp[v]).chunk(v,1)[L%v].contiguous().view(1,tr,heads,128) for z in source]
++   beta=beta[...,0].contiguous()
++   idx=torch.arange(1,tr+1,device='cuda',dtype=torch.int32).view(tr//5,5)
++   seq=torch.arange(0,tr+1,5,device='cuda',dtype=torch.int32)
++   accept=torch.full((tr//5,),3,device='cuda',dtype=torch.int32)
++   state=torch.zeros((tr+1,heads,128,128),device='cuda',dtype=torch.float32)
++   return dict(q=q,k=k,v=vv,raw_g=gate,raw_beta=beta,A_log=torch.zeros(heads,device='cuda'),dt_bias=torch.zeros(heads*128,device='cuda'),lower_bound=-5.,initial_state=state,cu_seqlens=seq,ssm_state_indices=idx,num_accepted_tokens=accept,out=torch.empty_like(q))
++  kda={v:init_k(v) for v in tp}
++  globx={v:[gather(x,v,tp[v]) for x in data] for v in tp}
++  def project(v,hybrid,j,x0):
++   group=tp[v]
++   inp=globx[v][j] if hybrid else gather(x0,v,group)
++   a,b,out=weights[j][-1][v]
++   part=inp@a.T
++   if layers[j]!=11:
++    aux=part[:,-128:].contiguous()@b.T
++    core,_=fused_recurrent_kda(**kda[v])
++    tmp=core.view(t*v,-1)@out.T
++   else:
++    aux=part[:,:1536].contiguous()@b.T
++    tmp=inputs[v][j]@out.T
++   if hybrid:
++    if v>1:dist.all_reduce(tmp,group=group)
++    return tmp.chunk(v,0)[L%v]
++   return scatter(tmp,v,group)
++  def bench(v,p,wide_ep,hybrid):
++   parallel=(p==1 and not wide_ep)
++   late=True
+    result=[]
+    for j,(small,wide,w,sh,_) in enumerate(weights):
+     x0=data[j]
++    out=project(v,hybrid,j,x0)
++    result.append(out)
+     if p==1:
+      z,g,i,front=parts(x0,w)
+     else:
+@@ -232,46 +285,49 @@
+      if late:y=shared(front,w) if p==1 else sp_shared(x0,sh[p],p,tp[p])
+      net.wait(b1)
+      r=b1.send[near]+b1.receive[far]
++    elif parallel:
++     assert p==1
++     side.wait_stream(torch.cuda.current_stream())
++     with torch.cuda.stream(side):y=shared(front,w)
++     r=small(z,g,i)
++     torch.cuda.current_stream().wait_stream(side)
+     else:
+      y=shared(front,w) if p==1 else sp_shared(x0,sh[p],p,tp[p])
+      r=small(z,g,i)
+-    result.append(end(r,w,y))
++    tail=end(r,w,y)
++    if hybrid:tail=gather(tail,v,tp[v]).chunk(v,0)[L%v]
++    result.append(tail)
+    return torch.stack(result)
+-  methods={'base8':(8,False,False),'base4':(4,False,False),
+-   'wide8':(8,True,True),'wide4':(4,True,True),'wide1':(1,True,True),
+-   'first4':(4,True,False),'first8':(8,True,False)}
++  # v = attention projection TP, p = shared expert TP. p=1 replicates the shared expert.
++  methods={'e8h8s':(8,8,False,True),'e8h4s':(4,4,False,True),'e8h8r':(8,1,False,True),
++   'e8h4r':(4,1,False,True),'e8sp4':(4,1,False,False),'e16h8s':(8,8,True,True),
++   'e16h4s':(4,4,True,True),'e16h4r':(4,1,True,True),'e16sp4':(4,1,True,False),'e16dep':(1,1,True,False)}
+   if rev:methods=dict(reversed(list(methods.items())))
+-  ref=timed(lambda:bench(1,False,False),'ref8',t)
+-  graphs=[]
++  ref=timed(lambda:bench(1,1,False,False),'ref',t)
++  assert torch.isfinite(ref).all()
+   for name,args in methods.items():
+-   timed(lambda args=args:bench(*args),name,t,ref)
++   z=timed(lambda args=args:bench(*args),name,t,ref)
++   assert torch.isfinite(z).all()
++  timed(lambda:bench(8,8,False,True),'e8h8send',t,ref)
++  # Separate profile outside timed cases, with PG barrier and no tracing in tests above.
++  for name in ['e16dep','e16sp4','e16h4r']:
+    graph=torch.cuda.CUDAGraph()
+-   with torch.cuda.graph(graph):y=bench(*args)
+-   graphs.append((graph,y))
+-  timed(lambda:bench(8,False,False),'base8_again',t,ref)
+-  errors=[]
+-  for j in range(32):
+-   data.normal_()
+-   target=bench(1,False,False)
+-   row=[]
+-   for graph,y in graphs:
+-    graph.replay()
+-    d=(target.float()-y.float()).flatten(1).norm(dim=1)
+-    row.append(d/target.float().flatten(1).norm(dim=1).clamp(min=1.e-8))
+-   errors.append(torch.stack(row))
+-  worst=torch.stack(errors).amax(dim=0).cpu()
+-  dist.all_reduce(worst,op=dist.ReduceOp.MAX,group=cpu)
+-  log('MLP_CHECK',t,list(methods),worst.amax(dim=1).tolist())
+-  assert worst.max()<.015,worst
+-  del graph,graphs
+-  if t>=20:
+-   values=torch.randn(4,t,12288,device='cuda',dtype=torch.bfloat16)
+-   for p in ([8,4,1] if rev else [1,4,8]):
+-    inputs=[gather(v,p,tp[p]).chunk(p,1)[L%p].contiguous() for v in values]
+-    def projection():
+-     return torch.stack([dense_cost(data[j],p,tp[p],w[-1][p],inputs[j]) for j,w in enumerate(weights)])
+-    if (not rev and p==1) or (rev and p==8):dref=timed(projection,'proj'+str(p),t)
+-    else:timed(projection,'proj'+str(p),t,dref)
++   with torch.cuda.graph(graph):tmp=bench(*methods[name])
++   for _ in range(8):graph.replay()
++   torch.cuda.synchronize();dist.barrier(group=cpu)
++   ep.set_tracing(True)
++   for _ in range(40):graph.replay()
++   torch.cuda.synchronize();dist.barrier(group=cpu)
++   tr=ep.trace_snapshot();ep.set_tracing(False)
++   stats={}
++   for job in sorted(set(x['job'] for x in tr)):
++    lat=sorted((x['complete_ns']-x['request_ns'])/1e3 for x in tr if x['job']==job)
++    stats[job]=[len(lat),round(statistics.median(lat),2),round(lat[int(.95*len(lat))],2),round(max(lat),2)]
++   logrow=[None]*16
++   dist.all_gather_object(logrow,stats,group=cpu)
++   log('COMM',t,name,json.dumps(logrow,separators=(',',':')))
++   del graph,tmp
++  del kda,globx
+   torch.cuda.synchronize();dist.barrier(group=cpu)
+  net.close()
+  dist.destroy_process_group(fourth)
