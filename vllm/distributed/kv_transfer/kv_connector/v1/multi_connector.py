@@ -534,6 +534,13 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 # Other connectors still receive the request's real blocks
                 c.update_state_after_alloc(request, blocks, 0)
 
+    def lookup_hit_deadline(self, request: "Request", now: float) -> float | None:
+        for child in self._connectors:
+            deadline = child.lookup_hit_deadline(request, now)
+            if deadline is not None:
+                return deadline
+        return None
+
     def on_new_request(self, request: "Request") -> None:
         for c in self._connectors:
             c.on_new_request(request)

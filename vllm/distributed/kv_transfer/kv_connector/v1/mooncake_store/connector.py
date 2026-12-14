@@ -244,6 +244,20 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
     # Scheduler-side methods
     # ============================================================
 
+    def lookup_hit_deadline(self, request: Request, now: float) -> float | None:
+        scheduler = self.connector_scheduler
+        assert scheduler is not None
+        if (
+            not scheduler.enable_lookup
+            or not scheduler.lookup_async
+            or scheduler.retention_config is not None
+            or request.skip_reading_external_kv
+        ):
+            return None
+        return scheduler.client.lookup_hit_deadline(
+            request.request_id, request.num_tokens, request.block_hashes, now
+        )
+
     def on_new_request(self, request: Request) -> None:
         assert self.connector_scheduler is not None
         self.connector_scheduler.start_lookup_prefetch(request)

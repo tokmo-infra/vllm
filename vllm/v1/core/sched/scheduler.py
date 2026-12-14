@@ -41,6 +41,7 @@ from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
+from vllm.v1.core.sched.lookup_admission import LookupAdmission
 from vllm.v1.core.sched.output import (
     CachedRequestData,
     GrammarOutput,
@@ -404,6 +405,17 @@ class Scheduler(SchedulerInterface):
             and self.cache_config.enable_prefix_caching
             else 0
         )
+        self.lookup_admission: LookupAdmission | None = None
+        if kv_transfer_config is not None:
+            extra = kv_transfer_config.kv_connector_extra_config
+            window = extra.get("lookup_ready_window", 0)
+            stats_interval = extra.get("kv_ready_stats_interval_s", 0)
+            if window or stats_interval:
+                self.lookup_admission = LookupAdmission(
+                    window if self.policy == SchedulingPolicy.FCFS else 0,
+                    extra.get("lookup_ready_margin_s", 1.0),
+                    stats_interval,
+                )
         self.cache_aware_threshold = (
             self.scheduler_config.cache_aware_admission_threshold
         )
@@ -1026,6 +1038,16 @@ class Scheduler(SchedulerInterface):
         if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
             if self.cache_aware_window and not defer_prefills:
                 self._reorder_waiting_by_cached_prefix()
+
+            if (
+                self.lookup_admission is not None
+                and self.lookup_admission.window
+                and not defer_prefills
+                and self.connector is not None
+            ):
+                self.lookup_admission.promote(
+                    self.waiting, self.connector.lookup_hit_deadline, time.monotonic()
+                )
 
             step_skipped_waiting: deque[Request] = deque()
             step_skipped_kv_holding: deque[Request] = deque()
@@ -3525,6 +3547,8 @@ class Scheduler(SchedulerInterface):
         )
 
     def _set_kv_fetch_stage(self, request: Request, stage: str | None) -> None:
+        if self.lookup_admission is not None and self.lookup_admission.stats_interval_s:
+            self.lookup_admission.observe(request, stage, time.monotonic())
         kv_fetch_stages = self._kv_fetch_stages
         if kv_fetch_stages is not None:
             prev_stage = kv_fetch_stages.pop(request, None)
