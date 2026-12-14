@@ -28,11 +28,29 @@ class Admission:
 
     def command(self):
         op = self.pipe.recv()
+        if isinstance(op, dict):
+            self.task = asyncio.create_task(self.operation(op))
+            return
         if op == "pause" and not self.active:
             self.paused = True
         elif op == "resume":
             self.paused = False
         self.pipe.send((self.paused, self.active))
+
+    async def operation(self, op):
+        from .live import Discarded, operate
+
+        try:
+            if not self.paused or self.active:
+                raise RuntimeError("not drained")
+            engine = self.state.engine_client
+            size = engine.vllm_config.parallel_config.data_parallel_size
+            rows = await operate(engine.engine_core, size, op["target"], op["key"])
+            self.pipe.send({"rows": rows})
+        except Discarded as exc:
+            self.pipe.send({"discarded": str(exc)[:160]})
+        except Exception as exc:
+            self.pipe.send({"error": str(exc)[:160]})
 
     async def __call__(self, scope, receive, send):
         if scope["type"] == "lifespan":
@@ -154,9 +172,51 @@ class Supervisor:
         self.current.pipe.send("start")
 
     def idle(self):
+        if os.getenv("GLM_LAB_WIDE") == "1":
+            return self.dispatch("idle", "status")
         return transact(self.root, self.size, idle=True)["ranks"]
 
+    def dispatch(self, target, key):
+        from .live import Discarded
+
+        self.current.pipe.send(dict(target=target, key=key))
+        reply = self.current.read(90)
+        if "discarded" in reply:
+            raise Discarded(reply["discarded"])
+        if "error" in reply:
+            raise RuntimeError(reply["error"])
+        return reply["rows"]
+
+    def pause(self):
+        self.current.pipe.send("pause")
+        if self.current.read(3) != (True, 0):
+            raise ValueError("HTTP busy")
+
+    def resume(self):
+        self.current.pipe.send("resume")
+        if self.current.read(3)[0]:
+            raise RuntimeError("failed to resume API")
+
+    def live(self, op):
+        from .live import Discarded
+
+        if getattr(self, "uncertain", False):
+            raise RuntimeError("ambiguous transaction: restart the lab group")
+        self.pause()
+        try:
+            rows = self.dispatch(op["target"], op["key"])
+        except Discarded:
+            self.resume()
+            raise
+        except Exception:
+            self.uncertain = True
+            raise
+        self.resume()
+        return rows
+
     def replace(self):
+        if getattr(self, "uncertain", False):
+            raise RuntimeError("ambiguous transaction: restart the lab group")
         old = self.current
         if not self.spare or not self.spare.proc.is_alive():
             raise ValueError("prepare a new standby first")
@@ -177,7 +237,11 @@ class Supervisor:
         old.pipe.close()
         self.start()
         healthy(self.current.proc, self.url)
-        if before != self.idle():
+        if os.getenv("GLM_LAB_WIDE") == "1":
+            after = self.live({"target": "idle", "key": "status"})
+        else:
+            after = self.idle()
+        if before != after:
             raise RuntimeError("engine identity or policy changed")
         return before
 
@@ -185,7 +249,9 @@ class Supervisor:
         start = time.monotonic()
         previous = self.current.proc.pid
         rows = None
-        if op == "prepare":
+        if isinstance(op, dict):
+            rows = self.live(op)
+        elif op == "prepare":
             self.prepare()
         elif op == "switch":
             rows = self.replace()
@@ -244,8 +310,15 @@ def launch(args):
         not in EngineCoreProc.process_input_sockets.__code__.co_consts
     ):
         raise RuntimeError("missing lab EngineCore reconnect hook")
+    wide = os.getenv("GLM_LAB_WIDE") == "1"
     if args.model_tag:
         args.model = args.model_tag
+    if wide and args.headless:
+        from vllm.entrypoints.cli.serve import run_headless
+
+        os.environ["GLM_LAB_RESIDENT"] = "1"
+        args.api_server_count = 0
+        return run_headless(args)
     if (
         args.api_server_count != 1
         or args.headless
@@ -274,15 +347,14 @@ def launch(args):
         pc = cfg.parallel_config
         if (
             pc.data_parallel_size != pc.data_parallel_size_local
-            or pc.local_engines_only
-        ):
-            raise ValueError("all DP ranks must be local")
+        ) != wide or pc.local_engines_only:
+            raise ValueError("wide EP needs a single internal LB and explicit opt-in")
         listeners = bind_engine_zmq_listeners(cfg, 1)
         rx, tx = listeners.inputs[0], listeners.outputs[0]
         for listener in (rx, tx):
             stack.callback(listener.cleanup)
-            if not listener.address.startswith("ipc://"):
-                raise ValueError("only local IPC is supported")
+            if not listener.address.startswith("tcp://" if wide else "ipc://"):
+                raise ValueError("unexpected listener transport")
         with launch_core_engines(
             cfg,
             Executor.get_class(cfg),

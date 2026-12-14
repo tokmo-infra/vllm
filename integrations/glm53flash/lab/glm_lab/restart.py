@@ -20,7 +20,7 @@ def command(root, op):
         conn.connect(str(root / "supervisor.sock"))
         with conn.makefile("rwb") as stream:
             send(stream, {"op": op})
-            return receive(stream)
+            return receive(stream, limit=65536)
 
 
 def restart(args):

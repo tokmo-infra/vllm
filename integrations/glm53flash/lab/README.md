@@ -8,7 +8,58 @@
 | --- | --- | --- |
 | P 阈值、双请求余量规划函数 | control 热切换 | 全进程 |
 | API 解析、渲染、HTTP 中间件代码 | resident + restart，换 API PID | EngineCore、GPU Worker、模型、图、P/D 交接 |
-| 预算、模型、算子、KV 布局、通信、引擎实现 | 完整重启 | 仅兼容的磁盘缓存和可选启动计划 |
+| Mooncake Store 查找策略 | swap store | 原连接、注册内存、租约和缓存 |
+| TP1 BF16 输出投影 | swap gpu，局部重抓 | 主图、网络和其余模型 |
+| 更换整个 P 进程组 | handoff，预先另起一组 P | 独立 D 与共享的外部 KV |
+| 超过启动预算、KV 布局、通信、主图内部算子 | 完整重启 | 仅兼容的磁盘缓存和可选启动计划 |
+
+## 热更新与回退
+
+仅在独占、可信的测试环境使用。先按下方「接入一次」与 resident 方式启动。GPU 热换另加 --worker-extension-cls glm_lab.gpu.LabWorker。各宿主均安装完全相同的受信任插件到只读挂载的源目录；SHA 只做内容校验，不是沙箱。不要放入未审查代码。
+
+~~~bash
+for f in examples/lm_head.py examples/short_lookup.py; do
+  install -m444 "$f" "planners/$(sha256sum "$f" | cut -d' ' -f1).py"
+done
+python -m glm_lab.swap --root ctrl store "$(sha256sum examples/short_lookup.py | cut -d' ' -f1)"
+python -m glm_lab.swap --root ctrl gpu "$(sha256sum examples/lm_head.py | cut -d' ' -f1)"
+# 发实验请求后查各 rank 的调用、回放与回退，不要把安装成功当覆盖。
+python -m glm_lab.swap --root ctrl store
+python -m glm_lab.swap --root ctrl gpu
+python -m glm_lab.swap --root ctrl gpu baseline
+python -m glm_lab.swap --root ctrl store baseline
+~~~
+
+- 每次操作先暂停 HTTP 接收，已有流时拒绝。等待引擎尾部清理最多 3 秒（不含 RPC 自身耗时），再按 rank 校验身份、准备、提交。准备失败且全组确认丢弃时恢复；提交不明或不一致时拒绝继续，重启整组。不要并行送流或用多个控制器。变更仅驻留内存，完整重启回基线。
+- Store 只允许决定跳过外部查找，不能造命中或换传输层。示例仅跳过没有本地命中且不足 1024 tokens 的请求，不干预已有 load_specs。若启用异步预取，跳过查找不等于省掉预取。
+- GPU 只换主模型采样前的 compute_sample_logits，非 TP1、LoRA、分片或带缩放等不兼容配置拒绝。分别抓 1/2/3/4/6 行，一图两次换值，逐元素与原方法对照。其他形状回原方法。抓图和数值验收有同步，回放路径有输入复制和输出 clone，**不是吞吐优化**。不要在插件内加入集合通信、改权重或改 KV。
+
+## 双机 Wide EP / DEP16
+
+两机 GLM_LAB_WIDE=1，单 API 内部负载均衡，mp、TP1、PP1、EP、K5，两机都启动 resident，参数在原 P 模板基础上替换，不要重复传参。使用专用可信网络，ZMQ 监听不暴露公网。每机分配独立私有控制目录和本机网卡，指向同一个实验 Store。
+
+~~~bash
+# 两机共同参数，HEAD_IP 为主机内网地址；从机另加第二行，主机 --api-server-count 1
+--data-parallel-size 16 --data-parallel-size-local 8 --data-parallel-address HEAD_IP --data-parallel-rpc-port 29950 --enable-expert-parallel --enable-ep-weight-filter
+--headless --data-parallel-start-rank 8 --api-server-count 0
+# 在主机控制目录切调度器；仅 Wide 使用 planner，单机仍用 control。
+python -m glm_lab.swap --root ctrlWide planner fixed:512
+python -m glm_lab.swap --root ctrlWide planner baseline
+# 从实验室目录，直接走合并 P 的 HTTP 接口，不使用独立 D 和生产路由。
+python -m glm_lab.wide_check --root ctrlWide --key-file /auth --url http://HEAD_IP:28773/v1/chat/completions --out wide.json
+~~~
+
+入口切换依靠原有引擎与 TCP 重连，非弹性 EP。不能单独杀掉某个 NCCL rank 再让其他 15 个继续。换 API 前的准备时间与中断时间分开看。验证器测试短请求、长前缀、换 PID 后热命中及还原，任一 rank 未触发或回退均拒绝。
+
+## GPU 恢复的两种边界
+
+1. 真服务热备：预先拉起两个独立的 P 组（独立 GPU、engine_id、bootstrap 端口、控制目录），各自一套本机测试 Router，共用 D 与 Store。实验客户端执行下面命令；检查备用回答、旧组冷前缀、新组每 rank 外部复用及回答。成功后客户端用 ctrl/router.port 的端口，调度控制目录改用 ctrlB；失败回写旧端口。仅切本地实验客户端，不转移在途请求、不改公网入口、不自动停旧组。计时不含双份资源准备和停止旧容器。
+
+~~~bash
+python -m glm_lab.handoff --root ctrl --spare ctrlB --size 4 --old 18319 --new 18320 --key-file /auth
+~~~
+
+1. GPU 状态实验：隔离容器内执行 python -m glm_lab.process /model --gpus 1 或 --gpus 8，仅暴露相应数量的空闲 GPU。直接使用本分支的 CudaProcessCheckpoint，仅挂起自己创建的进程。8 卡模式把全部 safetensors 文件按序轮分到显存，另在每卡执行真实 lm_head 图；主机需能容纳全部检查点。抽样校验各文件，校验两组完整投影输出。另计销毁子进程并重新载入的时间。**不执行整模推理**，不含 NCCL、IPC 或 RDMA 句柄；保留原生执行器对 EP、DP 和外部传输的限制。
 
 ## API 进程秒级切换
 

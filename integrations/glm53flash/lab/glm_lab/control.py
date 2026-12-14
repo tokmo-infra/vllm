@@ -21,9 +21,9 @@ def send(stream, data):
     stream.flush()
 
 
-def receive(stream):
-    line = stream.readline(4097)
-    if not line.endswith(b"\n") or len(line) > 4096:
+def receive(stream, limit=4096):
+    line = stream.readline(limit + 1)
+    if not line.endswith(b"\n") or len(line) > limit:
         raise ValueError("invalid or incomplete control frame")
     data = json.loads(line)
     if not isinstance(data, dict) or "error" in data:

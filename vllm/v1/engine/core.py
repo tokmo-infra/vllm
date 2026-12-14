@@ -1289,6 +1289,16 @@ class EngineCore:
     ) -> list[_R]:
         return self.model_executor.collective_rpc(method, timeout, args, kwargs)
 
+    def lab_step(self, target: str, action: str, key: str) -> dict:
+        step = getattr(self.scheduler, "lab_step", None)
+        if step is None or os.getenv("GLM_LAB_RESIDENT") != "1":
+            raise RuntimeError("not a resident lab scheduler")
+        if self.batch_queue or self.scheduler.has_requests():
+            if target == "idle" and action == "status":
+                return {"busy": True}
+            raise RuntimeError("engine still busy")
+        return step(self.collective_rpc, target, action, key)
+
     def set_weight_version(self, weight_version: str) -> None:
         self._weight_version = weight_version
 
