@@ -19,6 +19,7 @@ import queue
 import socket
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager
@@ -3401,6 +3402,11 @@ class LookupKeyClient:
     def __init__(self, vllm_config: VllmConfig):
         assert vllm_config.kv_transfer_config is not None
         extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
+        self._stats_interval = float(extra_config.get("lookup_stats_interval_s", 0))
+        if not math.isfinite(self._stats_interval) or self._stats_interval < 0:
+            raise ValueError("lookup_stats_interval_s must be finite and nonnegative")
+        self._next_stats = time.monotonic() + self._stats_interval
+        self.lookup_counters: Counter[str] = Counter()
         self._lookup_timeout_s = extra_config.get("lookup_timeout_s", 1.0)
         assert self._lookup_timeout_s > 0, "lookup_timeout_s must be positive"
         self.circuit_breaker = CircuitBreaker(
@@ -3627,6 +3633,8 @@ class LookupKeyClient:
         self, req_id: str, num_tokens: int, block_hashes: list[BlockHash]
     ) -> Future[MooncakeLookupResult] | None:
         if not self._lookup_slots.acquire(blocking=False):
+            if self._stats_interval:
+                self.lookup_counters["slot_full"] += 1
             return None
         try:
             future = self.executor.submit(
@@ -3636,7 +3644,44 @@ class LookupKeyClient:
             self._lookup_slots.release()
             return None
         future.add_done_callback(lambda _: self._lookup_slots.release())
+        if self._stats_interval:
+            self.lookup_counters["submitted"] += 1
         return future
+
+    def lookup_hit_deadline(
+        self,
+        req_id: str,
+        num_tokens: int,
+        block_hashes: list[BlockHash],
+        now: float,
+    ) -> float | None:
+        """Read the expiry of a usable positive result without starting an RPC."""
+        state = self._lookups.get(req_id)
+        if state is None or state.completed_at is None:
+            return None
+        deadline = state.completed_at + self._lookup_ttl_s
+        if deadline <= now or state.signature != _lookup_signature(
+            num_tokens, block_hashes
+        ):
+            return None
+        # completed_at is only set by the future's completion callback.
+        if state.future.cancelled() or state.future.exception(timeout=0) is not None:
+            return None
+        result = (
+            state.result if state.result is not None else state.future.result(timeout=0)
+        )
+        return deadline if result.hit_length > 0 else None
+
+    def consume(self, req_id: str) -> None:
+        """Release the cached lookup after successful block allocation."""
+        if self._stats_interval:
+            state = self._lookups.get(req_id)
+            if state is not None and state.completed_at is not None:
+                self.lookup_counters["consumed"] += 1
+                self.lookup_counters["age_us_sum"] += int(
+                    (time.monotonic() - state.completed_at) * 1e6
+                )
+        self.discard(req_id)
 
     def lookup(
         self,
@@ -3652,6 +3697,9 @@ class LookupKeyClient:
                 req_id, num_tokens, block_hashes, non_block
             )
         now = time.monotonic()
+        if self._stats_interval and now >= self._next_stats:
+            self._next_stats = now + self._stats_interval
+            logger.info("Mooncake lookup counters %s", dict(self.lookup_counters))
         signature = _lookup_signature(num_tokens, block_hashes)
         state = self._lookups.get(req_id)
         if state is not None and (
@@ -3661,6 +3709,14 @@ class LookupKeyClient:
                 and now - state.completed_at > self._lookup_ttl_s
             )
         ):
+            if self._stats_interval:
+                if state.signature != signature:
+                    reason = "signature_changed"
+                elif state.result is None:
+                    reason = "expired_unread"
+                else:
+                    reason = "expired_after_read"
+                self.lookup_counters[reason] += 1
             self.discard(req_id)
             state = None
         if state is None:
@@ -3680,6 +3736,8 @@ class LookupKeyClient:
             self._lookups[req_id] = state
         if state.result is None:
             if non_block and not state.future.done():
+                if self._stats_interval:
+                    self.lookup_counters["pending"] += 1
                 return None
             remaining_s = (
                 max(0, state.deadline - time.monotonic())
@@ -3696,6 +3754,8 @@ class LookupKeyClient:
                     if state.future.cancel()
                     else state.future.result()
                 )
+        elif self._stats_interval:
+            self.lookup_counters["reused"] += 1
         result = state.result
         if not non_block:
             self.discard(req_id)

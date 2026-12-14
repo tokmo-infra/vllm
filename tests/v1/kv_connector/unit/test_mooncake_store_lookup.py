@@ -31,10 +31,16 @@ def lookup_peer_type() -> int:
 
 
 @pytest.fixture
+def lookup_options(request: pytest.FixtureRequest) -> dict[str, float]:
+    return getattr(request, "param", {})
+
+
+@pytest.fixture
 def lookup_service(
     monkeypatch: pytest.MonkeyPatch,
     request: pytest.FixtureRequest,
     lookup_peer_type: int,
+    lookup_options: dict[str, float],
 ) -> Iterator[tuple[worker.LookupKeyClient, zmq.Socket]]:
     monkeypatch.setattr(worker, "LOOKUP_BREAKER_COOLDOWN_S", 0.5)
     monkeypatch.setattr(
@@ -51,6 +57,7 @@ def lookup_service(
                 kv_connector_extra_config={
                     "lookup_prefetch_limit": 1,
                     "lookup_timeout_s": LOOKUP_TIMEOUT_S,
+                    **lookup_options,
                 },
             ),
         )
@@ -360,3 +367,65 @@ def test_cached_hit_does_not_reset_newer_failures(
     finally:
         server.join(10)
     assert not server.is_alive()
+
+
+@pytest.mark.parametrize(
+    "lookup_options",
+    [{"lookup_stats_interval_s": 30.0, "lookup_prefetch_ttl_s": 5.0}],
+    indirect=True,
+)
+def test_ready_lookup_deadline_does_not_consume_or_refresh(
+    lookup_service: tuple[worker.LookupKeyClient, zmq.Socket],
+) -> None:
+    client, peer = lookup_service
+    assert client.lookup("a", 128, [], non_block=True) is None
+    peer.recv_multipart()
+    assert client.lookup_hit_deadline("a", 128, [], time.monotonic()) is None
+    peer.send(encode_lookup_response(MooncakeLookupResult(64)))
+    # Wait for the completion callback on the real serial executor.
+    client.executor.submit(time.monotonic).result(timeout=3)
+    now = time.monotonic()
+    deadline = client.lookup_hit_deadline("a", 128, [], now)
+    assert deadline is not None and now < deadline <= now + 5.0
+    assert client.lookup_hit_deadline("a", 256, [], now) is None
+    assert client.lookup_hit_deadline("a", 128, [], deadline + 0.01) is None
+    assert client.lookup_hit_deadline("a", 128, [], now) == deadline
+    assert _resolve_lookup(client, "a", "async").hit_length == 64
+    assert _resolve_lookup(client, "a", "async").hit_length == 64
+    client.consume("a")
+    assert client.lookup_hit_deadline("a", 128, [], now) is None
+    assert client.lookup_counters["submitted"] == 1
+    assert client.lookup_counters["reused"] == 1
+    assert client.lookup_counters["consumed"] == 1
+    assert not peer.poll(0)
+
+
+@pytest.mark.parametrize(
+    "lookup_options",
+    [{"lookup_stats_interval_s": 30.0, "lookup_prefetch_ttl_s": 0.0}],
+    indirect=True,
+)
+def test_expired_lookup_is_counted_separately_from_pending_and_changed(
+    lookup_service: tuple[worker.LookupKeyClient, zmq.Socket],
+) -> None:
+    client, peer = lookup_service
+    assert client.lookup("a", 128, [], non_block=True) is None
+    peer.recv_multipart()
+    assert client.lookup("a", 128, [], non_block=True) is None
+    assert client.lookup_counters["submitted"] == 1
+    peer.send(encode_lookup_response(MooncakeLookupResult(64)))
+    client.executor.submit(time.monotonic).result(timeout=3)
+    assert client.lookup("a", 128, [], non_block=True) is None
+    peer.recv_multipart()
+    assert client.lookup_counters["expired_unread"] == 1
+    peer.send(encode_lookup_response(MooncakeLookupResult(64)))
+    client.executor.submit(time.monotonic).result(timeout=3)
+    assert client.lookup("a", 256, [], non_block=True) is None
+    peer.recv_multipart()
+    peer.send(encode_lookup_response(MooncakeLookupResult(0)))
+    client.executor.submit(time.monotonic).result(timeout=3)
+    assert client.lookup_counters["signature_changed"] == 1
+    assert client.lookup_counters["expired_unread"] == 1
+    assert client.lookup_counters["submitted"] == 3
+    assert client.lookup_hit_deadline("a", 256, [], time.monotonic()) is None
+    client.discard("a")

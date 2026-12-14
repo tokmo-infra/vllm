@@ -369,7 +369,7 @@ class MooncakeStoreScheduler:
         """Update state after block allocation."""
         # The lookup is consumed; a reschedule (e.g. after a failed load) must
         # not reuse its hit.
-        self.client.discard(request.request_id)
+        self.client.consume(request.request_id)
         if (
             self.retention_config is not None
             and request.session_id
