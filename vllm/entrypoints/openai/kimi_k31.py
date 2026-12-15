@@ -276,6 +276,15 @@ def validate_k31_request(
         "n": 1,
     }.items():
         value = getattr(request, name, None)
+        # Only the reviewed low-temperature setting joins the existing
+        # default. Accept SDK float32 round trips without a template flag.
+        if name == "temperature" and value is not None and value != expected:
+            if abs(value - 0.1) <= 1e-8:
+                request.temperature = 0.1
+                continue
+            raise VLLMValidationError(
+                "Kimi K3.1 requires temperature=1.0 or 0.1", parameter=name, value=value
+            )
         if name == "top_p" and uses_k31_greedy_sampling(request):
             continue
         if value is not None and value != expected:

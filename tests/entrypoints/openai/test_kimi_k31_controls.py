@@ -475,6 +475,43 @@ class K31Controls(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not declared in tools"):
             convert(invalid, [])
 
+    def test_native_temperature_profiles_and_metadata(self):
+        model = "kimi-k3.1-pro"
+        messages = [{"role": "user", "content": "Reply OK."}]
+        defaults = {"temperature": 1.0, "top_p": 0.95}
+        for value in (None, 1.0, 0.1, 0.10000000149011612):
+            expected = 1.0 if value in (None, 1.0) else 0.1
+            opts = {} if value is None else {"temperature": value}
+            for stream in (True, False):
+                req = ResponsesRequest(model=model, input="OK", stream=stream, **opts)
+                chat = ChatCompletionRequest(model=model, messages=messages, **opts)
+                converted = AnthropicServingMessages.to_chat_completion_request(
+                    AnthropicMessagesRequest(
+                        model=model, messages=messages, max_tokens=128, **opts
+                    ),
+                    disabled_thinking_effort="none",
+                )
+                for item in (req, chat, converted):
+                    validate_k31_request(item, "max")
+                    params = item.to_sampling_params(128, defaults)
+                    self.assertEqual(params.temperature, expected)
+                    self.assertEqual(params.top_p, 0.95)
+                    if item is req:
+                        response = ResponsesResponse.from_request(
+                            req, params, model, 0, [], "completed"
+                        )
+                        self.assertEqual(response.temperature, expected)
+        for value in (0, 0.100001, 0.7, 1.9):
+            with self.assertRaises(VLLMValidationError):
+                validate_k31_request(
+                    ResponsesRequest(model=model, input="OK", temperature=value), "max"
+                )
+        greedy = ResponsesRequest(model=model, input="OK", top_p=0, temperature=0.1)
+        validate_k31_request(greedy, "max")
+        self.assertEqual(
+            greedy.to_sampling_params(128).sampling_type, SamplingType.GREEDY
+        )
+
     def test_responses_zero_top_p_uses_greedy_sampler_and_public_metadata(self):
         request = ResponsesRequest(model="kimi-k3.1-pro", input="Reply OK.", top_p=0)
         validate_k31_request(request, "max")
