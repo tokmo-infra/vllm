@@ -30,7 +30,7 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
 )
 from tests.v1.kv_connector.unit.utils import create_model_runner_output
 from vllm.distributed import mooncake_store
-from vllm.distributed.kv_events import KVEventAggregator
+from vllm.distributed.kv_events import BlockStored, KVEventAggregator
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import (
     transfer_engine_registry,
@@ -704,6 +704,24 @@ def test_tp_shared_sending_writes_each_store_shard():
         f"{_tp_shared_prefix(1)}@6831",
     ]
     assert len(addrs) == len(sizes) == 4
+
+
+def test_suppressed_store_events_are_drained_without_replay():
+    sender = worker.KVTransferThread(None, [], 16, 0, threading.Event(), "store")
+    event = BlockStored(
+        block_hashes=[1],
+        parent_block_hash=None,
+        token_ids=list(range(16)),
+        block_size=16,
+        lora_id=None,
+        medium="cpu",
+        lora_name=None,
+    )
+    sender.update_kv_event([event])
+    assert sender.get_kv_events(publish=False) == []
+    assert sender.get_kv_events() == []
+    sender.update_kv_event([event])
+    assert sender.get_kv_events() == [event]
 
 
 def test_tp_shared_kv_events_aggregate_once_per_logical_block():

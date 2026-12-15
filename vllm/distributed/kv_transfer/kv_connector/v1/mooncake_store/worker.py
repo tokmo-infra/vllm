@@ -517,9 +517,10 @@ class KVTransferThread(threading.Thread):
         with self.kv_event_lock:
             self.kv_events.extend(events)
 
-    def get_kv_events(self) -> list[BlockStored]:
+    def get_kv_events(self, *, publish: bool = True) -> list[BlockStored]:
+        """Drain the queue even when the consumer ignores store events."""
         with self.kv_event_lock:
-            events = self.kv_events.copy()
+            events = self.kv_events.copy() if publish else []
             self.kv_events.clear()
         return events
 
@@ -1612,6 +1613,9 @@ class MooncakeStoreWorker:
         assert kv_role is not None
         self.kv_role = kv_role
         extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
+        self.publish_kv_events = extra_config.get("publish_kv_events", True)
+        if not isinstance(self.publish_kv_events, bool):
+            raise ValueError("publish_kv_events must be a boolean")
         self.save_decode_cache = extra_config.get("save_decode_cache", False)
         self.can_put = (
             self.kv_role in ("kv_producer", "kv_both") or self.save_decode_cache
@@ -2727,7 +2731,7 @@ class MooncakeStoreWorker:
 
     def get_kv_events(self) -> list[BlockStored]:
         if self.enable_kv_events and self.kv_send_thread is not None:
-            return self.kv_send_thread.get_kv_events()
+            return self.kv_send_thread.get_kv_events(publish=self.publish_kv_events)
         return []
 
     @property

@@ -375,6 +375,7 @@ reset waits at most 60 seconds.
 
 ### kv_connector_extra_config
 
+- `publish_kv_events` (bool, default `true`) controls forwarding of Mooncake Store KV events when KV events are enabled. Set it to `false` on the Mooncake Store child of a MultiConnector to drain and discard its events locally. GPU KV events, sibling connectors, and store reads and writes are unchanged.
 - `load_async` (bool): Enable asynchronous loading for better compute-I/O overlap. Default: `true`.
 - `lookup_async` (bool): Run the external prefix-cache lookup on a background thread without waiting for its result. With a positive `lookup_prefetch_limit`, lookup starts as soon as the request is added to the scheduler, so it overlaps the time the request waits in the queue. GPU KV allocation and loading still happen through the scheduler. Default: `false`.
 - `lookup_prefetch_limit` (int): Maximum number of arrival-time lookups in flight. Beyond it, a request is looked up when the scheduler first reaches it; scheduler lookups are not capped. Set to a positive value to enable arrival-time lookup. Default: `0` (disabled).
