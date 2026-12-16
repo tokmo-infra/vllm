@@ -208,7 +208,7 @@ def megakernel_host(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     [
         (DeviceCapability(10, 0), True, False),
         (DeviceCapability(10, 7), True, True),
-        (DeviceCapability(12, 0), False, False),
+        (DeviceCapability(12, 0), True, False),
         (None, False, False),
     ],
     ids=["sm100", "sm107", "sm120", "unknown"],
