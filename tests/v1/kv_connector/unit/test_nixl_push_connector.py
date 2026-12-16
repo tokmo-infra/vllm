@@ -1021,6 +1021,75 @@ class TestPushWriterNotifs:
         w._reqs_to_process.add(request_id)
         return request_id
 
+    def _writer_poll_worker(self) -> _StubWriterWorker:
+        w = self._pollable_worker()
+        w._reliable_push = True
+        w._poll_writes_on_writer = True
+        w._writer_finished = set()
+        w._control = MagicMock()
+        w._control_error = None
+        w._control_next_log = float("inf")
+        w._control_cancels = queue.Queue()
+        w._control_sends = queue.Queue()
+        w._control_receives = queue.Queue()
+        return w
+
+    @pytest.mark.parametrize("first", ["DONE", "ERR"])
+    def test_writer_poll_ack_before_engine_step(self, first: str):
+        w = self._writer_poll_worker()
+        rid = self._make_sending_req(w)
+        w.nixl_wrapper.check_xfer_state.side_effect = [first, "PROC", "DONE"]
+        control = w._control
+        assert isinstance(control, MagicMock)
+        w._drive_reliable_control()
+        control.complete_send.assert_not_called()
+        assert w._sending_transfers[rid] == [102]
+        assert not w.get_transfer_results().finished_sending
+        assert w.nixl_wrapper.check_xfer_state.call_count == 2
+        w._drive_reliable_control()
+        w._drive_reliable_control()
+        control.complete_send.assert_called_once_with(rid, first == "DONE")
+        assert w.nixl_wrapper.release_xfer_handle.call_count == 2
+        # Even an expired lease cannot be reaped until the engine drains it.
+        w._reqs_to_send[rid] = time.perf_counter() - 1
+        expired: set[str] = set()
+        w._reap_expired_send_leases(expired)
+        assert not expired and rid in w._inflight_pushes
+        assert w.get_transfer_results().finished_sending == {rid}
+        assert not w.get_transfer_results().finished_sending
+        assert not w._send_failures and rid not in w._inflight_pushes
+        assert w._control_sends.empty()
+
+    def test_writer_poll_release_failure_retains_lease(self):
+        w = self._writer_poll_worker()
+        rid = self._make_sending_req(w)
+        control = w._control
+        assert isinstance(control, MagicMock)
+        w.nixl_wrapper.check_xfer_state.side_effect = ["ERR", "DONE", "DONE"]
+        w.nixl_wrapper.release_xfer_handle.side_effect = [
+            RuntimeError("still active"),
+            None,
+            None,
+        ]
+        w._drive_reliable_control()
+        assert w._sending_transfers[rid] == [101]
+        assert not w.get_transfer_results().finished_sending
+        control.complete_send.assert_not_called()
+        w._drive_reliable_control()
+        control.complete_send.assert_called_once_with(rid, False)
+        assert w.get_transfer_results().finished_sending == {rid}
+        assert not w._writer_finished
+
+    def test_writer_poll_zero_handle_completion(self):
+        w = self._writer_poll_worker()
+        rid = self._make_sending_req(w)
+        w._sending_transfers[rid] = []
+        w._drive_reliable_control()
+        assert isinstance(w._control, MagicMock)
+        w._control.complete_send.assert_called_once_with(rid, True)
+        w.nixl_wrapper.check_xfer_state.assert_not_called()
+        assert w.get_transfer_results().finished_sending == {rid}
+
     def test_failed_push_send_is_not_reported_done_sending(self):
         """A failed P-side WRITE must not surface as finished sending.
 

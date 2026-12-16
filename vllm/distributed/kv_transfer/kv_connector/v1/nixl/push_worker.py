@@ -16,7 +16,12 @@ The handshake-completion callback feeds `_deferred_push_inbox` with
 matched pushes whose P→D handshake has finished so the writer can
 (re-)issue the WRITE without ever blocking on the network.
 
-Wake model: the writer self-polls every
+Reliable push polls every `_PUSH_WRITER_POLL_INTERVAL_MS`. Producers
+can set `push_writer_poll_completions` in the connector extra config
+to poll and release WRITE handles on that thread before the next model
+step. The engine still owns source block release and lease expiry.
+
+Without reliable push the writer self-polls every
 `_PUSH_WRITER_POLL_INTERVAL_MS` only while it has unmatched
 `_push_finished_blocks` (i.e. P-side blocks waiting for a D PUSH_REG
 notif that has no other wake source). All other progress is
@@ -75,14 +80,12 @@ if TYPE_CHECKING:
     import torch
 
     from vllm.config import VllmConfig
+    from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
 logger = init_logger(__name__)
 
-# Writer-thread poll cadence while there is in-flight push state. When
-# fully idle, the writer blocks on a wake event signalled by the engine
-# main thread (start_load_kv / get_finished). Smaller -> lower latency
-# while active, slightly more CPU.
+# Reliable control polls continuously. Legacy push sleeps while idle.
 _PUSH_WRITER_POLL_INTERVAL_MS = 1.0
 # Interval (s) between warnings about expired leases held for in-flight WRITEs.
 _HELD_LEASE_WARNING_INTERVAL_S = 30.0
@@ -99,6 +102,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
 
     _supports_pp_hma = True
     _reliable_push = False
+    _poll_writes_on_writer = False
 
     def __init__(
         self,
@@ -114,9 +118,8 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
 
         # Push-specific state.
         # P-side: outgoing WRITE handles awaiting completion, keyed by
-        # request_id. Mutated by writer (submit) and main thread
-        # (``_pop_done_transfers``); guarded by
-        # ``_sending_transfers_lock``.
+        # request_id. The writer submits. Exactly one thread polls, under
+        # ``_sending_transfers_lock``. Only the engine releases source blocks.
         self._sending_transfers = defaultdict[ReqId, list[TransferHandle]](list)
         self._send_failures: set[ReqId] = set()
         self._sending_transfers_lock = threading.RLock()
@@ -155,6 +158,16 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         self._reliable_push = self.kv_transfer_config.get_from_extra_config(
             "push_reliable_control", False
         )
+        self._poll_writes_on_writer = self.kv_transfer_config.get_from_extra_config(
+            "push_writer_poll_completions", False
+        )
+        if self._poll_writes_on_writer and (
+            not self._reliable_push or self.kv_transfer_config.kv_role != "kv_producer"
+        ):
+            raise ValueError(
+                "push_writer_poll_completions needs a reliable push producer"
+            )
+        self._writer_finished: set[str] = set()
         self._control: PushControl | None = None
         self._control_ready = threading.Event()
         self._control_error: BaseException | None = None
@@ -265,6 +278,8 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                     self.nixl_wrapper.release_xfer_handle(handle)
             self._sending_transfers.clear()
             self._send_failures.clear()
+            if self._poll_writes_on_writer:
+                self._writer_finished.clear()
             self._inflight_pushes.clear()
         super().shutdown()
 
@@ -997,6 +1012,22 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             self._recving_transfers.setdefault(req_id, [])
         return set()
 
+    def get_kv_connector_stats(self) -> "KVConnectorStats | None":
+        if self._poll_writes_on_writer:
+            # Do not split a multi-field transfer sample across two snapshots.
+            with self._sending_transfers_lock:
+                return super().get_kv_connector_stats()
+        return super().get_kv_connector_stats()
+
+    def _poll_push_writes_locked(self) -> set[str]:
+        """Report terminal state only after every sibling handle is released."""
+        done, failed = self._pop_done_transfers(self._sending_transfers)
+        self._send_failures.update(failed)
+        if self._reliable_push:
+            for rid in done:
+                self._control_sends.put((rid, rid not in self._send_failures))
+        return done
+
     def get_transfer_results(self) -> KVConnectorTransferResults:
         # Engine main thread asking for completions: also wake the writer
         # so it gets a chance to drain NIXL notifs (heartbeats, completion
@@ -1006,24 +1037,19 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         results = super().get_transfer_results()
         done_sending = results.finished_sending
 
-        # ``_pop_done_transfers`` mutates ``_sending_transfers``; the
-        # writer thread also appends to it, so guard the pop.
         with self._sending_transfers_lock:
-            done_pushing, failed_pushing = self._pop_done_transfers(
-                self._sending_transfers
-            )
+            if self._poll_writes_on_writer:
+                done_pushing, self._writer_finished = self._writer_finished, set()
+            else:
+                done_pushing = self._poll_push_writes_locked()
             for req_id in done_pushing:
                 self._inflight_pushes.pop(req_id, None)
-            # Remember failures until the final sibling WRITE completes.
-            self._send_failures.update(failed_pushing)
             successful = {
                 req_id
                 for req_id in done_pushing - self._send_failures
                 if req_id in self._reqs_to_send or req_id in self._reqs_to_process
             }
             if self._reliable_push:
-                for req_id in done_pushing:
-                    self._control_sends.put((req_id, req_id not in self._send_failures))
                 # Failed but fully drained sends can release P source blocks too.
                 successful.update(done_pushing)
             self._send_failures.difference_update(done_pushing | done_sending)
@@ -1052,6 +1078,13 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
 
     def _drive_reliable_control(self) -> None:
         assert self._control is not None
+        if self._poll_writes_on_writer:
+            # A long prefill must not delay the consumer's DONE. Keep each
+            # producer lease pinned in _inflight_pushes until the engine has
+            # consumed its result, even if D has already released the record.
+            with self._sending_transfers_lock:
+                if self._sending_transfers:
+                    self._writer_finished.update(self._poll_push_writes_locked())
         while not self._control_cancels.empty():
             self._control.cancel(self._control_cancels.get_nowait())
         while not self._control_sends.empty():
