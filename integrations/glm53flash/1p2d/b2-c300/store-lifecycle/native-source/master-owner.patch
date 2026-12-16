@@ -1,6 +1,6 @@
 diff --git a/mooncake-store/LOCAL_SSD_MAILBOX.md b/mooncake-store/LOCAL_SSD_MAILBOX.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..9dd97635345ab5577c2e2306d2e6bedf49e26de4
+index 0000000000000000000000000000000000000000..14a92c749263dd60995ebac20e83bd4368e2d2d2
 --- /dev/null
 +++ b/mooncake-store/LOCAL_SSD_MAILBOX.md
 @@ -0,0 +1,58 @@
@@ -36,11 +36,11 @@ index 0000000000000000000000000000000000000000..9dd97635345ab5577c2e2306d2e6bedf
 +
 +Each master reserves at most 64 records and a startup-configured byte budget
 +across claims and quarantine combined. Set offload_claim_segment_budget_gib
-+(default 64; range 1–2048 GiB). For the observed 82/83 pool, the two mounted
-+source segments are 600 and 700 GiB; use --offload_claim_segment_budget_gib=1300
-+to permit simultaneous claims. With 700 GiB either fits but not both. Verify
-+actual per-segment metrics and their sum before enabling V2. Master charges
-+the entire segment before
++(default 64; positive GiB representable as uint64 bytes). For 650, 650 and
++1024 GiB on three owners use --offload_claim_segment_budget_gib=2324
++to allow one simultaneous claim per owner. This is a reservation bound, not
++an allocation of host RAM. Verify actual segment sizes before enabling V2.
++Master charges the entire segment before
 +issuing an address, and holds both reservations until terminal completion or
 +expiry after acknowledged quiescence. A queued task that temporarily does not
 +fit is not issued and keeps its original generation and TTL. A segment larger
@@ -201,7 +201,7 @@ index 80c9bac4b233b321852f52c9b441790de42ad3e6..6e4fd850f4a6f6921a74729850007ecc
      /**
       * @brief Poll whether master has requested a full SSD clear.
 diff --git a/mooncake-store/include/master_config.h b/mooncake-store/include/master_config.h
-index dd401b5db8e3d30b1e6bfc0a20fa01dabaa6b694..011e896e4724b011964060348aa34ac558078cba 100644
+index dd401b5db8e3d30b1e6bfc0a20fa01dabaa6b694..bf97f372b527a0aa63c4c77b0225afdb87f0acc4 100644
 --- a/mooncake-store/include/master_config.h
 +++ b/mooncake-store/include/master_config.h
 @@ -14,6 +14,19 @@ namespace mooncake {
@@ -209,14 +209,14 @@ index dd401b5db8e3d30b1e6bfc0a20fa01dabaa6b694..011e896e4724b011964060348aa34ac5
  class HttpMetadataServer;
  
 +inline constexpr uint64_t kDefaultOffloadClaimSegmentBudgetGiB = 64;
-+inline constexpr uint64_t kMaxOffloadClaimSegmentBudgetGiB = 2048;
++inline constexpr uint64_t kMaxOffloadClaimSegmentBudgetGiB = UINT64_MAX >> 30;
 +inline constexpr bool IsOffloadClaimSegmentBudgetValid(uint64_t gib) {
 +    return gib != 0 && gib <= kMaxOffloadClaimSegmentBudgetGiB;
 +}
 +inline uint64_t OffloadClaimSegmentBudgetBytes(uint64_t gib) {
 +    if (!IsOffloadClaimSegmentBudgetValid(gib)) {
 +        throw std::invalid_argument(
-+            "offload_claim_segment_budget_gib must be in [1, 2048]");
++            "offload_claim_segment_budget_gib must be positive and fit in uint64 bytes");
 +    }
 +    return gib << 30;
 +}
@@ -1326,7 +1326,7 @@ index ae1d2b37d34ec788925baaa9c1b04d721e2d50e9..13d41194411786e9ff6781725f8a9dc3
          state.emplace(client_access.client_id, std::move(client));
      }
 diff --git a/mooncake-store/src/master.cpp b/mooncake-store/src/master.cpp
-index bf7c98a9802c9045c9b928111c295a8fbc6ba861..98e30fefe1e592673be4accdf5e2879eb7d6edeb 100644
+index bf7c98a9802c9045c9b928111c295a8fbc6ba861..a4d4a469cfd36565af80f00be83e6ab91170ef5f 100644
 --- a/mooncake-store/src/master.cpp
 +++ b/mooncake-store/src/master.cpp
 @@ -185,6 +185,15 @@ DEFINE_validator(nof_eviction_ratio, [](const char* flagname, double value) {
@@ -1337,7 +1337,7 @@ index bf7c98a9802c9045c9b928111c295a8fbc6ba861..98e30fefe1e592673be4accdf5e2879e
 +            "Enable fenced LocalSSD mailbox V2 on a quiesced standalone deployment");
 +DEFINE_uint64(offload_claim_segment_budget_gib,
 +              mooncake::kDefaultOffloadClaimSegmentBudgetGiB,
-+              "Global V2 claim/quarantine segment budget in GiB [1, 2048]");
++              "Global V2 claim/quarantine segment budget in GiB (positive, must fit in uint64 bytes)");
 +DEFINE_validator(offload_claim_segment_budget_gib,
 +                 [](const char*, uint64_t gib) {
 +                     return mooncake::IsOffloadClaimSegmentBudgetValid(gib);
@@ -1381,7 +1381,7 @@ index bf7c98a9802c9045c9b928111c295a8fbc6ba861..98e30fefe1e592673be4accdf5e2879e
      LoadConfigFromCmdline(master_config, !conf_path.empty());
 +    if (!mooncake::IsOffloadClaimSegmentBudgetValid(
 +            master_config.offload_claim_segment_budget_gib)) {
-+        LOG(ERROR) << "offload_claim_segment_budget_gib must be in [1, 2048]";
++        LOG(ERROR) << "offload_claim_segment_budget_gib must be positive and fit in uint64 bytes";
 +        return 1;
 +    }
      ResolveRpcAddressFromInterfaceOrDie(master_config);
@@ -3024,7 +3024,7 @@ index 6abe394c71c56525463a52b13eacc1d41a515b58..821b4d4d73e1e3e0532967cd5bcf784a
  
  TEST(LocalSsdManagerTest, RestoreResetsRuntimeOnlyState) {
 diff --git a/mooncake-store/tests/master_service_test.cpp b/mooncake-store/tests/master_service_test.cpp
-index 2a972eb4feeb0ba90858522e7ddbf453822b7380..93ef3c63b0eee7165926b051a601238e112789e0 100644
+index 2a972eb4feeb0ba90858522e7ddbf453822b7380..b1def25f493816265acfe2d69a5a9d3c5b7b2a3c 100644
 --- a/mooncake-store/tests/master_service_test.cpp
 +++ b/mooncake-store/tests/master_service_test.cpp
 @@ -8,10 +8,12 @@
@@ -3291,7 +3291,7 @@ index 2a972eb4feeb0ba90858522e7ddbf453822b7380..93ef3c63b0eee7165926b051a601238e
  TEST_F(MasterServiceTest, BatchEvictShrinksSparseMetadataMaps) {
      // Zero lease TTL so every committed object is immediately evictable.
      auto service_config =
-@@ -6408,69 +6617,590 @@ TEST_F(MasterServiceTest, ConcurrentMountLocalDiskSegment) {
+@@ -6408,69 +6617,596 @@ TEST_F(MasterServiceTest, ConcurrentMountLocalDiskSegment) {
      EXPECT_GT(success_count, 0);
  }
  
@@ -3911,7 +3911,13 @@ index 2a972eb4feeb0ba90858522e7ddbf453822b7380..93ef3c63b0eee7165926b051a601238e
 +        EXPECT_EQ(OffloadBudgetUsedForTest(service).second, 0u);
 +    }
 +    EXPECT_THROW(OffloadClaimSegmentBudgetBytes(0), std::invalid_argument);
-+    EXPECT_THROW(OffloadClaimSegmentBudgetBytes(2049), std::invalid_argument);
++    EXPECT_EQ(OffloadClaimSegmentBudgetBytes(2049), 2049ULL << 30);
++    EXPECT_EQ(OffloadClaimSegmentBudgetBytes(2324),
++              (650ULL + 650ULL + 1024ULL) << 30);
++    constexpr uint64_t max_gib = UINT64_MAX >> 30;
++    EXPECT_EQ(OffloadClaimSegmentBudgetBytes(max_gib), max_gib << 30);
++    EXPECT_THROW(OffloadClaimSegmentBudgetBytes(max_gib + 1),
++                 std::invalid_argument);
 +    EXPECT_THROW(OffloadClaimSegmentBudgetBytes(UINT64_MAX), std::invalid_argument);
 +}
 +
