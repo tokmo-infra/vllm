@@ -20,7 +20,7 @@
 ## 部署边界
 
 - Git 中的 artifact-lock.json 固定基础镜像、同一 P/D 产物及配套 Master/owner 镜像；原 Router 不变。private ELF 仅在 Store 镜像使用。若模板显式设置 LD_LIBRARY_PATH，须前置 /opt/glm53-store-lib 后保留原 CUDA/驱动路径，不能覆盖掉它们。
-- 使用新 L3 时，Master 启用 enable_fenced_offload_mailbox，独立 bucket owner 启用 MC_STORE_OFFLOAD_PAYLOAD_V1=1，classic RDMA worker 使用 MC_STORE_CLASSIC_RDMA_DRAIN=1（非 TENT、非 memcpy）。每个 Master 至多保留 64 条领取/隔离记录；offload_claim_segment_budget_gib 按实际挂载段配置。82/83 已有段分别为 600/700 GiB，允许同时领取需 1300 GiB；这是对既有段的保留上限，不是额外分配 1300 GiB 主存。不要按 key 大小估算该限额。
+- 使用新 L3 时，Master 启用 enable_fenced_offload_mailbox，独立 bucket owner 启用 MC_STORE_OFFLOAD_PAYLOAD_V1=1，classic RDMA worker 使用 MC_STORE_CLASSIC_RDMA_DRAIN=1（非 TENT、非 memcpy）。每个 Master 至多保留 64 条领取/隔离记录；offload_claim_segment_budget_gib 按实际挂载段配置。三段合计 2324 GiB，允许三者同时领取；这是对既有段的保留上限，不是额外分配 1300 GiB 主存。不要按 key 大小估算该限额。
 - 如领取方失联，超时只撤销发布资格，不证明 RDMA 退休。未证明安全的映射保持隔离，有可能暂时不能新挂载；不阻塞已经挂载的无关 L2 GET。替换/重启 Master 前必须排空领取或先停旧 worker 并确认映射不再可读；不把隔离状态宣称为跨 Master 崩溃持久化。单独重启 vLLM 与重启 Master 是不同操作。本路径不适用于 HA、快照、CXL 或旧 worker 混部。
 - CUDA 读完 staging 后按设备/批确认，不逐分片等待，也不做 cudaDeviceSynchronize；若运行时无法证明已有设备写入结束，不会把页交回。普通 miss、坏 KV 与设备不可恢复错误不是同一类故障。
 
