@@ -15,6 +15,11 @@ Alternatively, --nosync-224 takes an extracted FlashInfer tree at
 2b2df4d9f69b7d3ffee390ec1e60218711383076 (PR 9657). It includes the
 host workaround and supports the direct NoSync backend on a single host
 with at most eight EP ranks. Use the whole output including the header.
+
+Two independent W4A8 options:
+* --fused-inputs takes PR 8634 at 3c451485fc5101d4ab4652b92196c8a21effb3ed.
+* --chunked-gin takes PR 10367 at 91cfdb53f197ca83ed419290117df315b8379aa6
+  on top of --nosync-224. It changes the protocol, workspace and JIT key.
 """
 
 import argparse
@@ -123,15 +128,131 @@ def add_nosync_224(source: Path, pending: dict[str, bytes]) -> None:
     pending[jit] = text.encode()
 
 
+FUSED_INPUT_FILES = {
+    f"{BACKEND}/mxfp4_mxfp8_bf16_cake/cake_mxfp8_quant.py": (
+        "b1205ca9d9e4f3063c6378b24ff6308656ebc70ee3845f15d6199ed1b8135604"
+    ),
+    f"{BACKEND}/mxfp4_mxfp8_bf16_cake/cake_staging.py": (
+        "1440b6b08e2d9b48c448d0e251e5ab5aaaf3406f4f00824d1b571f6c450f921b"
+    ),
+}
+
+CHUNKED_GIN_FILES = {
+    "csrc/megamoe/megamoe_sm120_mxfp4.cu": (
+        "0c306e4ccab2fa257954486653e3d07be9ec8ca861c8d0a1ca78122149ba87ee"
+    ),
+    f"{BACKEND}/mxfp4_mxfp8_bf16_nosync/backend.py": (
+        "bd89effada5bd928398e71c09163a920ec332b0bfac19a36afa21826df643739"
+    ),
+    f"{BACKEND}/mxfp4_mxfp8_bf16_nosync/config.py": (
+        "f002c08339118c53da57c0f6a4622365f3dec18fe40ccda25dbbbcda75a6bf0f"
+    ),
+    f"{BACKEND}/mxfp4_mxfp8_bf16_nosync/quant.py": (
+        "2ef78ea06a8c77bfb16aa70669706b8ee705f1cb5da7a5d736584690cf770f8c"
+    ),
+    f"{BACKEND}/mxfp4_mxfp8_bf16_nosync/weights.py": (
+        "092cfe08ce8a32d7bfad253ea6fad8ccf553e64e40d9456a0a554cd82d2c3e36"
+    ),
+    f"{BACKEND}/mxfp4_mxfp8_bf16_nosync/workspace.py": (
+        "b50e49863596430d1b142b4f90ba274c70aea0408396f9855c88a7321f878940"
+    ),
+    "include/flashinfer/megamoe/sm120_mxfp4_mega_moe.cuh": (
+        "9580780a01b70d484f3c092ee06d9bca054cadc24345762a0622041b346dfb86"
+    ),
+}
+
+
+def _read_pinned(source: Path, relative: str, expected: str) -> bytes:
+    data = (source / relative).read_bytes()
+    if hashlib.sha256(data).hexdigest() != expected:
+        raise ValueError(f"Unexpected FlashInfer source: {relative}")
+    if relative.endswith(".py"):
+        compile(data, relative, "exec")
+    return data
+
+
+def _edit_once(pending: dict[str, bytes], name: str, old: str, new: str) -> None:
+    text = pending[name].decode()
+    if text.count(old) != 1:
+        raise ValueError(f"Unexpected FlashInfer layout in {name}: {old!r}")
+    text = text.replace(old, new)
+    compile(text, name, "exec")
+    pending[name] = text.encode()
+
+
+def add_chunked_gin(source: Path, pending: dict[str, bytes]) -> None:
+    """Take the new GIN protocol and workspace together, retaining 9808's JIT."""
+    for relative, expected in CHUNKED_GIN_FILES.items():
+        data = _read_pinned(source, relative, expected)
+        if relative.endswith(".py"):
+            pending[relative] = data
+        else:
+            if relative.endswith(".cu"):
+                data += HOST_STUB.encode()
+            pending["flashinfer/data/" + relative] = data
+
+    # The upstream header defaults FLASHINFER_MEGAMOE_SM120_ACT to 0 (MXFP8).
+    # Keep NCCL identity checks. Never reuse a .so for the previous workspace.
+    jit = "flashinfer/jit/megamoe.py"
+    signature = "fast_math: bool, gin_type: int | None = None, wide: bool = False"
+    _edit_once(pending, jit, signature, signature + ', act_format: str = "mxfp8"')
+    _edit_once(
+        pending,
+        jit,
+        '    uri = "megamoe_sm120_mxfp4_ep8_224"',
+        '    if act_format != "mxfp8":\n'
+        '        raise ValueError("Only W4A8 is staged")\n'
+        '    uri = "megamoe_sm120_mxfp4_ep8_224_gin_10367"',
+    )
+
+
+def add_fused_inputs(source: Path, pending: dict[str, bytes]) -> None:
+    """Use the W4A8 quantizer from #8634 for Cake and direct NoSync."""
+    for relative, expected in FUSED_INPUT_FILES.items():
+        pending[relative] = _read_pinned(source, relative, expected)
+    ns = f"{BACKEND}/mxfp4_mxfp8_bf16_nosync/backend.py"
+    if ns not in pending:
+        return
+    # Reuse Cake's dtype/layout checks and routing-copy fallback. An empty
+    # rank still has to invalidate slot zero in the original NoSync path.
+    signature = "        if quantize_input:\n"
+    _edit_once(
+        pending,
+        ns,
+        signature,
+        """        if (quantize_input and rows
+                and getattr(self._kernel_config, "activation", "mxfp8") == "mxfp8"):
+            from ..mxfp4_mxfp8_bf16_cake.cake_staging import stage_inputs
+            ws.staged_rows = stage_inputs(
+                hidden_states=t.hidden_states,
+                topk_ids=t.topk_ids,
+                topk_weights=t.topk_weights,
+                x_fp8=ws.x,
+                x_sf=ws.x_sf,
+                topk_idx_out=ws.topk_idx,
+                topk_weights_out=ws.topk_weights,
+                quantize_input=True,
+                scales=None,
+            )
+            return
+"""
+        + signature,
+    )
+
+
 def stage(
     source: Path,
     output: Path,
     nosync_cuda135: Path | None = None,
     *,
     nosync_224: Path | None = None,
+    fused_inputs: Path | None = None,
+    chunked_gin: Path | None = None,
 ) -> None:
     if nosync_cuda135 is not None and nosync_224 is not None:
         raise ValueError("Select one NoSync source")
+    if chunked_gin is not None and nosync_224 is None:
+        raise ValueError("Chunked GIN requires the NoSync 224 overlay")
     pending = {}
     for relative, expected in FILES.items():
         data = (source / relative).read_bytes()
@@ -168,6 +289,10 @@ def stage(
         pending[NOSYNC_SOURCE] = original + HOST_STUB.encode()
     if nosync_224 is not None:
         add_nosync_224(nosync_224, pending)
+    if chunked_gin is not None:
+        add_chunked_gin(chunked_gin, pending)
+    if fused_inputs is not None:
+        add_fused_inputs(fused_inputs, pending)
     output.mkdir(exist_ok=False, parents=True)
     for name, data in sorted(pending.items()):
         path = output / name
@@ -183,5 +308,14 @@ if __name__ == "__main__":
     choice = parser.add_mutually_exclusive_group()
     choice.add_argument("--nosync-224", type=Path, metavar="SOURCE_DIR")
     choice.add_argument("--nosync-cuda135", type=Path, metavar="SOURCE_CU")
+    parser.add_argument("--fused-inputs", type=Path, metavar="SOURCE_DIR")
+    parser.add_argument("--chunked-gin", type=Path, metavar="SOURCE_DIR")
     args = parser.parse_args()
-    stage(args.source, args.output, args.nosync_cuda135, nosync_224=args.nosync_224)
+    stage(
+        args.source,
+        args.output,
+        args.nosync_cuda135,
+        nosync_224=args.nosync_224,
+        fused_inputs=args.fused_inputs,
+        chunked_gin=args.chunked_gin,
+    )
