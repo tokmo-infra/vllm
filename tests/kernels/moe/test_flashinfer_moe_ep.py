@@ -1053,7 +1053,10 @@ def _sm120_init_warmup_forward(
         try:
             adapter.warmup()
             for counts in (
-                *([count] * world_size for count in (1, 8, 64, 128, 129)),
+                *(
+                    [count] * world_size
+                    for count in (1, 8, 64, 128, 129, 192, 224, 225)
+                ),
                 [NUM_TOKENS_PER_RANK] * world_size,
                 [0 if r == 1 else NUM_TOKENS_PER_RANK for r in range(world_size)],
                 [

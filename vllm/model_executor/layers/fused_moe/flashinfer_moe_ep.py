@@ -59,7 +59,7 @@ _BLACKWELL_CAPABILITIES = frozenset({(10, 0), (10, 3)})
 _SM107_CAPABILITY = (10, 7)
 _SM120_CAPABILITY = (12, 0)
 _SM120_CAKE_MAX_TOKENS_PER_CHUNK = 1024
-_SM120_NOSYNC_MAX_TOKENS_PER_CHUNK = 128
+_SM120_NOSYNC_MAX_TOKENS_PER_CHUNK = 224
 _FORMAT_CAPABILITIES: dict[FlashInferMoeEpWeightFormat, frozenset[tuple[int, int]]] = {
     "nvfp4": _BLACKWELL_CAPABILITIES | {_SM107_CAPABILITY},
     "mxfp4": _BLACKWELL_CAPABILITIES
@@ -461,8 +461,16 @@ class FlashInferMoeEp:
             else moe.max_num_tokens
         )
         if spec.kernel == "nosync":
+            # The kernel and symmetric workspace changed together in
+            # FlashInfer #9657. Older packages can process only 128 rows.
+            from flashinfer.moe_ep.backends.mega.kernel.sm120.mxfp4_mxfp8_bf16_nosync.config import (  # noqa: E501
+                MAX_TOKENS_PER_RANK,
+            )
+
             self._chunk_size = min(
-                moe.max_num_tokens, _SM120_NOSYNC_MAX_TOKENS_PER_CHUNK
+                moe.max_num_tokens,
+                MAX_TOKENS_PER_RANK,
+                _SM120_NOSYNC_MAX_TOKENS_PER_CHUNK,
             )
         fleet_params = api.FleetParams(
             num_experts=moe.num_experts,
