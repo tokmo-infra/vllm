@@ -16,10 +16,12 @@ For a deployment check, send `只回复：OK` with seed 5 and an output cap of
 Verify the final answer, finish reason and reasoning usage. Use an isolated
 decoder with the guard enabled when comparing against the original behavior.
 
-## Request canary
+## Rollout and rollback
 
 Bind a read-only directory at `/opt/flash1017-rollout`. Set the text file
-`bps` to 100 for a 1% rollout. Replace the file atomically. Each worker
+`bps` to 10000 to enable the guard on all eligible new requests. No separate
+route is needed. For a staged rollout, use 100, 1000 or 5000 for 1%, 10%
+or 50%, respectively. Replace the file atomically. Each worker
 refreshes this value at most once per second on new admissions. A value of
 0, an invalid value or a missing file disables the guard. Existing requests
 retain their sampling parameters. Selection hashes the internal request ID.
