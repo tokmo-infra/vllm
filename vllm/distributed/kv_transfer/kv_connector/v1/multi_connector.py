@@ -210,6 +210,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             for connector_cls, temp_config in self._get_connector_classes_and_configs(
                 vllm_config
             ):
+                assert temp_config.kv_transfer_config is not None
                 self._connectors.append(connector_cls(temp_config, role, kv_cache_config))
                 self._ktc_kv_transfer_config.append(temp_config.kv_transfer_config)
         except KVConnectorUnsafeInitializationError as exc:
@@ -231,6 +232,21 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         # A mapping from request id to the index of the connector chosen to
         # load the request from (if any).
         self._requests_to_connector: dict[str, int] = {}
+
+        # Only this built-in, receive-only pair has a read-only Store lookup
+        # that cannot affect an already selected direct P->D transfer.
+        self._direct_before_store = False
+        if len(self._ktc_kv_transfer_config) == 2:
+            direct, store = self._ktc_kv_transfer_config
+            self._direct_before_store = (
+                direct.kv_connector == "MooncakeConnector"
+                and store.kv_connector == "MooncakeStoreConnector"
+                and direct.kv_connector_module_path is None
+                and store.kv_connector_module_path is None
+                and direct.kv_role == store.kv_role == "kv_consumer"
+                and not store.kv_connector_extra_config.get("save_decode_cache")
+                and not store.kv_connector_extra_config.get("lookup_prefetch_limit")
+            )
 
         # Keeps track of *additional* remaining async saves (beyond 1) to be
         # finished per request. Not needed for async loads since we only allow
@@ -579,6 +595,18 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             if to_return[0] == 0 and toks > 0:
                 self._requests_to_connector[request.request_id] = i
                 to_return = (toks, load_async)
+                # Do not wait for an unused Store RPC. Still notify both
+                # connectors at allocation and finish, including discard().
+                if i == 0 and load_async and self._direct_before_store:
+                    params = request.kv_transfer_params
+                    if (
+                        params
+                        and params.get("do_remote_prefill")
+                        and params.get("remote_engine_id")
+                        and params.get("remote_bootstrap_addr")
+                        and params.get("transfer_id")
+                    ):
+                        return to_return
         return to_return
 
     def get_external_cache_hit_sources(

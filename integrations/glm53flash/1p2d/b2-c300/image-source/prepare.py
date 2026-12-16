@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
 """Verify the Git package tree and assemble the exact release Docker context."""
 import argparse
 import hashlib
@@ -21,6 +24,10 @@ COMMON_CHANGES = frozenset({
     STORE_ROOT + 'connector.py', STORE_ROOT + 'scheduler.py',
     STORE_ROOT + 'store_service.py', STORE_ROOT + 'worker.py',
     'vllm/v1/core/sched/scheduler.py',
+    # The serving image also carries the pinned GLM chat segment cache.
+    'vllm/envs.py', 'vllm/renderers/hf.py', 'vllm/renderers/online_renderer.py',
+    'vllm/renderers/params.py', 'vllm/tokenizers/glm53_native_cache.py',
+    'vllm/tokenizers/glm53_segment_cache_core.py',
 })
 P_CHANGES = frozenset({STORE_ROOT + 'worker.py', 'vllm/v1/core/sched/scheduler.py'})
 

@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Isolated CPU regression against the exact B2 Store worker source."""
 from __future__ import annotations
 
@@ -17,7 +18,7 @@ import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace as Obj
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import zmq
 
@@ -53,7 +54,8 @@ WANTED = {
     'KVCacheStoreSendingThread': {'add_request'},
     'MooncakeStoreWorker': {'close', 'register_kv_caches'},
     'LookupKeyServer': {'__init__', 'stop'},
-    'LookupKeyClient': {'close', 'prefetch', 'discard', 'lookup', '_run_demand_lookup'},
+    'LookupKeyClient': {'close', 'prefetch', 'discard', 'lookup', '_run_demand_lookup',
+                        '_request', '_wait_for_socket'},
 }
 module = ast.parse(SOURCE.read_bytes())
 classes = []
@@ -93,7 +95,9 @@ def testable_multi_connector():
         if name == 'MultiConnector':
             node.body = [n for n in node.body if isinstance(n, ast.AnnAssign) and
                          n.target.id == '_unsafe_initialization' or
-                         isinstance(n, ast.FunctionDef) and n.name in ('__init__', 'shutdown')]
+                         isinstance(n, ast.FunctionDef) and n.name in (
+                             '__init__', 'shutdown', 'get_num_new_matched_tokens',
+                             'update_state_after_alloc', '_aggregate_request_finished')]
         nodes.append(node)
     class Connector:
         def __init__(self, **kwargs):
@@ -102,6 +106,142 @@ def testable_multi_connector():
     ns = dict(NS, KVConnectorBase_V1=Connector, SupportsHMA=type('SupportsHMA', (), {}))
     exec(compile(ast.Module(body=[future, *nodes], type_ignores=[]), str(paths[1]), 'exec'), ns)
     return ns['MultiConnector'], ns['KVConnectorUnsafeInitializationError']
+
+
+class LookupRegression(unittest.TestCase):
+    def setUp(self):
+        self.req = Obj(request_id='r', kv_transfer_params=dict(
+            do_remote_prefill=True, transfer_id='x', remote_engine_id='p',
+            remote_bootstrap_addr='bootstrap'))
+        self.direct = Obj(kv_connector='MooncakeConnector', kv_role='kv_consumer',
+                          kv_connector_module_path=None, kv_connector_extra_config={})
+        self.store = Obj(kv_connector='MooncakeStoreConnector', kv_role='kv_consumer',
+                         kv_connector_module_path=None, kv_connector_extra_config={})
+
+    def pair(self, *children):
+        cls, _ = testable_multi_connector()
+        workers = [Mock() for _ in children]
+        cls._get_connector_classes_and_configs = lambda *_: [
+            (Mock(return_value=w), Obj(kv_transfer_config=c))
+            for w, c in zip(workers, children)]
+        cls.all_children_support_hma = lambda *_: True
+        cfg = Obj(kv_transfer_config=self.direct,
+                  scheduler_config=Obj(disable_hybrid_kv_cache_manager=False))
+        multi = cls(cfg, 'scheduler', None)
+        workers[0].get_num_new_matched_tokens.return_value = (1023, True)
+        workers[1].get_num_new_matched_tokens.return_value = (None, False)
+        return multi, workers
+
+    def test_direct_does_not_wait_for_store_but_both_retire(self):
+        multi, (direct, store) = self.pair(self.direct, self.store)
+        self.assertEqual(multi.get_num_new_matched_tokens(self.req, 0), (1023, True))
+        store.get_num_new_matched_tokens.assert_not_called()
+        self.assertEqual(multi._requests_to_connector, {'r': 0})
+        blocks = object()
+        multi.update_state_after_alloc(self.req, blocks, 1023)
+        direct.update_state_after_alloc.assert_called_once_with(self.req, blocks, 1023)
+        store.update_state_after_alloc.assert_called_once_with(self.req, blocks, 0)
+        finish = Mock(return_value=(False, None))
+        multi._aggregate_request_finished(self.req, finish)
+        self.assertEqual(finish.call_count, 2)
+        self.assertFalse(multi._requests_to_connector)
+
+    def test_direct_miss_still_uses_store(self):
+        multi, (direct, store) = self.pair(self.direct, self.store)
+        direct.get_num_new_matched_tokens.return_value = (0, False)
+        store.get_num_new_matched_tokens.side_effect = [(None, False), (128, True)]
+        self.assertEqual(multi.get_num_new_matched_tokens(self.req, 0), (None, False))
+        self.assertEqual(multi.get_num_new_matched_tokens(self.req, 0), (128, True))
+        self.assertEqual(multi._requests_to_connector, {'r': 1})
+
+    def test_other_contracts_still_wait(self):
+        d, s = self.direct, self.store
+
+        def changed(cfg, **values):
+            return Obj(**(vars(cfg) | values))
+
+        for children in (
+            (s, d), (d, s, s),
+            (changed(d, kv_role='kv_producer'), s),
+            (d, changed(s, kv_role='kv_both')),
+            (changed(d, kv_connector_module_path='custom'), s),
+            (d, changed(s, kv_connector_module_path='custom')),
+            (d, changed(s, kv_connector_extra_config={'save_decode_cache': True})),
+            (d, changed(s, kv_connector_extra_config={'lookup_prefetch_limit': 1})),
+        ):
+            with self.subTest(children=children):
+                multi, _ = self.pair(*children)
+                result = multi.get_num_new_matched_tokens(self.req, 0)
+                self.assertEqual(result, (None, False))
+
+    def test_incomplete_remote_identity_still_waits(self):
+        params = self.req.kv_transfer_params
+        for key in list(params):
+            v = params.pop(key)
+            multi, _ = self.pair(self.direct, self.store)
+            result = multi.get_num_new_matched_tokens(self.req, 0)
+            self.assertEqual(result, (None, False))
+            params[key] = v
+
+    def test_late_reply_does_not_poison_next_lookup(self):
+        client = LookupClient.__new__(LookupClient)
+        with zmq.Context() as ctx, ctx.socket(zmq.REQ) as q, ctx.socket(zmq.REP) as rep:
+            for sock in (q, rep):
+                sock.linger = 0
+                sock.rcvtimeo = sock.sndtimeo = 1000
+            q.req_relaxed = q.req_correlate = 1
+            rep.bind('inproc://lookup')
+            q.connect('inproc://lookup')
+            client.socket = q
+            with self.assertRaises(TimeoutError):
+                client._request((b'A',), time.monotonic() + 0.02)
+            self.assertEqual(rep.recv(), b'A')
+
+            # Reply to A only after B is sent. Let libzmq filter A before
+            # publishing B, forcing a real POLLIN -> Again transition.
+            class Wire:
+                stale = False
+                poll = q.poll
+
+                def send_multipart(inner, *args, **kwargs):
+                    q.send_multipart(*args, **kwargs)
+                    rep.send(b'old')
+                    self.assertEqual(rep.recv(), b'B')
+
+                def recv(inner, **kwargs):
+                    try:
+                        return q.recv(**kwargs)
+                    except zmq.Again:
+                        self.assertFalse(inner.stale)
+                        inner.stale = True
+                        rep.send(b'new')
+                        raise
+
+            client.socket = Wire()
+            self.assertEqual(client._request((b'B',), time.monotonic() + 1), b'new')
+            self.assertTrue(client.socket.stale)
+            self.assertFalse(rep.poll(0))
+
+    def test_no_resend_or_deadline_extension(self):
+        client = LookupClient.__new__(LookupClient)
+        client.socket = Mock()
+        client.socket.recv.side_effect = zmq.Again()
+        client._wait_for_socket = Mock(side_effect=[None, None, TimeoutError()])
+        deadline = time.monotonic() + 1
+        with self.assertRaises(TimeoutError):
+            client._request((b'reset',), deadline)
+        self.assertEqual([c.args for c in client._wait_for_socket.call_args_list], [
+            (zmq.POLLOUT, deadline), (zmq.POLLIN, deadline), (zmq.POLLIN, deadline)])
+        client.socket.send_multipart.assert_called_once()
+
+    def test_send_failure_is_not_retried(self):
+        client = LookupClient.__new__(LookupClient)
+        client.socket = Mock()
+        client.socket.send_multipart.side_effect = zmq.Again()
+        with self.assertRaises(zmq.Again):
+            client._request((b'B',), time.monotonic() + 1)
+        client.socket.send_multipart.assert_called_once()
+        client.socket.recv.assert_not_called()
 
 
 class StoreLifecycleTest(unittest.TestCase):
