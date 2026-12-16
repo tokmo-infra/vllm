@@ -58,7 +58,6 @@ _SM90_CAPABILITY = (9, 0)
 _BLACKWELL_CAPABILITIES = frozenset({(10, 0), (10, 3)})
 _SM107_CAPABILITY = (10, 7)
 _SM120_CAPABILITY = (12, 0)
-_SM120_CAKE_MAX_TOKENS_PER_CHUNK = 1024
 _SM120_NOSYNC_MAX_TOKENS_PER_CHUNK = 224
 _FORMAT_CAPABILITIES: dict[FlashInferMoeEpWeightFormat, frozenset[tuple[int, int]]] = {
     "nvfp4": _BLACKWELL_CAPABILITIES | {_SM107_CAPABILITY},
@@ -68,6 +67,13 @@ _FORMAT_CAPABILITIES: dict[FlashInferMoeEpWeightFormat, frozenset[tuple[int, int
 }
 _SUPPORTED_CAPABILITIES = frozenset().union(*_FORMAT_CAPABILITIES.values())
 _SM107_ROUTE_CHECK_ENV = "FLASHINFER_SM107_MEGA_CHECK_ROUTES"
+
+
+def _sm120_cake_chunk_size(max_num_tokens: int) -> int:
+    size = int(os.environ.get("FLASHINFER_SM120_CAKE_CHUNK", "1024"))
+    if size <= 0:
+        raise ValueError("FLASHINFER_SM120_CAKE_CHUNK must be positive")
+    return min(max_num_tokens, size)
 
 
 def _current_capability() -> tuple[int, int] | None:
@@ -456,7 +462,7 @@ class FlashInferMoeEp:
             device=torch.accelerator.current_device_index(),
         )
         self._chunk_size = (
-            min(moe.max_num_tokens, _SM120_CAKE_MAX_TOKENS_PER_CHUNK)
+            _sm120_cake_chunk_size(moe.max_num_tokens)
             if spec.kernel == "cake"
             else moe.max_num_tokens
         )
@@ -519,7 +525,15 @@ class FlashInferMoeEp:
                 intermediate_size=moe.intermediate_size,
                 top_k=moe.experts_per_token,
                 swiglu_limit=int(moe.swiglu_limit or 0),
-                transport_table="all_gin",
+                transport_table=os.environ.get(
+                    "FLASHINFER_SM120_CAKE_TRANSPORT", "all_gin"
+                ),
+            )
+            logger.info_once(
+                "SM120 Cake: transport=%s, EP=%d, chunk_tokens=%d",
+                megakernel.transport_table,
+                ep_group.world_size,
+                self._chunk_size,
             )
         elif sm90_format == "fp8_block":
             megakernel = api.Sm90PullFp8MegaMoeConfig(

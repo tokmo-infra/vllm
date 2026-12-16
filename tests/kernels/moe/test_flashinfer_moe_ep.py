@@ -973,6 +973,19 @@ def _sm107_mxfp4_init_warmup_forward(
         )
 
 
+def test_sm120_cake_chunk_size(monkeypatch: pytest.MonkeyPatch):
+    name = "FLASHINFER_SM120_CAKE_CHUNK"
+    monkeypatch.delenv(name, raising=False)
+    assert fi_ep._sm120_cake_chunk_size(8192) == 1024
+    monkeypatch.setenv(name, "2048")
+    assert fi_ep._sm120_cake_chunk_size(8192) == 2048
+    assert fi_ep._sm120_cake_chunk_size(384) == 384
+    for value in ("-1", "0", "bad"):
+        monkeypatch.setenv(name, value)
+        with pytest.raises(ValueError):
+            fi_ep._sm120_cake_chunk_size(8192)
+
+
 def _sm120_init_warmup_forward(
     env: dict[str, str], world_size: int, geometry: Geometry, backend: str
 ) -> None:
@@ -997,7 +1010,7 @@ def _sm120_init_warmup_forward(
             backend,
             RoutingMethodType.DeepseekV4,
             SM107_MX_CLAMP,
-            max_num_tokens=2048,
+            max_num_tokens=8192,
         )
         supported, reason = FlashInferMoeEpExperts.is_supported_config(
             FlashInferMoeEpExperts,
@@ -1031,7 +1044,8 @@ def _sm120_init_warmup_forward(
         )
         # Cross both workspace bounds without changing the exact
         # arithmetic. Some ranks exhaust their inputs before the last chunk.
-        repetitions = 257
+        repetitions = max(257, adapter._chunk_size // NUM_TOKENS_PER_RANK + 1)
+        repetitions = min(repetitions, moe.max_num_tokens // NUM_TOKENS_PER_RANK)
         ids = ids.repeat(repetitions, 1)
         routing = routing.repeat(repetitions, 1)
         hidden = hidden.repeat(repetitions, 1)
