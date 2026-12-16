@@ -28,4 +28,11 @@
 
 **82 真服务重启验收（e48439e3382f）**：冻结 GLM DEP4 P 真实请求写入专属新 L3；确认原 key 唯一可用副本为 LOCAL_DISK，仅重启 P，Master/owner 的 PID 和 start ticks 保持不变。原请求与重放均为 787 个输入 token，重放命中 768 token；GET 返回 50,462,720 字节，等于该原始对象的完整大小，答案一致。结果文件 SHA256 为 49088c5175a4f63a543a0a4b2570ac8a2a66b999e9919d0615fd2eccff095d14。首轮验证未获稳定磁盘快照并回滚，未算通过。本验收不涉及旧 L3 数据，不表示重启 Master 后仍可复用其未退休租约。
 
-最终 82/83 测试部署沿用原 600/700 GiB L2 配置（此常驻模板不开 L3），原 Router 恢复运行。82/P0、P1 和 83/D0 都使用 artifact-lock.json 中的同一 engine_image。用独立 Git 构建清单进入三个运行容器逐文件核验：每个 P 6,634 项，D 6,636 项，另各核基础原生文件 14 项及 Mooncake 4 个安装路径；进程实际映射的 ABI3/Engine/libasio 指向发布目录。L3 单独重启证据来自同一制品的独立开 L3 验收，不混为常驻模板启用 L3。
+## 三节点部署参数
+
+Master 与 Router 放在 P 主机，三台机器各运行一个 owner，L2 分别 1024、650、650 GiB；L3 各 2560 GiB，逻辑和物理上限一致。注册前检查内存、同盘余量与 RDMA 拓扑。
+
+- Master：显式设置 `--eviction_high_watermark_ratio=0.95 --eviction_ratio=0.10 --enable_offload=true --offload_on_evict=false --enable_fenced_offload_mailbox=true --offload_claim_segment_budget_gib=2324`。L2 按对象目标比例淘汰，不是精确释放 10% 的总字节。
+- owner：`MC_STORE_OFFLOAD_PAYLOAD_V1=1`，`MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY=lru`，`MOONCAKE_OFFLOAD_ENABLE_DISK_WATERMARK_EVICTION=true`，`MOONCAKE_OFFLOAD_DISK_EVICTION_HIGH_WATERMARK_RATIO=0.95`，`MOONCAKE_OFFLOAD_DISK_EVICTION_LOW_WATERMARK_RATIO=0.85`。L3 按各 owner 的配额触发，整桶回收。
+- V2 按实际段大小核算并发保护预算；去掉 2048 GiB 固定上限，仅接受非零且转换成字节不溢出 uint64 的数值。此处 2324 GiB 支持三个 owner 各领一笔，不是给 Master 进程分配等量内存。停读确认、超时隔离与释放顺序不变。
+- 切换 Master 要新建独立池并排空旧请求，不把旧桶目录重新挂到新池。镜像锁指向新 Master 镜像；单独部署的存储 owner 可沿用已验证的同 SHA 客户端和依赖。
