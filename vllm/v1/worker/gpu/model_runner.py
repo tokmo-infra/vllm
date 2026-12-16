@@ -1955,11 +1955,33 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         cudagraph_stats = None
         if not dummy_run:
+            assert batch_req_state is not None
+            # AV chose a local budget before the other ranks' graph sizes
+            # were known. Reuse spare rows only for a variable-length decode
+            # graph, before materializing any input, mask or slot mapping.
+            if (
+                envs.VLLM_AV_FILL_DP_GRAPH
+                and self.adaptive_verification is not None
+                and self.dp_size > 1
+                and self.parallel_config.tensor_parallel_size == 1
+                and not self.use_pp
+                and self.pcp_manager is None
+                and batch_desc.cg_mode == CUDAGraphMode.FULL
+                and batch_desc.num_ubatches == 1
+                and batch_desc.uniform_token_count is None
+                and batch_desc.max_query_len is not None
+                and batch_req_state.decode_graph_eligible
+                and batch_req_state.num_draft_tokens_np is not None
+                and batch_desc.num_tokens > num_toks
+            ):
+                extra = self.adaptive_verification.fill_dp_graph(batch_desc.num_tokens)
+                if extra:
+                    num_toks += extra
+                    batch_req_state = batch_req_state._replace(num_tokens=num_toks)
             # Common case.
             # Prepare all the inputs and copy to the input buffers.
             if self.observability_config.cudagraph_metrics:
                 cudagraph_stats = make_cudagraph_stats(batch_desc, num_toks)
-            assert batch_req_state is not None
             input_batch = self.prepare_inputs(
                 scheduler_output, batch_req_state, batch_desc, num_active_loras
             )

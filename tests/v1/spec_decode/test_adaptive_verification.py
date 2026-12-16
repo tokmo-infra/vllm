@@ -521,3 +521,31 @@ def test_draft_budget_kernel_admits_exact_budget_on_ties():
     survival = torch.empty(num_reqs * num_steps, dtype=torch.int32, device="cuda")
     assign_draft_token_budget(confidence_probs, idx_mapping, capacities, 800, survival)
     assert capacities.tolist() == [3] * 266 + [2] + [0] * 33
+
+
+@pytest.mark.parametrize(
+    "graph,cap,bonus,expected",
+    [
+        (6, 12, 1, 3),  # No padding.
+        (8, 12, 1, 5),  # Use only the two additional rows.
+        (20, 12, 1, 8),  # Cannot exceed the proposed slots.
+        (20, 8, 1, 5),  # One sampling chunk, including bonus tokens.
+        (20, 9, 2, 3),
+    ],
+)
+def test_dp_graph_draft_budget(graph: int, cap: int, bonus: int, expected: int):
+    # Uneven proposals, including a one-token extension with no draft.
+    proposed = {"a": 5, "b": 3, "c": 0}
+    base = {"a": 1, "b": 1, "c": 1}
+    result = adaptive_module.dp_graph_draft_budget(
+        (proposed, base, 3), graph, cap, bonus
+    )
+    assert result == expected
+    assert sum(base.values()) + result <= graph
+    assert len(base) * bonus + result <= cap
+
+
+def test_dp_graph_draft_budget_chunked_context():
+    proposed = {"a": 5, "b": 0}
+    base = {"a": 1, "b": 4}
+    assert adaptive_module.dp_graph_draft_budget((proposed, base, 0), 8, 8, 1) == 3

@@ -224,6 +224,22 @@ class AdmittedDraftCounts:
         return self._cpu.numpy()
 
 
+_BatchBudget = tuple[dict[str, int], dict[str, int], int]
+
+
+def dp_graph_draft_budget(
+    batch_budget: _BatchBudget,
+    graph_tokens: int,
+    max_total_logits: int,
+    num_bonus_tokens: int,
+) -> int:
+    """Fit proposed drafts into already-dispatched rows and one logits chunk."""
+    proposed, base, current = batch_budget
+    available = graph_tokens - sum(base.values())
+    capacity = max_total_logits - len(base) * num_bonus_tokens
+    return max(current, min(available, capacity, sum(proposed.values())))
+
+
 class AdaptiveVerificationManager:
     def __init__(
         self,
@@ -248,7 +264,7 @@ class AdaptiveVerificationManager:
         self.cost_tables: tuple[np.ndarray, np.ndarray] | None = None
         # Largest cudagraph-captured token count; above it nothing pads.
         self._cudagraph_limit = 0
-        self._batch_budget: tuple[dict[str, int], dict[str, int], int] | None = None
+        self._batch_budget: _BatchBudget | None = None
         max_num_reqs = req_states.max_num_reqs
         # Current per-slot confidences
         self._confidence_probs = torch.empty(
@@ -475,6 +491,21 @@ class AdaptiveVerificationManager:
             draft_budget,
         )
         return sum(num_non_draft_tokens_per_req.values()) + draft_budget
+
+    def fill_dp_graph(self, graph_tokens: int) -> int:
+        """Use padding from DP dispatch before CPU and device compaction.
+
+        Keep the scheduled proposals, confidence ranking and query bounds.
+        Only the total budget changes. No new collective or graph dispatch.
+        """
+        batch = self._batch_budget
+        assert batch is not None
+        proposed, base, current = batch
+        budget = dp_graph_draft_budget(
+            batch, graph_tokens, self._max_total_logits, self.num_bonus_tokens
+        )
+        self._batch_budget = proposed, base, budget
+        return budget - current
 
     def compact_batch(
         self,
