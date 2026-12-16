@@ -153,10 +153,17 @@ _T = TypeVar("_T")
 
 
 @dataclass(slots=True)
+class _PullGeneration:
+    acked_layout_id: int = 0
+
+
+@dataclass(slots=True)
 class _PullLease:
     socket: zmq.asyncio.Socket
     reused: bool
     addr: str
+    generation: _PullGeneration
+    include_layout: bool
     recycle: bool = False
 
 
@@ -169,9 +176,32 @@ class _IdlePullSockets:
         self.count = self.reused = self.opened = 0
         self.closed = False
         self.exchange_ids = itertools.count(1)
+        self.generations: OrderedDict[tuple, _PullGeneration] = OrderedDict()
 
-    def take(self, key):
-        group = self.idle.get(key)
+    def generation(self, key):
+        current = self.generations.get(key)
+        if current is None:
+            # Bound history across worker address changes.
+            if len(self.generations) >= max(1, 4 * self.limit):
+                oldest = next(iter(self.generations))
+                self.invalidate(oldest, self.generations[oldest])
+            current = self.generations[key] = _PullGeneration()
+        else:
+            self.generations.move_to_end(key)
+        return current
+
+    def invalidate(self, key, generation):
+        # Receiver-loop CAS. Late ACKs only update the detached generation.
+        if self.generations.get(key) is not generation:
+            return
+        del self.generations[key]
+        group = self.idle.pop(key, ())
+        self.count -= len(group)
+        for sock in group:
+            sock.close(linger=0)
+
+    def take(self, key, *, fresh=False):
+        group = None if fresh else self.idle.get(key)
         if not group:
             self.opened += 1
             return None
@@ -209,6 +239,7 @@ class _IdlePullSockets:
             for sock in group:
                 sock.close(linger=0)
         self.idle.clear()
+        self.generations.clear()
         self.count = 0
 
 
@@ -1625,8 +1656,6 @@ class MooncakeConnectorWorker:
             tuple, tuple[list[TransferRegion], list[TransferRegion]]
         ] = OrderedDict()
         self._kv_layout_id = 0
-        # Decode side: worker addresses that echoed the current layout_id.
-        self._acked_layout_peers: set[str] = set()
 
         dp_rank = parallel_config.data_parallel_index
         dp_local_rank = parallel_config.data_parallel_rank_local
@@ -2692,7 +2721,6 @@ class MooncakeConnectorWorker:
         self.opaque_packed_storages = set()
         self._prepared_transfer_regions.clear()
         self._layout_by_peer.clear()
-        self._acked_layout_peers.clear()
         # Odd, so never 0 (the "layout on every pull" marker).
         self._kv_layout_id = secrets.randbits(63) | 1
 
@@ -3058,18 +3086,40 @@ class MooncakeConnectorWorker:
             return None
         return self.xfer_stats.clone_and_reset()
 
+    def _pull_peer_address(self, peer):
+        if peer is None:
+            return None
+        engine, tp, pp = peer
+        return self._remote_agents.get(engine, {}).get(tp, {}).get(pp)
+
+    async def _refresh_pull_address(self, peer, pull_metas, addr):
+        engine, tp, pp = peer
+        bootstrap = next(iter(pull_metas.values())).remote_bootstrap_addr
+        try:
+            directory = await asyncio.wait_for(
+                self._refresh_directory(bootstrap), timeout=2.0
+            )
+        except TimeoutError:
+            directory = {}
+        # A failed lookup is inconclusive; an explicit rank removal is not.
+        if not directory:
+            return self._pull_peer_address(peer) or addr
+        fresh = directory.get(engine, {}).get(tp, {}).get(pp)
+        if not fresh:
+            raise ConnectionError(f"Mooncake peer missing from directory: {peer}")
+        return fresh
+
     @asynccontextmanager
-    async def _pull_socket(self, addr, peer, pull_metas):
-        # A container restart can preserve engine_id but change the ZMQ port.
-        # Only rediscover before sending any descriptors. Never replay a READ
-        # after send/recv ambiguity, and never substitute another TP/PP rank.
+    async def _pull_socket(self, addr, peer, pull_metas, exchange, force_layout):
+        idle = self._idle_pull_sockets
+        addr = self._pull_peer_address(peer) or addr
+        refreshed = False
         for attempt in range(2):
-            if peer is not None:
-                engine, tp, pp = peer
-                addr = self._remote_agents.get(engine, {}).get(tp, {}).get(pp, addr)
+            if attempt and not refreshed:
+                addr = await self._refresh_pull_address(peer, pull_metas, addr)
             key = (peer, addr)
-            idle = self._idle_pull_sockets
-            sock = idle.take(key)
+            generation = idle.generation(key)
+            sock = idle.take(key, fresh=bool(attempt))
             reused = sock is not None
             if sock is None:
                 sock = make_zmq_socket(
@@ -3084,62 +3134,77 @@ class MooncakeConnectorWorker:
                 )
             try:
                 writable = await sock.poll(timeout=2000, flags=zmq.POLLOUT)
-                if not writable & zmq.POLLOUT and not attempt and peer is not None:
-                    engine, tp, pp = peer
-                    bootstrap = next(iter(pull_metas.values())).remote_bootstrap_addr
-                    try:
-                        directory = await asyncio.wait_for(
-                            self._refresh_directory(bootstrap), timeout=2.0
-                        )
-                    except TimeoutError:
-                        break
-                    fresh = directory.get(engine, {}).get(tp, {}).get(pp)
+                if (
+                    not writable & zmq.POLLOUT
+                    and not attempt
+                    and not reused
+                    and peer is not None
+                ):
+                    # Give a new DEALER its original second handshake window.
+                    fresh = await self._refresh_pull_address(peer, pull_metas, addr)
+                    refreshed = True
                     if fresh == addr:
-                        # Preserve the ongoing ZMTP handshake. No descriptor has
-                        # been sent, and the directory still owns this endpoint.
                         writable = await sock.poll(timeout=2000, flags=zmq.POLLOUT)
-                        if writable & zmq.POLLOUT:
-                            logger.info("Resumed Mooncake peer handshake: %s", addr)
-                    elif fresh:
-                        logger.info(
-                            "Mooncake peer %s moved: %s -> %s", peer, addr, fresh
-                        )
+                    else:
                         addr = fresh
+                # A concurrent borrower may retire this generation while poll
+                # is pending. No send yet: discard even a writable stale socket
+                # and use the same single replacement budget as a poll miss.
+                if (
+                    not writable & zmq.POLLOUT
+                    or idle.generations.get(key) is not generation
+                    or (peer is not None and self._pull_peer_address(peer) != addr)
+                ):
+                    idle.invalidate(key, generation)
+                    if peer is None:
+                        break
+                    continue
+                include_layout = (
+                    force_layout
+                    or bool(attempt)
+                    or not self._kv_layout_id
+                    or generation.acked_layout_id != self._kv_layout_id
+                )
+                metadata = self._build_pull_metadata(
+                    pull_metas, include_layout=include_layout, exchange_id=exchange
+                )
+                packet = self._encode_xfer_metadata(metadata)
+                lease = _PullLease(sock, reused, addr, generation, include_layout)
+                sock.setsockopt(
+                    zmq.RCVTIMEO,
+                    (envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT + 60) * 1000,
+                )
+                with _lost_peer_monitor(sock) as monitor:
+                    try:
+                        # Private DEALER, one frame. Only this Again proves that
+                        # no descriptor was queued. Never retry a receive error.
+                        await sock.send(packet, flags=zmq.DONTWAIT)
+                    except zmq.Again:
+                        if peer is None or attempt:
+                            raise
+                        idle.invalidate(key, generation)
                         continue
-                if writable & zmq.POLLOUT:
-                    if peer is not None:
-                        current = (
-                            self._remote_agents.get(engine, {}).get(tp, {}).get(pp)
-                        )
-                        if current is not None and current != addr:
-                            addr = current
-                            continue
-                    sock.setsockopt(zmq.SNDTIMEO, 2000)
-                    lease = _PullLease(sock, reused, addr)
-                    yield lease
-                    if (
-                        lease.recycle
-                        and peer is not None
-                        and self._remote_agents.get(engine, {}).get(tp, {}).get(pp)
-                        == addr
-                    ):
-                        idle.put(key, sock)
-                        sock = None
-                    return
-                break
+                    except Exception:
+                        idle.invalidate(key, generation)
+                        raise
+                    yield lease, monitor
+                if (
+                    lease.recycle
+                    and idle.generations.get(key) is generation
+                    and self._pull_peer_address(peer) == addr
+                ):
+                    idle.put(key, sock)
+                    sock = None
+                return
+            except (zmq.ZMQError, OSError):
+                idle.invalidate(key, generation)
+                raise
             finally:
                 if sock is not None:
                     sock.close(linger=0)
-        self._forget_pull_endpoint(addr)
         raise ConnectionError(
             f"Mooncake peer unavailable before sending KV descriptors: {addr}"
         )
-
-    def _forget_pull_endpoint(self, addr: str) -> None:
-        self._acked_layout_peers.discard(addr)
-        for engine_id, agents in list(self._remote_agents.items()):
-            if any(addr in pp_addrs.values() for pp_addrs in agents.values()):
-                del self._remote_agents[engine_id]
 
     async def receive_kv_from_single_worker(
         self,
@@ -3150,76 +3215,64 @@ class MooncakeConnectorWorker:
         # Each peer settles its own requests, sharing the per-request counters.
         pull_metas = pull_metas.copy()
         req_ids = set(pull_metas)
-        include_layout = (
-            not self._kv_layout_id or worker_addr not in self._acked_layout_peers
-        )
+        force_layout = False
         while True:
             exchange = next(self._idle_pull_sockets.exchange_ids)
-            metadata = self._build_pull_metadata(
-                pull_metas, include_layout=include_layout, exchange_id=exchange
-            )
             try:
-                async with self._pull_socket(worker_addr, peer, pull_metas) as lease:
+                async with self._pull_socket(
+                    worker_addr, peer, pull_metas, exchange, force_layout
+                ) as (lease, monitor):
                     sock = lease.socket
                     worker_addr = lease.addr
                     expected_id = exchange if lease.reused else None
-                    sock.setsockopt(
-                        zmq.RCVTIMEO,
-                        (envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT + 60) * 1000,
-                    )
-                    with _lost_peer_monitor(sock) as monitor:
-                        await sock.send(self._encode_xfer_metadata(metadata))
-                        while True:
-                            payload = await _recv_unless_lost(sock, monitor)
-                            if payload is None:
-                                self._forget_pull_endpoint(worker_addr)
-                                raise ConnectionError(
-                                    f"lost connection to prefill worker {worker_addr}"
-                                )
-                            response = self._xfer_resp_decoder.decode(payload)
-                            status = response.status
-                            if status == MooncakeXferResponseStatus.LAYOUT_MISS:
-                                if response.exchange_id not in (0, exchange) or (
-                                    lease.reused and response.exchange_id != exchange
-                                ):
-                                    raise ValueError(
-                                        "Stale Mooncake layout miss response"
-                                    )
-                                self._acked_layout_peers.discard(worker_addr)
-                                if not include_layout and len(pull_metas) == len(
-                                    req_ids
-                                ):
-                                    include_layout = True
-                                    break
-                            if status in (
-                                MooncakeXferResponseStatus.ERROR,
-                                MooncakeXferResponseStatus.LAYOUT_MISS,
+                    while True:
+                        payload = await _recv_unless_lost(sock, monitor)
+                        if payload is None:
+                            raise ConnectionError(
+                                f"lost connection to prefill worker {worker_addr}"
+                            )
+                        response = self._xfer_resp_decoder.decode(payload)
+                        status = response.status
+                        if status == MooncakeXferResponseStatus.LAYOUT_MISS:
+                            if response.exchange_id not in (0, exchange) or (
+                                lease.reused and response.exchange_id != exchange
                             ):
-                                raise RuntimeError(response.err_msg or "transfer error")
-                            if expected_id is None:
-                                # Legacy peers omit the exchange ID on fresh sockets.
-                                expected_id = exchange if response.exchange_id else 0
-                            # Upstream peers may omit requests whose leases expired.
-                            # Report omissions as failures while retaining successes.
-                            if status == MooncakeXferResponseStatus.FINISH:
-                                reported = set(response.ok_reqs or ()) | set(
-                                    response.err_reqs or ()
-                                )
-                                omitted = set(pull_metas) - reported
-                                response = msgspec.structs.replace(
-                                    response,
-                                    err_reqs=[*(response.err_reqs or ()), *omitted],
-                                )
-                            response.remaining(set(pull_metas), expected_id)
-                            if (
-                                self._kv_layout_id
-                                and response.layout_id == self._kv_layout_id
+                                raise ValueError("Stale Mooncake layout miss response")
+                            lease.generation.acked_layout_id = 0
+                            if not lease.include_layout and len(pull_metas) == len(
+                                req_ids
                             ):
-                                self._acked_layout_peers.add(worker_addr)
-                            self.process_pulling_result(response, pull_metas)
-                            if status == MooncakeXferResponseStatus.FINISH:
-                                lease.recycle = expected_id == exchange
-                                return
+                                force_layout = True
+                                break
+                        if status in (
+                            MooncakeXferResponseStatus.ERROR,
+                            MooncakeXferResponseStatus.LAYOUT_MISS,
+                        ):
+                            raise RuntimeError(response.err_msg or "transfer error")
+                        if expected_id is None:
+                            # Legacy peers omit the exchange ID on fresh sockets.
+                            expected_id = exchange if response.exchange_id else 0
+                        # Upstream peers may omit requests whose leases expired.
+                        # Report omissions as failures while retaining successes.
+                        if status == MooncakeXferResponseStatus.FINISH:
+                            reported = set(response.ok_reqs or ()) | set(
+                                response.err_reqs or ()
+                            )
+                            omitted = set(pull_metas) - reported
+                            response = msgspec.structs.replace(
+                                response,
+                                err_reqs=[*(response.err_reqs or ()), *omitted],
+                            )
+                        response.remaining(set(pull_metas), expected_id)
+                        if (
+                            self._kv_layout_id
+                            and response.layout_id == self._kv_layout_id
+                        ):
+                            lease.generation.acked_layout_id = response.layout_id
+                        self.process_pulling_result(response, pull_metas)
+                        if status == MooncakeXferResponseStatus.FINISH:
+                            lease.recycle = expected_id == exchange
+                            return
             except zmq.ContextTerminated:
                 logger.debug(
                     "ZMQ context terminated, exiting Mooncake receiver thread."
@@ -3415,12 +3468,17 @@ class MooncakeConnectorWorker:
     async def _refresh_directory(self, remote_bootstrap_addr: str):
         pending = self._pending_bootstrap_queries
         task = pending.get(remote_bootstrap_addr)
-        if task is None:
+        if task is None or task.done():
             task = asyncio.create_task(
                 self._connect_to_prefiller_bootstrap(remote_bootstrap_addr)
             )
             pending[remote_bootstrap_addr] = task
-            task.add_done_callback(lambda _: pending.pop(remote_bootstrap_addr))
+
+            def clear(done):
+                if pending.get(remote_bootstrap_addr) is done:
+                    del pending[remote_bootstrap_addr]
+
+            task.add_done_callback(clear)
         return await asyncio.shield(task)
 
     async def _query_bootstrap(self, remote_bootstrap_addr: str):

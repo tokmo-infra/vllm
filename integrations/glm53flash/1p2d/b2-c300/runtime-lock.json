@@ -26,7 +26,7 @@
       "flashinfer/experimental/b12x/attention/_shared/mla/io_mg.py": "4764f7f1cd4bc9de02add6685a63e4fca8f74b85c1b606f22528e25865d28243",
       "flashinfer/experimental/b12x/attention/_shared/mla/kernel.py": "3fc4cbd5dd26b4907d261650dc34eab1054472fd904930a9479f6ca1d4617636",
       "flashinfer/experimental/b12x/attention/_shared/mla/prefill_mg.py": "f365f9422d4df706ddcb4f539072e923b39d134b76c7a67eb91563cab8c4391a",
-      "vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py": "41dc0000bae50d00b7308b55c199b87478a815043382a73e6aaf5e044cc8b488",
+      "vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py": "1f4598a94bb96671098c32d0b78195764cb60160f069348926ab5d847065caba",
       "vllm/model_executor/layers/mla.py": "13d531fd80b7544c9265700d1b31e51df7a12f2c70ece91e63c8a0626da28fcb",
       "vllm/utils/numa_wrapper.sh": "0f256fa1a277bf0b12765b7bf09d9ec69ae8bd200db5ee129bf4dc33d9327b3f",
       "vllm/v1/worker/gpu/cudagraph_utils.py": "55f7c655abd2ca105c18f2984d1e246f7bbb9e28427e94f857d64fdfcbcdfc65",
