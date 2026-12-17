@@ -1471,6 +1471,24 @@ class MambaManager(SingleTypeKVCacheManager):
             # source directly.
             self._producer_partial_tail_reqs: dict[str, tuple[KVCacheBlock, int]] = {}
 
+            # The producer's table no longer points at the cached state after CoW.
+            # Remember its exact key without pinning the block or extending its life.
+            self._copied_tails: dict[
+                str, tuple[KVCacheBlock, BlockHashWithGroupId]
+            ] = {}
+
+    def copied_tail_tokens(self, request_id: str) -> int:
+        """Coverage of this producer's own still-cached checkpoint."""
+        if self.mamba_cache_mode != "align":
+            return 0
+        entry = self._copied_tails.get(request_id)
+        if entry is None:
+            return 0
+        block, key = entry
+        if block.block_hash != key:
+            return 0  # Evicted or recycled before prefill completed.
+        return block.block_hash_num_tokens or 0
+
     @classmethod
     def find_longest_cache_hit(
         cls,
@@ -1903,6 +1921,11 @@ class MambaManager(SingleTypeKVCacheManager):
                         if producer_tail is not None:
                             marker_block, boundary_tokens = producer_tail
                             assert marker_block is source_block
+                            if cow_block.block_hash is not None:
+                                self._copied_tails[request_id] = (
+                                    cow_block,
+                                    cow_block.block_hash,
+                                )
                             # This CoW preserved a producer's own boundary
                             # state in cow_block; hand it to the connector for
                             # partial-tail offload once the copy has run.
@@ -1961,6 +1984,7 @@ class MambaManager(SingleTypeKVCacheManager):
             self._num_retired_blocks.pop(request_id, None)
             self._checkpoints.pop(request_id, None)
             self._producer_partial_tail_reqs.pop(request_id, None)
+            self._copied_tails.pop(request_id, None)
             # An offer is only guaranteed to hold committed bytes until the end
             # of the pass that made it. This request's blocks are going back to
             # the pool now, so drop its not-yet-offered hand-offs rather than

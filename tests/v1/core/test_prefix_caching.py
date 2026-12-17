@@ -6903,3 +6903,36 @@ def test_estimate_cached_tokens_tracks_hashed_prefix_of_each_group():
     full_attention_blocks = manager.get_blocks(request.request_id).blocks[0]
     manager.block_pool.evict_blocks({full_attention_blocks[3].block_id})
     assert manager.estimate_cached_tokens(request) == 3 * block_size
+
+
+@pytest.mark.parametrize("prompt_len", [532, 1072, 1552, 2092, 5512])
+def test_cache_creation_counts_reusable_mamba_tail_after_cow(prompt_len):
+    # A second prefill step keeps writing to the request's table block.
+    # The first step's immutable checkpoint must still count on the first write.
+    unit = 512
+    config = _make_hybrid_kv_cache_config(1536, 200, ["full", "mamba"])
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=8192,
+        enable_caching=True,
+        use_eagle=False,
+        num_hash_lookahead_tokens=1,
+        hash_block_size=unit,
+    )
+    tokens = list(range(prompt_len))
+    first = make_request("first", tokens, unit, sha256, num_hash_lookahead_tokens=1)
+    boundary = (prompt_len - 1) // unit * unit
+    assert manager.allocate_slots(first, boundary) is not None
+    first.num_computed_tokens = boundary
+    manager.new_step_starts()
+    assert manager.allocate_slots(first, prompt_len - boundary) is not None
+    first.num_computed_tokens = prompt_len
+    manager.cache_blocks(first, prompt_len)
+    created = manager.estimate_cached_tokens(first)
+    manager.new_step_starts()
+    manager.free(first)
+    second = make_request("second", tokens, unit, sha256, num_hash_lookahead_tokens=1)
+    _, hit, _ = manager.get_computed_blocks(second)
+    assert hit == boundary
+    assert created == hit
+    assert manager.estimate_cached_tokens(first) == 0

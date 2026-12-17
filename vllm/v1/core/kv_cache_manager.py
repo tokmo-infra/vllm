@@ -791,8 +791,9 @@ class KVCacheManager:
     def estimate_cached_tokens(self, request: Request) -> int:
         """Estimate the number of tokens cached by the request."""
         cached_tokens: int | None = None
-        for group, blocks in zip(
+        for group, manager, blocks in zip(
             self.kv_cache_config.kv_cache_groups,
+            self.coordinator.single_type_managers,
             self.get_blocks(request.request_id).blocks,
         ):
             if not group.kv_cache_spec.prefix_cacheable:
@@ -810,6 +811,13 @@ class KVCacheManager:
                 if block.block_hash_num_tokens:
                     group_cached_tokens = block.block_hash_num_tokens
                     break
+
+            # A partial Mamba checkpoint can move off the running request's
+            # table. Only the producer's own hash contributes to its coverage.
+            if isinstance(manager, MambaManager):
+                group_cached_tokens = max(
+                    group_cached_tokens, manager.copied_tail_tokens(request.request_id)
+                )
 
             cached_tokens = (
                 group_cached_tokens
