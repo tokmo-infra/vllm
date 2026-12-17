@@ -69,6 +69,22 @@ _SUPPORTED_CAPABILITIES = frozenset().union(*_FORMAT_CAPABILITIES.values())
 _SM107_ROUTE_CHECK_ENV = "FLASHINFER_SM107_MEGA_CHECK_ROUTES"
 
 
+def _sm120_nosync_options(ep_size: int) -> dict[str, Any]:
+    """Opt in only on EP8 hosts with adjacent PCIe peer pairs in rank order."""
+    mode = os.environ.get("FLASHINFER_SM120_NOSYNC_PAIR32", "0")
+    if mode == "0":
+        return {"transport": "nic"}
+    if mode != "1" or ep_size != 8:
+        raise ValueError("FLASHINFER_SM120_NOSYNC_PAIR32 expects 0 or 1 (EP8 only)")
+    # FlashInfer's row-major table uses 0 for self, 1 for P2P and 2 for GIN.
+    routes = tuple(
+        0 if src == dst else 1 if src // 2 == dst // 2 else 2
+        for src in range(ep_size)
+        for dst in range(ep_size)
+    )
+    return {"transport": routes, "tokens_per_item": 32}
+
+
 def _sm120_cake_chunk_size(max_num_tokens: int) -> int:
     size = int(os.environ.get("FLASHINFER_SM120_CAKE_CHUNK", "1024"))
     if size <= 0:
@@ -506,6 +522,7 @@ class FlashInferMoeEp:
                 Sm120_Mxfp4_Mxfp8_Bf16_Nosync_MegaMoeConfig,
             )
 
+            nosync_options = _sm120_nosync_options(ep_group.world_size)
             megakernel = Sm120_Mxfp4_Mxfp8_Bf16_Nosync_MegaMoeConfig(
                 intermediate_size=moe.intermediate_size,
                 top_k=moe.experts_per_token,
@@ -514,7 +531,7 @@ class FlashInferMoeEp:
                     if moe.swiglu_limit is not None
                     else float("inf")
                 ),
-                transport="nic",
+                **nosync_options,
             )
         elif sm120_cake:
             from flashinfer.moe_ep import (
@@ -655,8 +672,11 @@ class FlashInferMoeEp:
         logger.info_once("FlashInfer MoE-EP megakernel: %s", type(megakernel).__name__)
         if sm120_nosync:
             logger.info_once(
-                "SM120 nosync only: transport=nic, EP=%d, H=%d, I=%d, E=%d, "
+                "SM120 nosync only: transport=%s, tokens_per_item=%s, "
+                "EP=%d, H=%d, I=%d, E=%d, "
                 "top_k=%d, chunk_tokens=%d, fallback=disabled",
+                "nic" if nosync_options["transport"] == "nic" else "pairs",
+                nosync_options.get("tokens_per_item", "auto"),
                 ep_group.world_size,
                 moe.hidden_dim,
                 moe.intermediate_size,
