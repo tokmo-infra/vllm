@@ -227,6 +227,13 @@ class AdmittedDraftCounts:
 _BatchBudget = tuple[dict[str, int], dict[str, int], int]
 
 
+def verification_logit_limit(chunk_rows: int, budget: int) -> int:
+    """Limit draft admission without dropping mandatory bonus rows."""
+    if budget < 0:
+        raise ValueError("VLLM_AV_MAX_LOGITS must be nonnegative")
+    return min(chunk_rows, budget) if budget else chunk_rows
+
+
 def dp_graph_draft_budget(
     batch_budget: _BatchBudget,
     graph_tokens: int,
@@ -259,7 +266,16 @@ class AdaptiveVerificationManager:
         # Rejection sampling verifies logits in one contiguous chunk; the
         # chunked path indexes by scheduled (untrimmed) offsets and cannot
         # address the compacted layout, so the budget must fit one chunk.
-        self._max_total_logits = max_total_logits
+        # Apply the same bound before dispatch and when reusing DP padding.
+        self._max_total_logits = verification_logit_limit(
+            max_total_logits, envs.VLLM_AV_MAX_LOGITS
+        )
+        if self._max_total_logits < max_total_logits:
+            logger.info_once(
+                "Adaptive verification: per-rank logits budget=%d (chunk=%d)",
+                self._max_total_logits,
+                max_total_logits,
+            )
         self.query_start_loc = query_start_loc
         self.cost_tables: tuple[np.ndarray, np.ndarray] | None = None
         # Largest cudagraph-captured token count; above it nothing pads.

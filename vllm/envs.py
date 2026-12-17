@@ -63,6 +63,7 @@ if TYPE_CHECKING:
     VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB: int = 2048
     VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN: int = 8192
     VLLM_AV_FILL_DP_GRAPH: bool = False
+    VLLM_AV_MAX_LOGITS: int = 0
     VLLM_XPU_PP_MICROBATCH: bool = True
     VLLM_DISTRIBUTED_USE_SPLIT_GROUP: bool = False
     VLLM_XLA_USE_SPMD: bool = False
@@ -1140,6 +1141,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Admit additional proposed drafts within a DP-synchronized decode graph.
     "VLLM_AV_FILL_DP_GRAPH": lambda: os.getenv("VLLM_AV_FILL_DP_GRAPH", "0") == "1",
+    # Per-rank bonus + draft logits budget. Zero keeps the sampler chunk limit.
+    "VLLM_AV_MAX_LOGITS": lambda: int(os.getenv("VLLM_AV_MAX_LOGITS", "0")),
     # If set, the OpenAI API server will stay alive even after the underlying
     # AsyncLLMEngine errors and stops serving requests
     "VLLM_KEEP_ALIVE_ON_ENGINE_DEATH": lambda: bool(

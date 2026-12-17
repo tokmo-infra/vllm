@@ -549,3 +549,21 @@ def test_dp_graph_draft_budget_chunked_context():
     proposed = {"a": 5, "b": 0}
     base = {"a": 1, "b": 4}
     assert adaptive_module.dp_graph_draft_budget((proposed, base, 0), 8, 8, 1) == 3
+
+
+@pytest.mark.parametrize("budget,limit", [(0, 256), (320, 256), (160, 160), (32, 32)])
+def test_verification_logit_limit(budget: int, limit: int):
+    cap = adaptive_module.verification_logit_limit(256, budget)
+    assert cap == limit
+    proposed = {str(i): 5 for i in range(48)}
+    base = dict.fromkeys(proposed, 1)
+    # An oversized DP graph must not undo the cap. Mandatory rows can
+    # exhaust the budget, in which case no additional drafts are admitted.
+    assert adaptive_module.dp_graph_draft_budget(
+        (proposed, base, 0), 320, cap, 1
+    ) == max(limit - 48, 0)
+
+
+def test_negative_verification_logit_limit():
+    with pytest.raises(ValueError, match="VLLM_AV_MAX_LOGITS"):
+        adaptive_module.verification_logit_limit(256, -1)
