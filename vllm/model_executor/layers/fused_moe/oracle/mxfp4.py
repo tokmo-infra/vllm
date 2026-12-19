@@ -142,6 +142,7 @@ class Mxfp4MoeBackend(Enum):
     HUMMING = "HUMMING"
     # FlashInfer MoE-EP megakernels: routing outside, dispatch/GEMMs/combine fused.
     FLASHINFER_MOE_EP_CUTEDSL = "FLASHINFER_MOE_EP_CUTEDSL"
+    FLASHINFER_MOE_EP_CAKE = "FLASHINFER_MOE_EP_CAKE"
     FLASHINFER_MOE_EP_NOSYNC = "FLASHINFER_MOE_EP_NOSYNC"
     FLASHINFER_MOE_EP_DEEP_GEMM = "FLASHINFER_MOE_EP_DEEP_GEMM"
 
@@ -181,6 +182,7 @@ B12X_BACKENDS = (
 # FlashInfer MoE-EP adapter; vLLM does not convert their weight layout.
 FLASHINFER_MOE_EP_MXFP4_BACKENDS = (
     Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL,
+    Mxfp4MoeBackend.FLASHINFER_MOE_EP_CAKE,
     Mxfp4MoeBackend.FLASHINFER_MOE_EP_NOSYNC,
     Mxfp4MoeBackend.FLASHINFER_MOE_EP_DEEP_GEMM,
 )
@@ -377,6 +379,7 @@ def map_mxfp4_backend(runner_backend: MoEBackend) -> list[Mxfp4MoeBackend]:
         ],
         "flashinfer_cutlass_afp8": [Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8],
         "flashinfer_moe_ep_cutedsl": [Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL],
+        "flashinfer_moe_ep_cake": [Mxfp4MoeBackend.FLASHINFER_MOE_EP_CAKE],
         "flashinfer_moe_ep_nosync": [Mxfp4MoeBackend.FLASHINFER_MOE_EP_NOSYNC],
         "flashinfer_moe_ep_mega_deep_gemm": [
             Mxfp4MoeBackend.FLASHINFER_MOE_EP_DEEP_GEMM

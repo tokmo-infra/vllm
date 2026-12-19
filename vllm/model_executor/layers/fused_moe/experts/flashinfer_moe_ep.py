@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, cast
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
-from vllm.config.kernel import FLASHINFER_MOE_EP_NOSYNC
+from vllm.config.kernel import FLASHINFER_MOE_EP_CAKE, FLASHINFER_MOE_EP_NOSYNC
 from vllm.distributed import get_ep_group
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
@@ -198,7 +198,8 @@ class FlashInferMoeEpExperts(mk.FusedMoEExpertsModular):
         sm90_format = sm90_weight_format(self.quant_config)
         if (
             sm90_format is not None
-            or self.moe_config.moe_backend == FLASHINFER_MOE_EP_NOSYNC
+            or self.moe_config.moe_backend
+            in (FLASHINFER_MOE_EP_CAKE, FLASHINFER_MOE_EP_NOSYNC)
         ) and layer.apply_router_weight_on_input:
             # The SM90 kernels weight the activation before fc2, which is not
             # equivalent to weighting the expert input.
@@ -212,7 +213,10 @@ class FlashInferMoeEpExperts(mk.FusedMoEExpertsModular):
             else cast(FlashInferMoeEpWeightFormat, self.quant_config.weight_quant_dtype)
         )
         epilogue = epilogue_from_quant_config(self.quant_config)
-        if self.moe_config.moe_backend in (FLASHINFER_MOE_EP_NOSYNC,):
+        if self.moe_config.moe_backend in (
+            FLASHINFER_MOE_EP_CAKE,
+            FLASHINFER_MOE_EP_NOSYNC,
+        ):
             if getattr(layer, "_experts_sm120_loaded", False):
                 raise NotImplementedError(
                     "reloading weights is not supported with SM120 MegaMoE"

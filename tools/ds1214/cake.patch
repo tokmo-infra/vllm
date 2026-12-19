@@ -1,0 +1,41 @@
+--- a/flashinfer/moe_ep/backends/mega/kernel/sm120/mxfp4_mxfp8_bf16_cake/cake_staging.py
++++ b/flashinfer/moe_ep/backends/mega/kernel/sm120/mxfp4_mxfp8_bf16_cake/cake_staging.py
+@@ -29,4 +29,6 @@
+ from __future__ import annotations
+
++import os
++
+ import torch
+
+@@ -46,4 +48,13 @@
+ K_BLOCK = 32
+ FP8_MAX = 448.0
++
++# The fused Triton quantizer when it imports, else the eager torch reference quantizer below
++# (bit-identical codes and scales, ~10 elementwise / reduction launches per call)
++try:
++    from .cake_mxfp8_quant import mxfp8_fused_supported, mxfp8_quantize_fused
++
++    _FUSED_QUANT = os.getenv("DS1214_FUSED_STAGE") == "1"
++except ImportError:  # host-only unit tests load this file outside the package
++    _FUSED_QUANT = False
+
+
+@@ -160,4 +171,17 @@
+
+     rows = int(hidden_states.shape[0])
++    if quantize_input and _FUSED_QUANT:
++        if mxfp8_fused_supported(hidden_states):
++            # one launch: quantize straight into the workspace rows + copy the routing rows
++            mxfp8_quantize_fused(
++                hidden_states,
++                codes=x_fp8,
++                sf=x_sf,
++                topk_ids=topk_ids,
++                topk_weights=topk_weights,
++                topk_ids_out=topk_idx_out,
++                topk_weights_out=topk_weights_out,
++            )
++            return rows
+     if quantize_input:
+         codes, exponents = quantize_activations_k32(hidden_states)

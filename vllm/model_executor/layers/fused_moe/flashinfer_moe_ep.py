@@ -15,6 +15,7 @@ import torch
 from vllm.config import get_current_vllm_config
 from vllm.config.kernel import (
     FLASHINFER_MOE_EP_BACKENDS,
+    FLASHINFER_MOE_EP_CAKE,
     FLASHINFER_MOE_EP_CUTEDSL,
     FLASHINFER_MOE_EP_DEEP_GEMM,
     FLASHINFER_MOE_EP_NOSYNC,
@@ -42,7 +43,7 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-FlashInferMoeEpKernel = Literal["cutedsl", "deep_gemm", "nosync"]
+FlashInferMoeEpKernel = Literal["cutedsl", "deep_gemm", "cake", "nosync"]
 FlashInferMoeEpWeightFormat = Literal["nvfp4", "mxfp4", "fp8_block"]
 Sm90WeightFormat = Literal["fp8_block", "mxfp4"]
 _WEIGHT_FORMATS: dict[QuantKey | None, FlashInferMoeEpWeightFormat] = {
@@ -58,6 +59,7 @@ _SM90_CAPABILITY = (9, 0)
 _BLACKWELL_CAPABILITIES = frozenset({(10, 0), (10, 3)})
 _SM107_CAPABILITY = (10, 7)
 _SM120_CAPABILITY = (12, 0)
+_SM120_CAKE_MAX_TOKENS_PER_CHUNK = 1024
 _SM120_NOSYNC_MAX_TOKENS_PER_CHUNK = 224
 _FORMAT_CAPABILITIES: dict[FlashInferMoeEpWeightFormat, frozenset[tuple[int, int]]] = {
     "nvfp4": _BLACKWELL_CAPABILITIES | {_SM107_CAPABILITY},
@@ -142,6 +144,10 @@ _BACKEND_SPECS = {
         kernel="nosync",
         weight_formats=frozenset({"mxfp4"}),
     ),
+    FLASHINFER_MOE_EP_CAKE: FlashInferMoeEpBackendSpec(
+        kernel="cake",
+        weight_formats=frozenset({"mxfp4"}),
+    ),
     FLASHINFER_MOE_EP_CUTEDSL: FlashInferMoeEpBackendSpec(
         kernel="cutedsl",
         weight_formats=frozenset({"nvfp4", "mxfp4", "fp8_block"}),
@@ -191,7 +197,7 @@ def flashinfer_moe_ep_unsupported_reasons(
         unsupported.append("FlashInfer DeepGEMM kernel on Hopper")
     elif spec.kernel == "deep_gemm" and capability not in _BLACKWELL_CAPABILITIES:
         unsupported.append(f"{weight_format.upper()} weights on this GPU")
-    if spec.kernel == "nosync":
+    if spec.kernel in ("cake", "nosync"):
         if capability != _SM120_CAPABILITY:
             unsupported.append(f"{spec.kernel} MegaMoE outside SM120")
         if moe.moe_parallel_config.tp_size != 1:
@@ -201,7 +207,7 @@ def flashinfer_moe_ep_unsupported_reasons(
         ):
             unsupported.append("non-integer or negative SwiGLU clamp")
     elif capability == _SM120_CAPABILITY:
-        unsupported.append("SM120 requires flashinfer_moe_ep_nosync")
+        unsupported.append("SM120 requires flashinfer_moe_ep_cake or _nosync")
     if weight_key == kNvfp4Static and activation_key is None:
         unsupported.append("A16 activations with NVFP4 weights")
     if weight_key == kFp8Static128BlockSym and activation_key != kFp8Dynamic128Sym:
@@ -213,7 +219,7 @@ def flashinfer_moe_ep_unsupported_reasons(
     if moe.swiglu_alpha is not None or moe.swiglu_beta is not None:
         unsupported.append("custom SwiGLU alpha or beta")
     if (
-        spec.kernel in ("deep_gemm", "nosync")
+        spec.kernel in ("deep_gemm", "cake", "nosync")
         and moe.routing_method is not RoutingMethodType.DeepseekV4
     ):
         unsupported.append(f"routing method {moe.routing_method.name}")
@@ -224,10 +230,10 @@ def flashinfer_moe_ep_unsupported_reasons(
     if vllm_config.parallel_config.enable_dbo:
         unsupported.append("dual batch overlap")
     # FlashInfer keeps a per-expert scale of the Hopper MXFP4 weights outside
-    # the layer parameters. Neither layout
+    # the layer parameters. Cake packs scales across experts. Neither layout
     # can be permuted by the current EPLB implementation.
     if vllm_config.parallel_config.enable_eplb and (
-        spec.kernel in ("deep_gemm", "nosync")
+        spec.kernel in ("deep_gemm", "cake", "nosync")
         or (weight_format == "mxfp4" and capability == _SM90_CAPABILITY)
     ):
         unsupported.append("EPLB")
@@ -306,7 +312,7 @@ def mxfp4_moe_ep_weights(
 ) -> FlashInferMoeEpWeights:
     spec = flashinfer_moe_ep_backend_spec(moe_backend)
     if (
-        spec.kernel in ("deep_gemm", "nosync")
+        spec.kernel in ("deep_gemm", "cake", "nosync")
         or is_sm107_device()
         or _current_capability() == _SM90_CAPABILITY
     ):
@@ -453,7 +459,9 @@ class FlashInferMoeEp:
             device=torch.accelerator.current_device_index(),
         )
         self._chunk_size = moe.max_num_tokens
-        if spec.kernel == "nosync":
+        if spec.kernel == "cake":
+            self._chunk_size = min(moe.max_num_tokens, _SM120_CAKE_MAX_TOKENS_PER_CHUNK)
+        elif spec.kernel == "nosync":
             if (
                 os.getenv("DS1214_ROLE") != "decode"
                 or ep_group.world_size != 16
@@ -490,6 +498,7 @@ class FlashInferMoeEp:
             token_hidden_size=moe.hidden_dim,
         )
         capability = _current_capability()
+        sm120_cake = spec.kernel == "cake"
         sm120_nosync = spec.kernel == "nosync"
         sm107 = capability == _SM107_CAPABILITY
         sm90_format: Sm90WeightFormat | None = (
@@ -520,6 +529,17 @@ class FlashInferMoeEp:
                     else float("inf")
                 ),
                 transport="nic",
+            )
+        elif sm120_cake:
+            from flashinfer.moe_ep import (
+                Sm120_Mxfp4_Mxfp8_Bf16_Cake_MegaMoeConfig,
+            )
+
+            megakernel = Sm120_Mxfp4_Mxfp8_Bf16_Cake_MegaMoeConfig(
+                intermediate_size=moe.intermediate_size,
+                top_k=moe.experts_per_token,
+                swiglu_limit=int(moe.swiglu_limit or 0),
+                transport_table=os.getenv("DS1214_CAKE_TRANSPORT", "all_gin"),
             )
         elif sm90_format == "fp8_block":
             megakernel = api.Sm90PullFp8MegaMoeConfig(
@@ -595,7 +615,7 @@ class FlashInferMoeEp:
             # scales into the kernel layout instead of requantizing.
             weight_pack_cls = (
                 api.PrequantizedMoEWeights
-                if sm90_format == "mxfp4" or sm120_nosync
+                if sm90_format == "mxfp4" or sm120_cake or sm120_nosync
                 else api.MoEWeightPack
             )
             weight_pack = weight_pack_cls(
@@ -650,6 +670,7 @@ class FlashInferMoeEp:
             moe.routing_method is RoutingMethodType.DeepseekV4 and not sm107
         )
         self._sm90_format = sm90_format
+        self._sm120_cake = sm120_cake
         self._sm120_nosync = sm120_nosync
         logger.info_once("FlashInfer MoE-EP megakernel: %s", type(megakernel).__name__)
         if sm120_nosync:
@@ -677,7 +698,7 @@ class FlashInferMoeEp:
         # The SM90 MXFP4 kernel takes int64 expert ids.
         return (
             torch.int64
-            if self._sm90_format == "mxfp4" or self._sm120_nosync
+            if self._sm90_format == "mxfp4" or self._sm120_cake or self._sm120_nosync
             else torch.int32
         )
 
@@ -714,7 +735,7 @@ class FlashInferMoeEp:
                 f"FlashInfer MoE-EP got {hidden_states.shape[0]} tokens, but "
                 f"the workspace supports at most {self._max_num_tokens}"
             )
-        if self._sm120_nosync:
+        if self._sm120_cake or self._sm120_nosync:
             return self._forward_sm120(hidden_states, topk_ids, topk_weights)
         tensors = self._tensors(
             hidden_states, topk_ids.to(self.topk_indices_dtype), topk_weights
@@ -841,6 +862,16 @@ class FlashInferMoeEp:
                 weights.w13_scale,
                 weights.w2,
                 weights.w2_scale,
+            )
+        if self._sm120_cake:
+            weights = layer._transformed
+            # Cake packs scales across experts and appends a sentinel segment.
+            # Keep the complete storage alive; EPLB and reload are rejected.
+            return (
+                weights.w1_fp4,
+                weights.w1_sfb.view(torch.uint8),
+                weights.w2_fp4,
+                weights.w2_sfb.view(torch.uint8),
             )
         get_weights = getattr(layer, "get_transformed_weights", None)
         # FlashInfer 0.7.3–0.7.5 predate the public accessor.
