@@ -35,11 +35,11 @@
   "--enable-ep-weight-filter",
   "--disable-eplb",
   "--gpu-memory-utilization",
-  "0.95",
+  "0.985",
   "--max-num-seqs",
-  "32",
+  "24",
   "--max-num-batched-tokens",
-  "3584",
+  "2048",
   "--kv-cache-dtype",
   "fp8",
   "--attention-config",
@@ -112,12 +112,23 @@
       8,
       16,
       32,
-      48,
       64,
-      96,
-      128
+      128,
+      256,
+      512
     ],
-    "max_prefill_cudagraph_capture_tokens": 128,
+    "max_prefill_cudagraph_capture_tokens": 512,
     "decode_cudagraph_capture_request_sizes": []
-  }
+  },
+  "--enable-chunked-prefill",
+  "--block-size",
+  "64",
+  "--long-prefill-token-threshold",
+  "2048",
+  "--no-async-scheduling",
+  "--disable-nccl-for-dp-synchronization",
+  "--prefill-schedule-interval",
+  "1",
+  "--moe-backend",
+  "flashinfer_moe_ep_cake"
 ]

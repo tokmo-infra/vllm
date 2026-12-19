@@ -51,7 +51,20 @@ def command(role):
     }
     mounts = [env["MODEL_DIR"] + ":/model:ro", env["CACHE_DIR"] + ":/root/.cache"]
     if p:
+        transport = env.get("DS1214_CAKE_TRANSPORT", "all_gin")
+        if transport not in ("all_lsa", "all_gin"):
+            raise ValueError("Use all_lsa on a verified peer group or all_gin")
         settings.update(
+            DS1214_CAKE_TRANSPORT=transport,
+            DS1214_FUSED_STAGE=env.get("DS1214_FUSED_STAGE", "1"),
+            VLLM_USE_BREAKABLE_CUDAGRAPH="1",
+            NCCL_IB_MERGE_NICS="0",
+            NCCL_CROSS_NIC="2",
+            NCCL_GIN_TYPE="2",
+            TORCH_DIST_USE_NCCL2="0",
+            NCCL_IB_TC="106",
+            UCX_IB_TRAFFIC_CLASS="106",
+            GLOO_SOCKET_IFNAME=env["NET_IF"],
             MOONCAKE_CONFIG_PATH="/cfg/store.json",
             MC_IB_TC="106",
             MC_MAX_MR_SIZE="4294967296",

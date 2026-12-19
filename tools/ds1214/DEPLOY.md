@@ -6,13 +6,13 @@
 
 |节点|进程|资源与关键参数|
 |---|---|---|
-|P|预填充、P 侧车、Router、etcd、Mooncake master、4 段 L2|TP1 DP4 EP4；CPU Engram；0.95，32 序列，batch 3584，小图至 128；4×100 GiB L2|
+|P|预填充、P 侧车、Router、etcd、Mooncake master、4 段 L2|TP1 DP4 EP4；CPU Engram；0.985，24 序列，batch 2048，PIECEWISE 至 512，Cake 单块 1024；4×100 GiB L2|
 |D0|解码主节点、D 侧车、4 段 L2|本机 8 卡，rank 0–7；GPU Engram；4×256 GiB L2|
 |D1|解码从节点|本机 8 卡，rank 8–15，headless；不另注册侧车|
 
 两台 D 组成**一个** TP1 DP16 EP16 实例。每卡 64 序列，batch 512，显存比例 0.98，K4 自适应，FULL_DECODE_ONLY 上限 320。主模型单次 224 行，草稿 320 行。实际验证行数看本卡当前批量。静态权重映射只用于 1214，关闭 EPLB 和权重热替换，不加 eager。服务名 `deepseek-v4.1-flash-1214`，最大上下文 1,048,576。配置上限不代表已做百万上下文压测。
 
-本次已构建的候选为 `tokmo/vllm:ds1214-1219-dfb62ed`，本地镜像 ID 是 `sha256:231c52b711cd47db42ddcea4eb6f4cd6bed941c47497c8b0736a9f8e119619f1`。这是构建机本地标签，未发布到公共镜像仓库。已有该镜像可跳过构建。**不再挂载实验的 Python、CUDA、Rust 文件，不读旧策略文件。**
+旧镜像 dfb62ed 不含 Cake。使用本分支重新构建，以下 local 指你的构建输出。本轮分支保留 D 侧 64/320 配置；第 27 轮实验环境为 72/360，另含调度和草稿内核改动，不应只改序列数。
 
 ## 2. 构建或分发统一镜像
 
@@ -34,7 +34,7 @@ docker run --rm --network none "$IMAGE" --help
 本次复用与 `fa55188` 中 runtime 改动一致的 Linux 二进制，SHA-256 为 `6737881bbca853d15b4afdc167efecebd254fcd3ae8508566ab0cab5da0dfa31`。第二个路径必填，防止误用底图旧 Rust 入口。构建脚本从基准提交与 HEAD 之差提取源码，必须有这两个提交。补丁应用失败应检查底图，不能跳过。镜像约 41.2 GB；优先在内网仓库按摘要分发，或在构建机执行：
 
 ```bash
-export IMAGE=tokmo/vllm:ds1214-1219-dfb62ed
+export IMAGE=tokmo/vllm:ds1214-1219-local
 # PEER 是预先确认的内网 SSH 目标，每台缺少镜像的节点执行一次。
 set -o pipefail
 docker save "$IMAGE" | ssh "$PEER" docker load
@@ -79,10 +79,12 @@ MC_TE_FILTERS="$HCA" MC_MAX_MR_SIZE=4294967296 MC_GID_INDEX=3 MC_IB_TC=106 moonc
 # 先在各机设置 P_IP、D0_IP、LOCAL_IP、NET_IF、HCAS、KV_HCA、ROLE。
 export P_IP D0_IP LOCAL_IP NET_IF HCAS KV_HCA ROLE
 export MODEL_DIR=/data/models/DeepSeek-V4.1-Flash-1214
-export IMAGE=tokmo/vllm:ds1214-1219-dfb62ed
+export IMAGE=tokmo/vllm:ds1214-1219-local
 export CACHE_DIR="/data/ds1214/cache-$ROLE"
 mkdir -p "$CACHE_DIR"
 if [ "$ROLE" = p ]; then
+  # 仅在确认四卡全部支持互访后使用 all_lsa；其他拓扑默认 all_gin。
+  export DS1214_CAKE_TRANSPORT=all_lsa DS1214_FUSED_STAGE=1
   export P_GPUS=3,4,5,6 STORE_FILE="$CACHE_DIR/store.json"
   cat > "$STORE_FILE" <<EOF
 {"metadata_server":"P2PHANDSHAKE","mode":"standalone-store",
@@ -102,13 +104,7 @@ P 若更换网卡，配置中 `device_name` 也要调整。P 可独立启动。D
 
 ## 5. 侧车和 Router
 
-独立 Dynamo 底图 ID `sha256:e2ae59c6b868adf4ccbc982f2c662c7935bebb240a15b70015c0914a91e02632`，源码基线 `2cb58c7`。本仓库不含 Dynamo 二进制，需从原部署归档取出对应 wheel。**三份 wheel 同名，实际 SHA-256 不同**，按角色各放一个文件，不能按文件名覆盖：
-
-|角色|原目录名|SHA-256|
-|---|---|---|
-|Router|P 节点 wheel20|`8d36fa20b3ca605cb98bb5c2d21cbe05962187079e797dcad2e41d79c6a67b40`|
-|P 侧车|P 节点 wheel|`07cb0fae80b1775bcf2610f49c634b10bacceb0ec3d45c20c233b33a1c0d9c6a`|
-|D 侧车|D0 节点 wheel|`7c86e45ecbf1e5b6f10a0ce9c8792962f15c6a2a9777c7154404fed4c96ad102`|
+独立 Dynamo 底图 ID `sha256:e2ae59c6b868adf4ccbc982f2c662c7935bebb240a15b70015c0914a91e02632`，使用 tokmo-dynamo 1f78163 的通用配置。Router、P 和 D 侧车使用同一份 wheel（实测 SHA-256：`0e1020403f3b0d16b1e35cd29bbfb6d2e681a8faad877008202193a79410a2a4`）。勿混用原实验包。
 
 先启动 P 和 D0 的侧车，再启动 P 的 Router。下例在每个角色对应主机分别运行一次，`PART` 取 `prefill`、`decode`、`router`。设置 `WHEEL_DIR` 为对应的绝对目录，`RETURN_IP` 为 **P 机上 D0 能路由到的独立回包地址**，不是另一台机器的地址。`LOCAL_IP` 仍为本机 RPC 内网地址。三个进程使用相同 `NS`。
 
@@ -126,8 +122,9 @@ case "$PART" in
   router)
     reply=$RETURN_IP
     port=32617
-    extra=(-e DYN_LAB_PREFILL_KV=1 -e DYN_LAB_NIXL_PUSH=0
-           -e DYN_SEGMENT_DIR=/dev/shm -e DYN_SEGMENT_CARDS=12
+    extra=(-e DYN_PREFILL_ROUTER_MODE=kv
+           -e DYN_TOKENIZER_SHARED_DIR=/dev/shm/segments
+           -e DYN_TOKENIZER_SHARED_BYTES=25769803776 -e DYN_TOKENIZER_LOCAL_BYTES=1610612736
            -e DYN_RESPONSE_STREAM_ESTABLISH_TIMEOUT_SECS=60)
     argv=(-m dynamo.frontend --http-host 127.0.0.1 --http-port 31617
           --router-mode round-robin) ;;
@@ -138,11 +135,11 @@ case "$PART" in
           --dyn-tool-call-parser deepseek_v41 --answer-stop-sequence '</think>')
     if [ "$PART" = prefill ]; then
       fd=1048576:1048576
-      extra=(-e DYN_LAB_NIXL_PUSH=1)
+      extra=(-e DYN_VLLM_NIXL_PUSH=1)
       argv+=(--component prefill)
     else
       threads=8
-      extra=(-e DYN_LAB_NIXL_PUSH=0 -e DYN_LAB_RR_DP=1)
+      extra=(-e DYN_VLLM_DP_ROUND_ROBIN=1)
     fi ;;
   *) exit 2 ;;
 esac
@@ -160,7 +157,7 @@ docker run -d --name "ds1214-$PART" --network host --memory 32g --shm-size 25g \
   'UV_COMPILE_BYTECODE=0 uv pip install --system --no-deps --break-system-packages --no-index --reinstall /wheel/*.whl; exec python3 "$@"' entry "${argv[@]}"
 ```
 
-Router 本机端口 31617，监控 32617；侧车监控 32618。P 侧车负责 transfer_id，D 侧车负责轮转。Router 的路由温度 0 **不改模型采样温度**。分词缓存按 12 卡预算：共享 24 GiB、私有 1.5 GiB，按需使用，不能跨独立 tmpfs 共享。不要把 `DYN_SEGMENT_CARDS` 直接改成 20 而不检查共享内存。
+Router 本机端口 31617，监控 32617；侧车监控 32618。P 侧车负责 transfer_id，D 侧车负责轮转。Router 的路由温度 0 **不改模型采样温度**。分词缓存按 12 卡预算：共享 24 GiB、私有 1.5 GiB，按需使用，不能跨独立 tmpfs 共享。增加共享容量时同步核对容器 shm 上限。
 
 ## 6. 接流前检查与回退
 
@@ -177,4 +174,4 @@ curl -fsS -N http://127.0.0.1:31617/v1/chat/completions \
 3. 从 C32、128、256、512 逐步到 769、960、997、1024。高并发每条 2048、温度 0.1、seed 42，至少两个题序。C1024 同一时刻需 16 卡各 64 条，否则检查 FD、注册及调度。观察 TTFT、TPOT、分块 P99 和 TCP 重传，不以瞬时峰值验收。
 4. 仅回包异常：排空 Router，重建 Router 时让 `RETURN_IP` 回到 P 的 RPC 地址；不重启模型。模型异常：先停新请求，确认在途和队列均为零，再依次停侧车、两台 D 和 P。成组恢复旧镜像、原启动参数及其原挂载；不得只切一台 D。布局变化时一起恢复握手标识和缓存前缀，不清空共享 L2。若 0.98 OOM，双 D 同步减至 0.97 后重验容量。
 
-**验证范围**：统一镜像构建和 Rust CLI 通过；在同一底图的空闲 GPU 上加载从该镜像提取的变更，验证 KV 格式守卫、40 层副本表、156 组 GPU 排序、5 档投影（10/64/112/160/176 行，相对 L2 误差小于 1%）及通信、主模型三档、草稿共 5 个 JIT 模块。三份启动命令的模型参数与现役配置逐项一致。尚未用此封装重启双机、重新验收吞吐；原实验服务仍在使用原挂载。
+**第 27 轮验证范围**：整理版 `tokmo/vllm:ds1214-1219-485a413` 在 88 离线构建，未发布镜像仓库，验证 Cake/nosync 注册。在相同底图的独立 SM120 卡上比对从该镜像抽取的融合实现，六种尺寸的四类输出逐位相同。完整 TTFT 和跨卡命中来自实验镜像，未用整理版重启集群重测。可设 `DS1214_FUSED_STAGE=0` 重建 P 关闭融合。启动后先预热 P/D 链路，再以独立前缀走 16K 长输入预热。完整回退需同时还原镜像和启动配置。
