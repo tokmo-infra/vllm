@@ -638,6 +638,26 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         self._flashinfer_fp8_bmm1_scale = self.scale * fp8_q_scale * fp8_kv_scale
         self._flashinfer_fp8_bmm2_scale = fp8_kv_scale
 
+    def _dispatch21(self, **kw):
+        from ..attention import _KV21
+
+        if not _KV21:
+            return flashinfer_trtllm_batch_decode_sparse_mla_dsv4(**kw)
+        from flashinfer.mla._core import trtllm_batch_decode_sparse_mla_dsv4
+
+        cache = kw["compressed_kv_cache"]
+        if kw["swa_kv_cache"].shape[-1] != 528 or (
+            cache is not None and cache.shape[-1] != (288 if self._footer21 else 528)
+        ):
+            raise RuntimeError("KV21 malformed physical cache")
+        if self._footer21 and cache is None:
+            raise RuntimeError("KV21 missing compressed cache")
+        fmt = "fp8_dsv41_fp4_ca" if self._footer21 else "fp8_dsv41"
+        backend = "cake" if self._footer21 and kw["query"].shape[0] <= 160 else "sparse"
+        return trtllm_batch_decode_sparse_mla_dsv4(
+            **kw, backend=backend, kv_cache_format=fmt
+        )
+
     def _reserve_empty_forward_workspace(self) -> None:
         self._get_workspace(
             torch.device("cuda", torch.accelerator.current_device_index())
@@ -797,7 +817,23 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             raise RuntimeError(
                 "Compressed sparse MLA decode requires compressed sparse indices."
             )
-        flashinfer_trtllm_batch_decode_sparse_mla_dsv4(
+        if self.swa_bytes_per_token == 584:
+            from vllm.models.deepseek_v41.nvidia import hook68
+
+            if hook68.call(
+                q,
+                swa_cache,
+                swa_indices,
+                extra_cache,
+                extra_sparse_indices,
+                output,
+                self.attn_sink,
+                swa_lens,
+                extra_sparse_lengths,
+                self.scale,
+            ):
+                return
+        self._dispatch21(
             query=q,
             swa_kv_cache=swa_cache,
             workspace_buffer=self._get_workspace(q.device),
@@ -912,7 +948,7 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                 raise RuntimeError(
                     "Compressed sparse MLA prefill requires compressed sparse indices."
                 )
-            flashinfer_trtllm_batch_decode_sparse_mla_dsv4(
+            self._dispatch21(
                 query=q_chunk,
                 swa_kv_cache=swa_kv_paged,
                 workspace_buffer=self._get_workspace(q.device),

@@ -328,6 +328,21 @@ def _insert_context_kv(
     # differ). block_size stays the layer's, so the op's size(1) check still
     # cross-checks the two rather than restating the tensor.
     cache = attn.swa_cache_layer.kv_cache
+    from ..attention import _KV21
+
+    if _KV21:
+        from ..common.ops.fused_compress_quant_cache import rope_quant_insert
+
+        assert cache.shape[-1] == 528
+        rope_quant_insert(
+            kv.contiguous(),
+            positions,
+            attn.rotary_emb.cos_sin_cache,
+            cache,
+            slot_mapping,
+            1,
+        )
+        return
     torch.ops._C.fused_deepseek_v4_kv_rope_insert(
         kv,
         cache,
@@ -458,6 +473,13 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
 
     def combine_hidden_states(self, aux_hidden_states: torch.Tensor) -> torch.Tensor:
         return self.model.combine_hidden_states(aux_hidden_states)
+
+    def context_kv_modules(self) -> list[nn.Module]:
+        core = self.model
+        keep = [core.main_proj, core.main_norm, core.context_wkv_proj]
+        for layer in core.layers:
+            keep.extend([layer.attn.kv_norm, layer.attn.rotary_emb])
+        return keep
 
     def get_draft_kv_cache_layer_names(self) -> list[str]:
         # DSV4 MLA path: each draft layer's sliding-window cache is a separate

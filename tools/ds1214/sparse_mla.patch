@@ -1,0 +1,49 @@
+--- a/flashinfer/mla/_sparse_mla_sm120/_prepared.py
++++ b/flashinfer/mla/_sparse_mla_sm120/_prepared.py
+@@ -2,6 +2,7 @@
+
+ from dataclasses import dataclass, replace
+ import functools
++import os
+ import math
+ from typing import Optional, Tuple
+
+@@ -120,6 +121,15 @@
+             )
+         )
+     )
++    # KV21: the split-KV path for short DSv4.1 shapes raises the CUDA
++    # context stack to 14608 B/thread. Select the non-split kernel at plan
++    # time; never change limits or trigger new decisions at graph replay.
++    if (eligible and impl == "auto" and preference == 0 and not decode_only
++            and use_decode_policy and m.model == policy._MODEL_TYPE_DSV4_1
++            and m.heads == 64 and m.tokens <= 48
++            and (m.topk, m.extra_topk) in ((128, 0), (128, 512), (192, 0))
++            and os.getenv("DS1214_NO_SPLIT") == "1"):
++        impl = "decode"
+     if impl != "auto" and not eligible:
+         raise ValueError(
+             "impl requires DSv4.1 FP8 KV, FP8 compute, contiguous indices and H=8/16/32/64"
+--- a/flashinfer/mla/_sparse_mla_sm120/cake_dsv41_mixed.py
++++ b/flashinfer/mla/_sparse_mla_sm120/cake_dsv41_mixed.py
+@@ -693,6 +693,20 @@
+     g = kernel_geometry()
+     d = kernel_dispatch()
+     facts = _device_facts(device)
++    # 6000D (156 SM) DS1214 K4. Only choose renders with matching numerical
++    # order; retain the stock planner outside the measured page/shape family.
++    if (variant is None and num_splits is None and dual and ragged
++            and num_heads == 64 and facts.num_sms == 156 and not facts.unified_memory
++            and topk == 128 and extra_topk == 512 and page_size == 32
++            and extra_page_size in (32,64) and max_splits >= 3 and _direct_cvt_toolchain()):
++        pin = {64: ('sa+ip+pw+el+e2m1_nomul+mo2',1),
++               80: ('sa+ip+pw+ew+ra+el+e2m1_nomul+mo2',1),
++               96: ('sa+ip+pw+ew+ra+e2m1_nomul',3),
++               112: ('sa+ip+pw+ew+ra+e2m1_nomul',2),
++               128: ('sa+ip+pw+ew+ra+el+e2m1_nomul',3),
++               160: ('sa+ip+pw+ew+ra+el+e2m1_nomul',1)}.get(num_tokens)
++        if pin and pin[0] in d.variants:
++            variant, num_splits = pin
+     pow2_pages = _is_pow2(page_size) and (not dual or _is_pow2(extra_page_size))
+     label = (
+         str(variant)

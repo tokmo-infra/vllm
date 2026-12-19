@@ -520,6 +520,11 @@ def rope_quant_insert(
         assert kernel is not None, (
             f"unsupported paged KV record width {kv_cache.shape[-1]}"
         )
+        import os
+
+        footer21 = os.getenv("DS1214_KV_LAYOUT") in ("fp4", "fp8") and kv_cache.shape[
+            -1
+        ] in (288, 528)
         kernel[(num_tokens,)](
             latent,
             positions,
@@ -531,6 +536,7 @@ def rope_quant_insert(
             CACHE_BLOCK=kv_cache.shape[1],
             COMPRESS_RATIO=compress_ratio,
             SANITIZE_CACHE_NANS=_ON_GFX950,
+            **({"FOOTER21": footer21} if kv_cache.shape[-1] in (288, 528) else {}),
             num_warps=4,
             **launch_kwargs,
         )
@@ -651,6 +657,7 @@ def _rope_quant_insert_mxfp8_kernel(
     CACHE_BLOCK: tl.constexpr,
     COMPRESS_RATIO: tl.constexpr,
     SANITIZE_CACHE_NANS: tl.constexpr,
+    FOOTER21: tl.constexpr = False,
 ):
     """V4.1 record: RoPE first, then MXFP8-quantize all 512 dims.
 
@@ -678,8 +685,9 @@ def _rope_quant_insert_mxfp8_kernel(
         rotated = tl.where(rotated == rotated, rotated, 0.0)
 
     page = cache + (slot // CACHE_BLOCK).to(tl.int64) * CACHE_STRIDE
-    values = page + (slot % CACHE_BLOCK) * 528
-    scales = values + 512
+    idx = slot % CACHE_BLOCK
+    values = page + idx * (512 if FOOTER21 else 528)
+    scales = page + CACHE_BLOCK * 512 + 16 * idx if FOOTER21 else values + 512
 
     quant = tl.reshape(rotated, (16, 32))
     amax = tl.maximum(tl.max(tl.abs(quant), 1), 1e-4)
@@ -705,6 +713,7 @@ def _rope_quant_insert_nvfp4_kernel(
     CACHE_BLOCK: tl.constexpr,
     COMPRESS_RATIO: tl.constexpr,
     SANITIZE_CACHE_NANS: tl.constexpr,
+    FOOTER21: tl.constexpr = False,
 ):
     """V4.1 NVFP4 record: RoPE, then e2m1 with one e4m3 scale per 16 dims.
 
@@ -741,9 +750,11 @@ def _rope_quant_insert_nvfp4_kernel(
     lo, hi = tl.split(tl.reshape(tl.reshape(scaled, (512,)), (256, 2)))
 
     page = cache + (slot // CACHE_BLOCK).to(tl.int64) * CACHE_STRIDE
-    values = page + (slot % CACHE_BLOCK) * 288
+    idx = slot % CACHE_BLOCK
+    values = page + idx * (256 if FOOTER21 else 288)
+    scales = page + CACHE_BLOCK * 256 + 32 * idx if FOOTER21 else values + 256
     tl.store(values + tl.arange(0, 256), _fp32x2_to_fp4x2(lo, hi))
-    tl.store(values + 256 + tl.arange(0, 32), scale.to(tl.uint8, bitcast=True))
+    tl.store(scales + tl.arange(0, 32), scale.to(tl.uint8, bitcast=True))
 
 
 @triton.jit

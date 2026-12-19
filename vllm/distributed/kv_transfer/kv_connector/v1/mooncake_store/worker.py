@@ -1853,6 +1853,11 @@ class MooncakeStoreWorker:
             kv_cache_config, vllm_config, self.block_size, self.hash_block_size
         )
         self._kv_cache_groups = self.coord.kv_cache_groups
+        from vllm.distributed.kv_transfer.kv_connector.v1 import kv21_guard
+
+        cache_prefix = kv21_guard.store_prefix(self, cache_prefix)
+        if os.getenv("DS1214_KV_LAYOUT"):
+            logger.info("KV21 Mooncake cache_prefix=%s", cache_prefix)
         self._group_tp_replication_factors = (
             self._compute_group_tp_replication_factors()
         )

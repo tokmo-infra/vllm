@@ -3,6 +3,7 @@
 """DeepseekV4 MLA Attention Layer"""
 
 import math
+import os
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from functools import cached_property
@@ -200,7 +201,18 @@ def _indexer_k_cache_head_dim(index_head_dim: int, use_fp4_kv: bool) -> int:
 # V4 record: 448 fp8 NoPE + 64 bf16 RoPE plus 7 UE8M0 scales of 64 dims and a
 # pad byte (584 B, 576 B pages). The Ampere kernels decode the V4.1 records
 # too (nvidia/specialized_decode/ampere).
+
+
+_KV21 = os.environ.get("DS1214_KV_LAYOUT", "")
+if _KV21 not in ("", "fp8", "fp4"):
+    raise RuntimeError("unknown DS1214_KV_LAYOUT")
+
+
 def _use_v41_mxfp8_kv_record() -> bool:
+    if _KV21:
+        if not current_platform.is_device_capability_family(120):
+            raise RuntimeError("KV21 needs SM120")
+        return True
     if current_platform.is_device_capability_family(100):
         return True
     if not current_platform.is_cuda():
@@ -613,11 +625,22 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             self.packed_kv_cache_dtype,
         )
         self.kv_mxfp8 = _use_v41_mxfp8_kv_record()
+        self._footer21 = _KV21 == "fp4" and self.compress_ratio > 0
+        if _KV21 and (
+            self.use_pcp
+            or self.kv_cache_dtype != "fp8_ds_mla"
+            or type(self).__name__ != "DeepseekV4FlashInferSM120Attention"
+        ):
+            raise RuntimeError(
+                f"Invalid KV21 backend: {type(self).__name__}, {self.kv_cache_dtype}"
+            )
         self.swa_bytes_per_token = 528 if self.kv_mxfp8 else 584
         # nvfp4_ds_mla keeps the MXFP8 sliding-window record and stores the
         # compressed cache as NVFP4 (256 B of e2m1 pairs + 32 e4m3 scales).
         self.compressed_bytes_per_token = (
-            288 if self.kv_cache_dtype == "nvfp4_ds_mla" else self.swa_bytes_per_token
+            288
+            if self.kv_cache_dtype == "nvfp4_ds_mla" or self._footer21
+            else self.swa_bytes_per_token
         )
         # One alignment for every page in the block: the block stride is their
         # sum. V4 needs its 576 B TMA stride; V4.1's is on the SWA block
@@ -828,18 +851,30 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 assert swa_metadata.cache_positions is not None
                 slot_mapping = swa_metadata.cache_slot_mapping
                 cache_positions = swa_metadata.cache_positions
-            torch.ops._C.fused_deepseek_v4_kv_rope_insert(
-                cache_kv,
-                cache,
-                slot_mapping,
-                cache_positions,
-                self.rotary_emb.cos_sin_cache,
-                self.swa_cache_layer.block_size,
-                self._flashinfer_fp8_kv_scale
-                if cache.dtype == torch.float8_e4m3fn
-                else None,
-                self.kv_mxfp8,
-            )
+            if _KV21:
+                from .common.ops.fused_compress_quant_cache import rope_quant_insert
+
+                rope_quant_insert(
+                    cache_kv.contiguous(),
+                    cache_positions,
+                    self.rotary_emb.cos_sin_cache,
+                    cache,
+                    slot_mapping,
+                    1,
+                )
+            else:
+                torch.ops._C.fused_deepseek_v4_kv_rope_insert(
+                    cache_kv,
+                    cache,
+                    slot_mapping,
+                    cache_positions,
+                    self.rotary_emb.cos_sin_cache,
+                    self.swa_cache_layer.block_size,
+                    self._flashinfer_fp8_kv_scale
+                    if cache.dtype == torch.float8_e4m3fn
+                    else None,
+                    self.kv_mxfp8,
+                )
         if self.compressor is not None:
             latent = self.compressor(kv_score, positions)
             if self.use_pcp and latent is not None:
@@ -1200,6 +1235,14 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             # The fused op now only prepares the rank-local queries.
             slot_mapping = slot_mapping[:0]
 
+        if _KV21:
+            # As in PCP, keep query RoPE but publish SWA separately.
+            from .common.ops.fused_compress_quant_cache import rope_quant_insert
+
+            rope_quant_insert(
+                kv.contiguous(), positions, cos_sin_cache, swa_kv_cache, slot_mapping, 1
+            )
+            slot_mapping = slot_mapping[:0]
         # kv is unchanged; attention reads kv solely via swa_kv_cache.
         if cache_dtype == torch.uint8:
             # fp8_ds_mla UE8M0 paged path. Horizontally fused:

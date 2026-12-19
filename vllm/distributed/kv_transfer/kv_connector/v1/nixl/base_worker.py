@@ -1665,6 +1665,11 @@ class NixlBaseConnectorWorker:
         self.num_regions = len(base_addrs)
         self.region_mem_types = region_mem_types
         self._set_region_layers(region_layers)
+        from vllm.distributed.kv_transfer.kv_connector.v1 import kv21_guard
+
+        self.compat_hash = kv21_guard.handshake(
+            self, xfer_buffers, self.compat_hash, logger
+        )
         self._mixed_mem_types = len(set(region_mem_types)) > 1
         self._skip_dram_xfer = self._leaves_dram_xfer_to_host_leader()
         if self._mixed_mem_types:

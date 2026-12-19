@@ -31,6 +31,7 @@ the writer drops any leftover `_push_finished_blocks` and stops
 self-polling.
 """
 
+import os
 import queue
 import threading
 import time
@@ -149,6 +150,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         # active in-flight state; otherwise it blocks until signalled.
         self._push_writer_wake = threading.Event()
 
+        self._progress_during_prefill = os.getenv("DS1214_ROLE") == "prefill"
         self._push_writer_stop = threading.Event()
         self._push_writer_thread: threading.Thread | None = None
 
@@ -312,6 +314,25 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                             self._pending_completion_notifs.put(notif)
             except Exception:
                 logger.exception("nixl-push-writer error; continuing")
+
+            # During long EP prefill steps, progress transfers on the writer.
+            # The main poller still owns completion, counters and release.
+            if self._sending_transfers and self._progress_during_prefill:
+                pending = False
+                try:
+                    with self._sending_transfers_lock:
+                        for handles in self._sending_transfers.values():
+                            for handle in handles:
+                                if self.nixl_wrapper.check_xfer_state(handle) == "PROC":
+                                    pending = True
+                except Exception:
+                    logger.exception(
+                        "Disabling early NIXL polling; retaining main poller"
+                    )
+                    self._progress_during_prefill = False
+                if pending:
+                    self._push_writer_stop.wait(timeout=0.00025)
+                    continue
 
             # Self-poll only while there is no other wake source: P-side
             # finished blocks waiting for a D PUSH_REG match. All other
