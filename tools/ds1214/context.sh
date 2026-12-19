@@ -13,6 +13,4 @@ git diff --name-only --diff-filter=AM 62ff14d72015883b4718576dce9025cb34f6223a H
     mkdir -p "$out/$(dirname "$path")"
     git show "HEAD:$path" > "$out/$path"
 done
-if [[ -n ${2:-} ]]; then
-    cp "$2" "$out/vllm/vllm-rs"
-fi
+cp "${2:?provide the Linux vllm-rs binary}" "$out/vllm/vllm-rs"
