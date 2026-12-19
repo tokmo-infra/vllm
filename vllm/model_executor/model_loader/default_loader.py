@@ -486,7 +486,23 @@ class DefaultModelLoader(BaseModelLoader):
         ):
             return
 
-        num_experts = model_config.get_num_experts()
+        # A bundled speculative model can share the target HF config but
+        # instantiate a different EP layout. Use the instantiated experts.
+        from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+
+        counts = {
+            layer.moe_config.num_logical_experts
+            for layer in model.modules()
+            if isinstance(layer, RoutedExperts)
+        }
+        if len(counts) > 1:
+            logger.warning_once("Mixed expert counts: skipping EP weight filtering")
+            self.local_expert_ids = None
+            self.ep_filter_enabled = False
+            return
+        num_experts = next(iter(counts), getattr(model, "num_logical_experts", None))
+        if not isinstance(num_experts, int) or num_experts <= 0:
+            num_experts = model_config.get_num_experts()
         if num_experts <= 0:
             return
 
@@ -575,7 +591,18 @@ class DefaultModelLoader(BaseModelLoader):
         self._init_ep_weight_filter(model, model_config)
         self._init_mm_encoder_only_weight_filter(model, model_config)
 
-        loaded_weights = model.load_weights(self.get_all_weights(model_config, model))
+        role = os.getenv("DS1214_ROLE")
+        if role in ("prefill", "decode") and type(model).__name__ in (
+            "DeepseekV41ForCausalLM",
+            "DSparkDeepseekV4ForCausalLM",
+        ):
+            from vllm.models.deepseek_v41.checkpoint import load_split_weights
+
+            loaded_weights = load_split_weights(self, model, model_config, role)
+        else:
+            loaded_weights = model.load_weights(
+                self.get_all_weights(model_config, model)
+            )
 
         self.counter_after_loading_weights = time.perf_counter()
         logger.info_once(
