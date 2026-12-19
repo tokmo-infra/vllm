@@ -1,0 +1,123 @@
+[
+  "serve",
+  "/model",
+  "--served-model-name",
+  "deepseek-v4.1-flash-1214",
+  "--host",
+  "127.0.0.1",
+  "--port",
+  "27417",
+  "--grpc-port",
+  "27517",
+  "--tokenizer-mode",
+  "deepseek_v41",
+  "--reasoning-parser",
+  "deepseek_v41",
+  "--tool-call-parser",
+  "none",
+  "--max-model-len",
+  "1048576",
+  "--data-parallel-size",
+  "4",
+  "--data-parallel-size-local",
+  "4",
+  "--data-parallel-address",
+  "{leader}",
+  "--data-parallel-rpc-port",
+  "27617",
+  "--",
+  "--enable-prefix-caching",
+  "--tensor-parallel-size",
+  "1",
+  "--data-parallel-backend",
+  "mp",
+  "--enable-expert-parallel",
+  "--enable-ep-weight-filter",
+  "--disable-eplb",
+  "--gpu-memory-utilization",
+  "0.95",
+  "--max-num-seqs",
+  "32",
+  "--max-num-batched-tokens",
+  "3584",
+  "--kv-cache-dtype",
+  "fp8",
+  "--attention-config",
+  {
+    "backend": "FLASHINFER_MLA_SPARSE_DSV41"
+  },
+  "--engram-config",
+  {
+    "cpu_offload": true,
+    "embedding_across_dp": true,
+    "use_thp": false,
+    "dp_shared_memory": false
+  },
+  "--speculative-config",
+  {
+    "method": "dspark",
+    "prefill_context_kv_only": true,
+    "num_speculative_tokens": 4,
+    "enable_adaptive_verification": false,
+    "draft_sample_method": "probabilistic",
+    "rejection_sample_method": "block"
+  },
+  "--kv-transfer-config",
+  {
+    "kv_connector": "MultiConnector",
+    "kv_role": "kv_both",
+    "kv_load_failure_policy": "recompute",
+    "kv_connector_extra_config": {
+      "connectors": [
+        {
+          "kv_connector": "NixlConnector",
+          "kv_role": "kv_both",
+          "kv_load_failure_policy": "fail",
+          "kv_buffer_device": "cuda",
+          "kv_connector_extra_config": {
+            "transfer_mode": "push",
+            "backends": [
+              "UCX"
+            ],
+            "enforce_handshake_compat": true,
+            "kv_lease_duration": 120,
+            "ds_kv21_abi": "ds1214lab17-kv21-v1-fp4"
+          }
+        },
+        {
+          "kv_connector": "MooncakeStoreConnector",
+          "kv_role": "kv_both",
+          "kv_connector_extra_config": {
+            "cache_prefix": "ds1214lab17-kv21-v1-fp4",
+            "lookup_async": true,
+            "lookup_timeout_s": 15.0
+          }
+        }
+      ]
+    }
+  },
+  "--kv-events-config",
+  {
+    "enable_kv_cache_events": true,
+    "publisher": "zmq",
+    "endpoint": "tcp://*:0",
+    "replay_endpoint": "tcp://{leader}:26817",
+    "topic": "kv-events"
+  },
+  "--compilation-config",
+  {
+    "cudagraph_mode": "PIECEWISE",
+    "prefill_cudagraph_capture_token_sizes": [
+      1,
+      8,
+      16,
+      32,
+      48,
+      64,
+      96,
+      128
+    ],
+    "max_prefill_cudagraph_capture_tokens": 128,
+    "decode_cudagraph_capture_request_sizes": []
+  }
+]
