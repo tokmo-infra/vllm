@@ -1,0 +1,321 @@
+--- a/megamoe_sm120_mxfp4.cu
++++ b/megamoe_sm120_mxfp4.cu
+@@ -169,7 +169,7 @@
+     TVM_FFI_ICHECK(a.gin.nctx >= 1);
+     // A buffer of at most 256 tokens per rank posts on and polls only the first 2 contexts
+     // (halving per-poll signal loads); every rank has the same capacity, so both ends agree.
+-    if (capacity <= 256 && a.gin.nctx > 2) a.gin.nctx = 2;
++    if (a.gin.nctx > 2) a.gin.nctx = 2;
+     TVM_FFI_ICHECK(!((a.gin.mask >> rank_idx) & 1u)) << "a rank cannot reach itself over GIN";
+     a.gin.off_route = offsets[kOffRoute];
+     a.gin.off_inbox = offsets[kOffInbox];
+@@ -218,9 +218,8 @@
+   // GIN row chunks gated per FC1 item when this rank's own routes reach the chunk threshold (its
+   // sources' likely do too); the 8- and 24-token builds keep the poller's wait for every chunk
+   a.chunk_rows = topk == 6 ? 192 : 512; const bool gate = a.gin.mask && s::chunked(a.T * a.TOPK, 1, a.chunk_rows);
+-  TVM_FFI_ICHECK(world==16 && capacity<=224 && experts==512 && hidden==5120 && inter==2304 && topk==6);
++  TVM_FFI_ICHECK(world==16 && capacity<=320 && experts==128 && topk==3 && hidden==5120 && (experts==384 || experts==128 || experts==416 || experts==448 || experts==512));
+   if(width<=16)sm120_launch<16>(a,dev,stream);
+-  else if(width==24)sm120_launch<24>(a,dev,stream);
+   else sm120_launch_gated<32>(a,dev,stream,gate);
+
+ }
+--- a/sm120_mxfp4_mega_moe.cuh
++++ b/sm120_mxfp4_mega_moe.cuh
+@@ -90,7 +90,7 @@
+ // row-major weights: each warp also prefetches its 16 rows this many bytes ahead of its loads, so
+ // DRAM sees longer runs per row than 16 interleaved 64-byte reads (RTX 6000D, cold L2: 128 B ahead
+ // was best of 0 / 128 / 256 / 512 / 1024 B; without it the shared layout was 25-30% slower)
+-constexpr int kPfAhead = 256;
++constexpr int kPfAhead = 128;
+ constexpr size_t kPf0Bytes = size_t(64)
+                              << 20;  // t=0 L2 prefetch budget over the locally known experts
+ constexpr int kUnroll = 4;           // K64 steps in flight per warp
+@@ -105,7 +105,7 @@
+ constexpr int kMaxEl = 2048 / kMaxWorld;  // local experts per rank: 256, or 64 in the 32-rank build
+ constexpr int kMaxTopk = 8;               // routes per token (pool metadata packs token * 8 + k)
+ #ifndef FLASHINFER_MEGAMOE_SM120_MAX_TOKENS
+-#define FLASHINFER_MEGAMOE_SM120_MAX_TOKENS 224
++#define FLASHINFER_MEGAMOE_SM120_MAX_TOKENS 320
+ #endif
+ constexpr int kMaxTokens = FLASHINFER_MEGAMOE_SM120_MAX_TOKENS;  // tokens per rank (capacity)
+ constexpr int kRtRoutes = 128 * kMaxTopk;  // routes every CTA keeps in shared memory (the first)
+@@ -320,7 +320,7 @@
+ // signal settles the earlier puts of the same thread); CTAs and peers spread over the contexts'
+ // queue pairs, so the puts one CTA posts to several peers at once go out in parallel
+ __device__ __forceinline__ int gin_ctx(const Args& a, int peer) {
+-  return (a.rank+peer)%a.gin.nctx;
++  return (int(blockIdx.x) + peer) % a.gin.nctx;
+ }
+ template <typename Action>
+ __device__ __forceinline__ void gin_put(const Args& a, int peer, size_t dst_off, size_t src_off,
+@@ -373,7 +373,7 @@
+   if (threadIdx.x >= 32) return true;  // warp 0 polls, a lane per rank (W <= 32)
+   const int w = threadIdx.x;
+   bool ok = true;
+-  if (w < 16) {
++  if (w < a.W) {
+ #if MEGAMOE_SM120_GIN_DEVICE
+     if (is_gin(a, w))
+       ok = gin_wait(a, sig + w, target(w));
+@@ -557,7 +557,7 @@
+ #pragma unroll
+     for (int r = 0; r < 2; ++r)
+       wp[j][r] =
+-          reinterpret_cast<const uint4*>(W + size_t((nb0+j)*16)*(K/2)) + 32*r + lane;
++          reinterpret_cast<const uint4*>(W + size_t((nb0 + j) * 16 + g + 8 * r) * (K / 2)) + c;
+     sp[j] = WS + size_t(nb0 + j) * kq * 16 + g + (lane & 1) * 8;
+   }
+   const uint4* xp[NH];  // lane c's 16 B of each K64 chunk (lane order)
+@@ -570,7 +570,7 @@
+   if (kc_end < 0) kc_end = kch;
+   // lanes 0..15 prefetch row lane of the block kPfAhead bytes ahead, one 128-byte line (an
+   // iteration's K256) per iteration
+-  const char* pf = reinterpret_cast<const char*>(W) + size_t(nb0 * 16) * (K/2) + (lane & 15)*128;
++  const char* pf = reinterpret_cast<const char*>(W) + size_t(nb0 * 16 + (lane & 15)) * (K / 2);
+   // 8-token items (one MMA per weight fragment) leave the loop waiting on DRAM: the next step's
+   // weights and scales are loaded into a second buffer while this step's MMAs run (both builds:
+   // with the single-poller waits the GIN build is faster with it too, RTX 6000D cold L2,
+@@ -585,7 +585,7 @@
+ #pragma unroll
+         for (int j = 0; j < kNbPerWarp; ++j)
+ #pragma unroll
+-          for (int r = 0; r < 2; ++r) q[j][p][r] = __ldcs(wp[j][r] + (k0 / 2 + p) * 64);
++          for (int r = 0; r < 2; ++r) q[j][p][r] = __ldcs(wp[j][r] + (k0 / 2 + p) * 4);
+ #pragma unroll
+       for (int s = 0; s < (kUnroll + 1) / 2; ++s)
+ #pragma unroll
+@@ -594,7 +594,7 @@
+     if (kc_begin < kc_end) load(kc_begin, wq, sfa);
+     for (int k0 = kc_begin; k0 < kc_end; k0 += kUnroll) {
+       if (kPfAhead > 0 && lane < 16 && k0 * 32 + kPfAhead < K / 2)
+-        asm volatile("prefetch.global.L2 [%0];" ::"l"(pf + (k0 * 32 + kPfAhead)*16));
++        asm volatile("prefetch.global.L2 [%0];" ::"l"(pf + k0 * 32 + kPfAhead));
+       if (k0 + kUnroll < kc_end) load(k0 + kUnroll, wn, sfn);
+       uint32_t wv[kNbPerWarp][kUnroll][2][2];
+ #pragma unroll
+@@ -604,7 +604,7 @@
+ #pragma unroll
+           for (int r = 0; r < 2; ++r) {
+             uint32_t v[4] = {wq[j][p][r].x, wq[j][p][r].y, wq[j][p][r].z, wq[j][p][r].w};
+-
++            quad_transpose(v, c);
+ #pragma unroll
+             for (int b = 0; b < 4; ++b) wv[j][p * 2 + b / 2][b % 2][r] = v[b];
+           }
+@@ -675,7 +675,7 @@
+         }
+       }
+       if (kPfAhead > 0 && lane < 16 && k0 * 32 + kPfAhead < K / 2)
+-        asm volatile("prefetch.global.L2 [%0];" ::"l"(pf + (k0 * 32 + kPfAhead)*16));
++        asm volatile("prefetch.global.L2 [%0];" ::"l"(pf + k0 * 32 + kPfAhead));
+       uint32_t wv[kNbPerWarp][kUnroll][2][2];
+       {
+         uint4 wq[kNbPerWarp][kUnroll / 2][2];
+@@ -684,7 +684,7 @@
+ #pragma unroll
+           for (int j = 0; j < kNbPerWarp; ++j)
+ #pragma unroll
+-            for (int r = 0; r < 2; ++r) wq[j][p][r] = __ldcs(wp[j][r] + (k0 / 2 + p) * 64);
++            for (int r = 0; r < 2; ++r) wq[j][p][r] = __ldcs(wp[j][r] + (k0 / 2 + p) * 4);
+ #pragma unroll
+         for (int p = 0; p < kUnroll / 2; ++p)
+ #pragma unroll
+@@ -692,7 +692,7 @@
+ #pragma unroll
+             for (int r = 0; r < 2; ++r) {
+               uint32_t v[4] = {wq[j][p][r].x, wq[j][p][r].y, wq[j][p][r].z, wq[j][p][r].w};
+-
++              quad_transpose(v, c);
+ #pragma unroll
+               for (int b = 0; b < 4; ++b) wv[j][p * 2 + b / 2][b % 2][r] = v[b];
+             }
+@@ -751,7 +751,7 @@
+   }
+   for (int k0 = kc_begin; k0 < kc_end; k0 += kUnroll) {
+     if (kPfAhead > 0 && lane < 16 && k0 * 32 + kPfAhead < K / 2)
+-      asm volatile("prefetch.global.L2 [%0];" ::"l"(pf + (k0 * 32 + kPfAhead)*16));
++      asm volatile("prefetch.global.L2 [%0];" ::"l"(pf + k0 * 32 + kPfAhead));
+     uint32_t wv[kNbPerWarp][kUnroll][2][2];  // [block][K64 chunk][step][row g / g + 8]
+     {
+       uint4 wq[kNbPerWarp][kUnroll / 2][2];  // [block][K128 chunk][row]: this lane's 32-block
+@@ -760,7 +760,7 @@
+ #pragma unroll
+         for (int j = 0; j < kNbPerWarp; ++j)
+ #pragma unroll
+-          for (int r = 0; r < 2; ++r) wq[j][p][r] = __ldcs(wp[j][r] + (k0 / 2 + p) * 64);
++          for (int r = 0; r < 2; ++r) wq[j][p][r] = __ldcs(wp[j][r] + (k0 / 2 + p) * 4);
+ #pragma unroll
+       for (int p = 0; p < kUnroll / 2; ++p)
+ #pragma unroll
+@@ -768,7 +768,7 @@
+ #pragma unroll
+           for (int r = 0; r < 2; ++r) {
+             uint32_t v[4] = {wq[j][p][r].x, wq[j][p][r].y, wq[j][p][r].z, wq[j][p][r].w};
+-              // v[b]: bytes 4c..4c+3 of 32-block b of this K128
++            quad_transpose(v, c);  // v[b]: bytes 4c..4c+3 of 32-block b of this K128
+ #pragma unroll
+             for (int b = 0; b < 4; ++b) wv[j][p * 2 + b / 2][b % 2][r] = v[b];
+           }
+@@ -852,21 +852,21 @@
+ #pragma unroll
+     for (int r = 0; r < 2; ++r)
+       wp[j][r] =
+-          reinterpret_cast<const uint4*>(W + size_t((nb0+j)*16)*(K/2)) + 32*r + lane;
++          reinterpret_cast<const uint4*>(W + size_t((nb0 + j) * 16 + g + 8 * r) * (K / 2)) + c;
+     sp[j] = WS + size_t(nb0 + j) * (kch / kSfStep) * 16 + g + (lane & 1) * 8;
+   }
+ #pragma unroll
+   for (int j = 0; j < kNbPerWarp; ++j)
+ #pragma unroll
+     for (int h = 0; h < NH; ++h) acc[j][h][0] = acc[j][h][1] = acc[j][h][2] = acc[j][h][3] = 0.f;
+-  const char* pf = reinterpret_cast<const char*>(W) + size_t(nb0 * 16) * (K/2) + (lane & 15)*128;
++  const char* pf = reinterpret_cast<const char*>(W) + size_t(nb0 * 16 + (lane & 15)) * (K / 2);
+   auto load_w = [&](int k0, uint4(&q)[kNbPerWarp][kUnroll / 2][2]) {
+ #pragma unroll
+     for (int p = 0; p < kUnroll / 2; ++p)
+ #pragma unroll
+       for (int j = 0; j < kNbPerWarp; ++j)
+ #pragma unroll
+-        for (int r = 0; r < 2; ++r) q[j][p][r] = __ldcs(wp[j][r] + (k0 / 2 + p) * 64);
++        for (int r = 0; r < 2; ++r) q[j][p][r] = __ldcs(wp[j][r] + (k0 / 2 + p) * 4);
+   };
+   auto load_s = [&](int k0, uint32_t(&sf)[kNbPerWarp][kSfW]) {
+ #pragma unroll
+@@ -884,7 +884,7 @@
+ #pragma unroll
+         for (int r = 0; r < 2; ++r) {
+           uint32_t v[4] = {q[j][p][r].x, q[j][p][r].y, q[j][p][r].z, q[j][p][r].w};
+-
++          quad_transpose(v, c);
+ #pragma unroll
+           for (int b = 0; b < 4; ++b) wv[j][p * 2 + b / 2][b % 2][r] = v[b];
+         }
+@@ -919,7 +919,7 @@
+     load_s(0, sfa);
+     for (int k0 = 0; k0 < kch; k0 += kUnroll) {
+       if (kPfAhead > 0 && lane < 16 && k0 * 32 + kPfAhead < K / 2)
+-        asm volatile("prefetch.global.L2 [%0];" ::"l"(pf + (k0 * 32 + kPfAhead)*16));
++        asm volatile("prefetch.global.L2 [%0];" ::"l"(pf + k0 * 32 + kPfAhead));
+       if (k0 + kUnroll < kch) {
+         load_w(k0 + kUnroll, wn);
+         load_s(k0 + kUnroll, sfn);
+@@ -987,7 +987,7 @@
+         }
+       }
+       if (kPfAhead > 0 && lane < 16 && k0 * 32 + kPfAhead < K / 2)
+-        asm volatile("prefetch.global.L2 [%0];" ::"l"(pf + (k0 * 32 + kPfAhead)*16));
++        asm volatile("prefetch.global.L2 [%0];" ::"l"(pf + k0 * 32 + kPfAhead));
+       uint32_t wv[kNbPerWarp][kUnroll][2][2];
+       {
+         uint4 wq[kNbPerWarp][kUnroll / 2][2];
+@@ -1112,10 +1112,10 @@
+ // from the ids (a call that large is not bound by these latencies, and the copy would cost the
+ // two-CTA builds their occupancy). Every thread of the CTA calls it.
+ __device__ __forceinline__ int route_of(const Args& a, int u) {
+-  const int k = u % 6;
++  const int k = u % a.TOPK;
+   const int64_t* ids = a.topk_ids + (u - k);
+   const int64_t id = ids[k];
+-  bool keep = id >= 0 && id < int64_t(16) * 32;
++  bool keep = id >= 0 && id < int64_t(a.W) * a.EL;
+   for (int j = 0; j < k; ++j) keep &= ids[j] != id;
+   return keep ? int(id) : -1;
+ }
+@@ -1131,13 +1131,13 @@
+ }
+ __device__ __forceinline__ void load_routes(const Args& a, int16_t* rt) {
+   constexpr int kPer = kRtRoutes / (kWarps * 32);
+-  const int n = min(a.T * 6, kRtRoutes);
+-  const int64_t lim = int64_t(16) * 32;
++  const int n = min(a.T * a.TOPK, kRtRoutes);
++  const int64_t lim = int64_t(a.W) * a.EL;
+ #pragma unroll
+   for (int p = 0; p < kPer; ++p) {
+     const int u = int(threadIdx.x) + p * kWarps * 32;
+     if (u < n) {
+-      const int k = u % 6;
++      const int k = u % a.TOPK;
+       const int64_t* ids = a.topk_ids + (u - k);
+       const int64_t id = ids[k];
+       bool keep = id >= 0 && id < lim;
+@@ -1200,7 +1200,7 @@
+       continue;
+     }
+     uint32_t landed = ~0u;  // bit g: chunk g has landed from this lane's source
+-    if (lane < 16 && ((chk >> lane) & 1u)) {
++    if (lane < a.W && ((chk >> lane) & 1u)) {
+       landed = 0;
+       ncclGin gin(gin_comm(a), (lane + a.rank) % a.gin.nctx);
+ #pragma unroll
+@@ -1210,7 +1210,7 @@
+           continue;
+         }
+         int rows = 0;
+-        for (int el = chunk_first(g, 32); el < chunk_first(g + 1, 32); ++el)
++        for (int el = chunk_first(g, a.EL); el < chunk_first(g + 1, a.EL); ++el)
+           rows += m.cnt[lane][el];
+         const unsigned long long v =
+             gin.readSignal(static_cast<ncclGinSignal_t>(kSigChunk + g * kMaxWorld + lane), 64,
+@@ -1238,12 +1238,12 @@
+                                       int nblk1, int nblk2, int rdy, int lane) {
+   bool l1;
+   int tile_g, rb;
+-  item_decode(item, m.tiles_prefix[32], nblk1, nblk2, m.lag, l1, tile_g, rb);
++  item_decode(item, m.tiles_prefix[a.EL], nblk1, nblk2, m.lag, l1, tile_g, rb);
+   if (!l1) return rdy;
+   int el = 0;
+   while (m.tiles_prefix[el + 1] <= tile_g) ++el;
+   int c = 0;
+-  while (c + 1 < kDispChunks && chunk_first(c + 1, 32) <= el) ++c;
++  while (c + 1 < kDispChunks && chunk_first(c + 1, a.EL) <= el) ++c;
+   return c < rdy ? rdy : wait_chunk(a, m, chk, c, lane);
+ }
+ #endif
+@@ -1275,7 +1275,7 @@
+     sm120_mega_moe_kernel(Args a) {
+   constexpr int NH = kTileN / kTile;
+   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+-  const int H = 5120, I = 2304, EL = 32, W = 16, TOPK = 6, TCAP = a.TCAP;
++  const int H = a.H, I = a.I, EL = a.EL, W = a.W, TOPK = a.TOPK, TCAP = a.TCAP;
+   __shared__ Map m;
+   __shared__ int s_item, s_ok, s_epoch;
+   __shared__ int s_ntiles;  // this call's tiles once the map is built (the exit's reset bound)
+@@ -1650,7 +1650,7 @@
+                       // tiles_max avoids starving FC1 behind FC2 on hot experts)
+       m.tiles_prefix[0] = 0;
+       const int nblk1 = 2 * I / kRowsPerItem;
+-      m.lag = min(tiles_sum, (int(gridDim.x) + nblk1 - 1) / nblk1 + 1);
++      m.lag = min(tiles_sum, (int(gridDim.x) + nblk1 - 1) / nblk1 + tiles_max);
+       s_ntiles = tiles_sum;
+     }
+   }
+@@ -1801,8 +1801,8 @@
+       if (!l1) {  // FC2 needs every FC1 item of this expert
+         const unsigned long long tw0 = gtime();
+         if (threadIdx.x == 0) {
+-          const int need=nblk1;
+-          if (!wait_ge(ctr + kCtrTile + tile_g, need, false)) {
++          const int need = ((m.ne[el] + kTileN - 1) / kTileN) * nblk1;
++          if (!wait_ge(ctr + kCtrL1 + el, need, false)) {
+             atomicExch(ctr + kCtrErr, kErrL1Wait);
+             s_ok = 0;
+           }
+@@ -1905,7 +1905,7 @@
+         }
+         __threadfence();
+         __syncthreads();
+-        if (threadIdx.x == 0) atomicAdd(ctr + kCtrTile + tile_g, 1);
++        if (threadIdx.x == 0) atomicAdd(ctr + kCtrL1 + el, 1);
+         st_[13] = gtime();
+       } else {
+         const uint8_t* xr[NH];
+@@ -1983,7 +1983,7 @@
+                            // put per run of a GIN source
+           __shared__ int s_last;
+           if (threadIdx.x == 0) {  // the fence acquires the slices other CTAs wrote (H > 128)
+-            s_last = atomicAdd(ctr + kCtrTile + tile_g, 1) == nblk1+nblk2 - 1;
++            s_last = atomicAdd(ctr + kCtrTile + tile_g, 1) == nblk2 - 1;
+             if (s_last) __threadfence();
+           }
+           __syncthreads();

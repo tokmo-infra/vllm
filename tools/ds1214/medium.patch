@@ -1,0 +1,80 @@
+--- a/megamoe_sm120_mxfp4.cu
++++ b/megamoe_sm120_mxfp4.cu
+@@ -219,9 +219,9 @@
+   // sources' likely do too); the 8- and 24-token builds keep the poller's wait for every chunk
+   a.chunk_rows = topk == 6 ? 192 : 512; const bool gate = a.gin.mask && s::chunked(a.T * a.TOPK, 1, a.chunk_rows);
+   TVM_FFI_ICHECK(world==16 && capacity<=224 && experts==512 && hidden==5120 && inter==2304 && topk==6);
+-  if(width<=16)sm120_launch<16>(a,dev,stream);
+-  else if(width==24)sm120_launch<24>(a,dev,stream);
+-  else sm120_launch_gated<32>(a,dev,stream,gate);
++  if(width==40)sm120_launch<40,true>(a,dev,stream);
++  else if(width==48)sm120_launch<48,true>(a,dev,stream);
++  else sm120_launch<56,true>(a,dev,stream);
+
+ }
+
+--- a/sm120_mxfp4_mega_moe.cuh
++++ b/sm120_mxfp4_mega_moe.cuh
+@@ -506,7 +506,7 @@
+ constexpr int kMaxRing = 4;
+ template <int NH>
+ __host__ __device__ constexpr int ring_stages() {
+-  return NH >= 8 ? (kA4 ? 4 : 3) : NH >= 4 ? 3 : 0;
++  return NH >= 4 ? 2 : 0;
+ }
+ template <int NH>
+ __host__ __device__ constexpr int stage_bufs() {
+@@ -662,7 +662,7 @@
+         cp_async_commit();
+       }
+     };
+-    for (int i = 0; i < (kS > 0 ? kS - 1 : 1) && i < nst; ++i) issue(i);
++    for (int i = 0; i < (kS > 0 ? kS : 1) && i < nst; ++i) issue(i);
+     for (int i = 0; i < nst; ++i) {
+       const int k0 = kc_begin + i * kUnroll;
+       const int buf = kS > 0 ? int((seq + uint32_t(i)) % kS) : i & 1;
+@@ -741,7 +741,7 @@
+       if constexpr (kS > 0) {
+         __syncwarp();
+         if (lane == 0) mbar_arrive(xg->empty + buf);
+-        if (i + kS - 1 < nst) issue(i + kS - 1);
++        if (i + kS < nst) issue(i + kS);
+       } else {
+         __syncthreads();  // every warp is done with this buffer before the next step stages into it
+       }
+@@ -974,7 +974,7 @@
+         cp_async_commit();
+       }
+     };
+-    for (int i = 0; i < (kS > 0 ? kS - 1 : 1) && i < nst; ++i) issue(i);
++    for (int i = 0; i < (kS > 0 ? kS : 1) && i < nst; ++i) issue(i);
+     for (int i = 0; i < nst; ++i) {
+       const int k0 = i * kUnroll;
+       const int buf = kS > 0 ? int((seq + uint32_t(i)) % kS) : i & 1;
+@@ -1021,7 +1021,7 @@
+       if constexpr (kS > 0) {
+         __syncwarp();
+         if (lane == 0) mbar_arrive(xg->empty + buf);
+-        if (i + kS - 1 < nst) issue(i + kS - 1);
++        if (i + kS < nst) issue(i + kS);
+       } else {
+         __syncthreads();  // every warp is done with this buffer before the next step stages into it
+       }
+@@ -1098,7 +1098,7 @@
+
+ struct Map {  // per-expert token bookkeeping, built identically by every CTA after the dispatch
+               // flags
+-  int cnt[kMaxWorld][kMaxEl];
++  int cnt[16][32];
+   int ne[kMaxEl];
+   int tiles_prefix[kMaxEl + 1];
+   int lag;  // queue order (item_decode): tiles whose FC1 items precede the first FC2 item
+@@ -1249,7 +1249,7 @@
+ #endif
+
+ // s_tile's row (floats) and bytes: dynamic shared memory, so 64-token items fit
+-constexpr int kTileRow = kRowsPerItem < 256 ? 256 : kRowsPerItem;
++constexpr int kTileRow = 168;
+ template <int kTileN>
+ __host__ __device__ constexpr int tile_smem_bytes() {
+   return kTileN * kTileRow * int(sizeof(float));

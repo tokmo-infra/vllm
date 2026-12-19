@@ -9,6 +9,7 @@ import sys
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, cast
 
+import regex as re
 import torch
 
 from vllm.config import get_current_vllm_config
@@ -16,6 +17,7 @@ from vllm.config.kernel import (
     FLASHINFER_MOE_EP_BACKENDS,
     FLASHINFER_MOE_EP_CUTEDSL,
     FLASHINFER_MOE_EP_DEEP_GEMM,
+    FLASHINFER_MOE_EP_NOSYNC,
 )
 from vllm.distributed import get_ep_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
@@ -40,7 +42,7 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-FlashInferMoeEpKernel = Literal["cutedsl", "deep_gemm"]
+FlashInferMoeEpKernel = Literal["cutedsl", "deep_gemm", "nosync"]
 FlashInferMoeEpWeightFormat = Literal["nvfp4", "mxfp4", "fp8_block"]
 Sm90WeightFormat = Literal["fp8_block", "mxfp4"]
 _WEIGHT_FORMATS: dict[QuantKey | None, FlashInferMoeEpWeightFormat] = {
@@ -55,9 +57,12 @@ _WEIGHT_FORMATS: dict[QuantKey | None, FlashInferMoeEpWeightFormat] = {
 _SM90_CAPABILITY = (9, 0)
 _BLACKWELL_CAPABILITIES = frozenset({(10, 0), (10, 3)})
 _SM107_CAPABILITY = (10, 7)
+_SM120_CAPABILITY = (12, 0)
+_SM120_NOSYNC_MAX_TOKENS_PER_CHUNK = 224
 _FORMAT_CAPABILITIES: dict[FlashInferMoeEpWeightFormat, frozenset[tuple[int, int]]] = {
     "nvfp4": _BLACKWELL_CAPABILITIES | {_SM107_CAPABILITY},
-    "mxfp4": _BLACKWELL_CAPABILITIES | {_SM107_CAPABILITY, _SM90_CAPABILITY},
+    "mxfp4": _BLACKWELL_CAPABILITIES
+    | {_SM107_CAPABILITY, _SM90_CAPABILITY, _SM120_CAPABILITY},
     "fp8_block": frozenset({_SM90_CAPABILITY}),
 }
 _SUPPORTED_CAPABILITIES = frozenset().union(*_FORMAT_CAPABILITIES.values())
@@ -133,6 +138,10 @@ class FlashInferMoeEpEpilogue:
 
 
 _BACKEND_SPECS = {
+    FLASHINFER_MOE_EP_NOSYNC: FlashInferMoeEpBackendSpec(
+        kernel="nosync",
+        weight_formats=frozenset({"mxfp4"}),
+    ),
     FLASHINFER_MOE_EP_CUTEDSL: FlashInferMoeEpBackendSpec(
         kernel="cutedsl",
         weight_formats=frozenset({"nvfp4", "mxfp4", "fp8_block"}),
@@ -182,6 +191,17 @@ def flashinfer_moe_ep_unsupported_reasons(
         unsupported.append("FlashInfer DeepGEMM kernel on Hopper")
     elif spec.kernel == "deep_gemm" and capability not in _BLACKWELL_CAPABILITIES:
         unsupported.append(f"{weight_format.upper()} weights on this GPU")
+    if spec.kernel == "nosync":
+        if capability != _SM120_CAPABILITY:
+            unsupported.append(f"{spec.kernel} MegaMoE outside SM120")
+        if moe.moe_parallel_config.tp_size != 1:
+            unsupported.append(f"{spec.kernel} MegaMoE with TP > 1")
+        if moe.swiglu_limit is not None and (
+            moe.swiglu_limit < 0 or not float(moe.swiglu_limit).is_integer()
+        ):
+            unsupported.append("non-integer or negative SwiGLU clamp")
+    elif capability == _SM120_CAPABILITY:
+        unsupported.append("SM120 requires flashinfer_moe_ep_nosync")
     if weight_key == kNvfp4Static and activation_key is None:
         unsupported.append("A16 activations with NVFP4 weights")
     if weight_key == kFp8Static128BlockSym and activation_key != kFp8Dynamic128Sym:
@@ -193,7 +213,7 @@ def flashinfer_moe_ep_unsupported_reasons(
     if moe.swiglu_alpha is not None or moe.swiglu_beta is not None:
         unsupported.append("custom SwiGLU alpha or beta")
     if (
-        spec.kernel == "deep_gemm"
+        spec.kernel in ("deep_gemm", "nosync")
         and moe.routing_method is not RoutingMethodType.DeepseekV4
     ):
         unsupported.append(f"routing method {moe.routing_method.name}")
@@ -204,9 +224,10 @@ def flashinfer_moe_ep_unsupported_reasons(
     if vllm_config.parallel_config.enable_dbo:
         unsupported.append("dual batch overlap")
     # FlashInfer keeps a per-expert scale of the Hopper MXFP4 weights outside
-    # the layer parameters, where EPLB cannot move it.
+    # the layer parameters. Neither layout
+    # can be permuted by the current EPLB implementation.
     if vllm_config.parallel_config.enable_eplb and (
-        spec.kernel == "deep_gemm"
+        spec.kernel in ("deep_gemm", "nosync")
         or (weight_format == "mxfp4" and capability == _SM90_CAPABILITY)
     ):
         unsupported.append("EPLB")
@@ -285,7 +306,7 @@ def mxfp4_moe_ep_weights(
 ) -> FlashInferMoeEpWeights:
     spec = flashinfer_moe_ep_backend_spec(moe_backend)
     if (
-        spec.kernel == "deep_gemm"
+        spec.kernel in ("deep_gemm", "nosync")
         or is_sm107_device()
         or _current_capability() == _SM90_CAPABILITY
     ):
@@ -409,6 +430,7 @@ class FlashInferMoeEp:
         *,
         apply_topk_in_fc1: bool,
         weight_format: FlashInferMoeEpWeightFormat,
+        layer_name: str = "",
     ) -> None:
         spec = flashinfer_moe_ep_backend_spec(moe.moe_backend)
         if spec.kernel == "deep_gemm":
@@ -430,12 +452,45 @@ class FlashInferMoeEp:
             process_group=process_group,
             device=torch.accelerator.current_device_index(),
         )
+        self._chunk_size = moe.max_num_tokens
+        if spec.kernel == "nosync":
+            if (
+                os.getenv("DS1214_ROLE") != "decode"
+                or ep_group.world_size != 16
+                or moe.num_experts not in (128, 384)
+                or weight_format != "mxfp4"
+            ):
+                raise ValueError("SM120 nosync requires DS1214 EP16 decode")
+            limit = (
+                _SM120_NOSYNC_MAX_TOKENS_PER_CHUNK if moe.num_experts == 384 else 320
+            )
+            self._chunk_size = min(moe.max_num_tokens, limit)
+        self.replica = None
+        slots = moe.num_experts
+        if slots == 384 and spec.kernel == "nosync":
+            from vllm.model_executor.layers.fused_moe.ds1214_replica import Replica
+
+            assert ep_group.world_size == 16 and weight_format == "mxfp4"
+            match = re.search(r"layers[.]([0-9]+)[.]", layer_name)
+            if match is None:
+                raise ValueError(f"Missing layer index in {layer_name}")
+            index = int(match[1])
+            self.replica = Replica(index, process_group, weights.w13.device)
+            grow = self.replica.grow
+            weights = FlashInferMoeEpWeights(
+                w13=grow(weights.w13),
+                w2=grow(weights.w2),
+                w13_scale=grow(weights.w13_scale),
+                w2_scale=grow(weights.w2_scale),
+            )
+            slots = self.replica.width * 16
         fleet_params = api.FleetParams(
-            num_experts=moe.num_experts,
-            max_tokens_per_rank=moe.max_num_tokens,
+            num_experts=slots,
+            max_tokens_per_rank=self._chunk_size,
             token_hidden_size=moe.hidden_dim,
         )
         capability = _current_capability()
+        sm120_nosync = spec.kernel == "nosync"
         sm107 = capability == _SM107_CAPABILITY
         sm90_format: Sm90WeightFormat | None = (
             "fp8_block"
@@ -451,7 +506,22 @@ class FlashInferMoeEp:
             # The DeepSeek-V4 router can return non-finite scores on valid routes,
             # which FlashInfer 0.7.3's SM107 route check turns into a device assert.
             os.environ.setdefault(_SM107_ROUTE_CHECK_ENV, "0")
-        if sm90_format == "fp8_block":
+        if sm120_nosync:
+            from flashinfer.moe_ep import (
+                Sm120_Mxfp4_Mxfp8_Bf16_Nosync_MegaMoeConfig,
+            )
+
+            megakernel = Sm120_Mxfp4_Mxfp8_Bf16_Nosync_MegaMoeConfig(
+                intermediate_size=moe.intermediate_size,
+                top_k=moe.experts_per_token,
+                swiglu_limit=(
+                    float(moe.swiglu_limit)
+                    if moe.swiglu_limit is not None
+                    else float("inf")
+                ),
+                transport="nic",
+            )
+        elif sm90_format == "fp8_block":
             megakernel = api.Sm90PullFp8MegaMoeConfig(
                 intermediate_size=moe.intermediate_size,
                 top_k=moe.experts_per_token,
@@ -525,7 +595,7 @@ class FlashInferMoeEp:
             # scales into the kernel layout instead of requantizing.
             weight_pack_cls = (
                 api.PrequantizedMoEWeights
-                if sm90_format == "mxfp4"
+                if sm90_format == "mxfp4" or sm120_nosync
                 else api.MoEWeightPack
             )
             weight_pack = weight_pack_cls(
@@ -547,6 +617,19 @@ class FlashInferMoeEp:
             weight_pack,
             backend,
         )
+        if self.replica is not None:
+            ww = self._mega_layer._transformed
+            for x in (ww.w13, ww.w2):
+                assert x.dtype == torch.uint8 and x.is_contiguous() and x.shape[0] == 32
+                e, n, k = x.shape
+                for tile in x.split(4, 0):
+                    tmp = (
+                        tile.view(4, n // 16, 16, k // 64, 4, 4, 4)
+                        .permute(0, 1, 3, 2, 5, 4, 6)
+                        .contiguous()
+                    )
+                    tile.copy_(tmp.view_as(tile))
+                del tmp
         # Created collectively, in the same order on every EP rank.
         self._workspaces: list[tuple[int, Any]] = []
         if sm90_format is not None:
@@ -566,7 +649,19 @@ class FlashInferMoeEp:
             moe.routing_method is RoutingMethodType.DeepseekV4 and not sm107
         )
         self._sm90_format = sm90_format
+        self._sm120_nosync = sm120_nosync
         logger.info_once("FlashInfer MoE-EP megakernel: %s", type(megakernel).__name__)
+        if sm120_nosync:
+            logger.info_once(
+                "SM120 nosync only: transport=nic, EP=%d, H=%d, I=%d, E=%d, "
+                "top_k=%d, chunk_tokens=%d, fallback=disabled",
+                ep_group.world_size,
+                moe.hidden_dim,
+                moe.intermediate_size,
+                moe.num_experts,
+                moe.experts_per_token,
+                self._chunk_size,
+            )
 
     @property
     def can_overlap_shared_experts(self) -> bool:
@@ -579,7 +674,11 @@ class FlashInferMoeEp:
     @property
     def topk_indices_dtype(self) -> torch.dtype:
         # The SM90 MXFP4 kernel takes int64 expert ids.
-        return torch.int64 if self._sm90_format == "mxfp4" else torch.int32
+        return (
+            torch.int64
+            if self._sm90_format == "mxfp4" or self._sm120_nosync
+            else torch.int32
+        )
 
     @property
     def is_monolithic(self) -> bool:
@@ -614,6 +713,8 @@ class FlashInferMoeEp:
                 f"FlashInfer MoE-EP got {hidden_states.shape[0]} tokens, but "
                 f"the workspace supports at most {self._max_num_tokens}"
             )
+        if self._sm120_nosync:
+            return self._forward_sm120(hidden_states, topk_ids, topk_weights)
         tensors = self._tensors(
             hidden_states, topk_ids.to(self.topk_indices_dtype), topk_weights
         )
@@ -623,6 +724,48 @@ class FlashInferMoeEp:
             return_workspace_view=self._return_workspace_view
             and getattr(self._mega_layer, "supports_output_view", False),
         )
+
+    def _forward_sm120(
+        self,
+        hidden_states: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+    ) -> torch.Tensor:
+        assert self._mega_layer is not None
+        # All ranks take the same chunks, including empty local slices. The
+        # DP-wide bound avoids a host-side route exchange during CUDA graphs.
+        bound = self._max_num_tokens
+        if is_forward_context_available():
+            metadata = get_forward_context().dp_metadata
+            if metadata is not None:
+                bound = int(metadata.num_tokens_across_dp_cpu.max())
+        if hidden_states.shape[0] > bound:
+            raise ValueError("SM120 input exceeds the rank-uniform token bound")
+        workspace_output = self._mega_layer.output_buffer
+        output = (
+            workspace_output[: hidden_states.shape[0]]
+            if bound <= self._chunk_size
+            else torch.empty_like(hidden_states)
+        )
+        for start in range(0, bound, self._chunk_size):
+            end = start + self._chunk_size
+            hidden = hidden_states[start:end]
+            tensors = self._tensors(
+                hidden,
+                (
+                    self.replica.route(topk_ids[start:end])
+                    if self.replica
+                    else topk_ids[start:end]
+                ).to(self.topk_indices_dtype),
+                topk_weights[start:end],
+            )
+            self._mega_layer.stage_inputs(
+                tensors, compile_tokens_per_rank=min(self._chunk_size, bound - start)
+            )
+            self._mega_layer.compute_staged(output=workspace_output)
+            if bound > self._chunk_size:
+                output[start:end].copy_(workspace_output[: hidden.shape[0]])
+        return output
 
     def _workspace(self) -> Any | None:
         """The smallest workspace that fits the batch on every EP rank.
@@ -680,6 +823,24 @@ class FlashInferMoeEp:
         layer = self._mega_layer
         if layer is None:
             raise RuntimeError("FlashInfer MoE-EP layer was destroyed")
+        if self._sm120_nosync:
+            weights = self._mega_layer._transformed
+            if self.replica is not None:
+                return tuple(
+                    x[:24]
+                    for x in (
+                        weights.w13,
+                        weights.w13_scale,
+                        weights.w2,
+                        weights.w2_scale,
+                    )
+                )
+            return (
+                weights.w13,
+                weights.w13_scale,
+                weights.w2,
+                weights.w2_scale,
+            )
         get_weights = getattr(layer, "get_transformed_weights", None)
         # FlashInfer 0.7.3–0.7.5 predate the public accessor.
         weights = get_weights() if get_weights is not None else layer._transformed

@@ -1,0 +1,139 @@
+--- a/megamoe_sm120_mxfp4.cu
++++ b/megamoe_sm120_mxfp4.cu
+@@ -219,9 +219,7 @@
+   // sources' likely do too); the 8- and 24-token builds keep the poller's wait for every chunk
+   a.chunk_rows = topk == 6 ? 192 : 512; const bool gate = a.gin.mask && s::chunked(a.T * a.TOPK, 1, a.chunk_rows);
+   TVM_FFI_ICHECK(world==16 && capacity<=224 && experts==512 && hidden==5120 && inter==2304 && topk==6);
+-  if(width<=16)sm120_launch<16>(a,dev,stream);
+-  else if(width==24)sm120_launch<24>(a,dev,stream);
+-  else sm120_launch_gated<32>(a,dev,stream,gate);
++  TVM_FFI_ICHECK(width==48); sm120_launch<48,true>(a,dev,stream);
+
+ }
+
+--- a/sm120_mxfp4_mega_moe.cuh
++++ b/sm120_mxfp4_mega_moe.cuh
+@@ -506,7 +506,7 @@
+ constexpr int kMaxRing = 4;
+ template <int NH>
+ __host__ __device__ constexpr int ring_stages() {
+-  return NH >= 8 ? (kA4 ? 4 : 3) : NH >= 4 ? 3 : 0;
++  return NH >= 4 ? 2 : 0;
+ }
+ template <int NH>
+ __host__ __device__ constexpr int stage_bufs() {
+@@ -1098,8 +1098,8 @@
+
+ struct Map {  // per-expert token bookkeeping, built identically by every CTA after the dispatch
+               // flags
+-  int cnt[kMaxWorld][kMaxEl];
+-  int ne[kMaxEl];
++  int cnt[16][32];
++  int ne[kMaxEl]; int order19[32];
+   int tiles_prefix[kMaxEl + 1];
+   int lag;  // queue order (item_decode): tiles whose FC1 items precede the first FC2 item
+ };
+@@ -1241,7 +1241,7 @@
+   item_decode(item, m.tiles_prefix[32], nblk1, nblk2, m.lag, l1, tile_g, rb);
+   if (!l1) return rdy;
+   int el = 0;
+-  while (m.tiles_prefix[el + 1] <= tile_g) ++el;
++  const int pos19=__popc(__ballot_sync(0xffffffffu,m.tiles_prefix[lane+1]<=tile_g)); el=m.order19[pos19];
+   int c = 0;
+   while (c + 1 < kDispChunks && chunk_first(c + 1, 32) <= el) ++c;
+   return c < rdy ? rdy : wait_chunk(a, m, chk, c, lane);
+@@ -1249,7 +1249,7 @@
+ #endif
+
+ // s_tile's row (floats) and bytes: dynamic shared memory, so 64-token items fit
+-constexpr int kTileRow = kRowsPerItem < 256 ? 256 : kRowsPerItem;
++constexpr int kTileRow = 168;
+ template <int kTileN>
+ __host__ __device__ constexpr int tile_smem_bytes() {
+   return kTileN * kTileRow * int(sizeof(float));
+@@ -1626,9 +1626,18 @@
+     int tiles_sum = 0, tiles_max = 0;
+     for (int base = 0; base < EL; base += 32) {
+       const int el = base + lane;
+-      int n = 0;
+-      if (el < EL)
+-        for (int w = 0; w < W; ++w) n += m.cnt[w][el];
++      int n=0, far=0;
++      #pragma unroll
++      for(int w=0;w<W;w++){
++        int v=m.cnt[w][el]; n+=v;
++        if(is_gin(a,w)) far+=v;
++      }
++      const unsigned prior=(1u<<lane)-1;
++      const unsigned set=__ballot_sync(0xffffffffu,far>0);
++      const int dst=far>0 ? __popc(set&prior) : __popc(set)+__popc((~set)&prior);
++      m.order19[dst]=el; m.ne[el]=n;
++      __syncwarp();
++      n=m.ne[m.order19[lane]];
+       int incl = (n + kTileN - 1) / kTileN;
+       tiles_max = max(tiles_max, incl);
+ #pragma unroll
+@@ -1637,7 +1646,7 @@
+         if (lane >= o) incl += v;
+       }
+       if (el < EL) {
+-        m.ne[el] = n;
++
+         m.tiles_prefix[el + 1] = tiles_sum + incl;
+       }
+       tiles_sum += __shfl_sync(0xffffffffu, incl, 31);
+@@ -1668,7 +1677,7 @@
+       int tile_g, rb;
+       item_decode(item, ntiles, nblk1, nblk2, m.lag, l1, tile_g, rb);
+       int el = 0;
+-      while (m.tiles_prefix[el + 1] <= tile_g) ++el;
++      const int pos19=__popc(__ballot_sync(0xffffffffu,m.tiles_prefix[lane+1]<=tile_g)); el=m.order19[pos19];
+       const int K = l1 ? H : I;
+       const int nb0 = (rb * kRowsPerItem) / 16 + warp * kNbPerWarp;
+       const char* wb = reinterpret_cast<const char*>(l1 ? w13_of(a, el) : w2_of(a, el)) +
+@@ -1771,8 +1780,8 @@
+       int tile_g, rb;
+       item_decode(item, ntiles, nblk1, nblk2, m.lag, l1, tile_g, rb);
+       int el = 0;
+-      while (m.tiles_prefix[el + 1] <= tile_g) ++el;
+-      const int tile = tile_g - m.tiles_prefix[el];
++      const int pos19=__popc(__ballot_sync(0xffffffffu,m.tiles_prefix[lane+1]<=tile_g)); el=m.order19[pos19];
++      const int tile = tile_g - m.tiles_prefix[pos19];
+       const int ntok = min(kTileN, m.ne[el] - tile * kTileN);
+       int jt[NH];  // this lane's tokens (B column g of each group of 8; a padding lane repeats one)
+ #pragma unroll
+@@ -1873,7 +1882,7 @@
+         __syncthreads();
+         if (threadIdx.x < kTileN * kGroups) {  // one thread per (token, scale group)
+           const int tk = threadIdx.x / kGroups, gi = threadIdx.x % kGroups;
+-          const size_t r = size_t(m.tiles_prefix[el]) * kTileN + tile * kTileN + tk;
++          const size_t r = size_t(m.tiles_prefix[pos19]) * kTileN + tile * kTileN + tk;
+           const int col0 = rb * kItemInter + gi * kQ;
+           if constexpr (kA4) {
+             float v[kQ];
+@@ -1912,13 +1921,13 @@
+         const uint32_t* xs[NH];
+ #pragma unroll
+         for (int h = 0; h < NH; ++h) {
+-          const size_t r = size_t(m.tiles_prefix[el]) * kTileN + jt[h];
++          const size_t r = size_t(m.tiles_prefix[pos19]) * kTileN + jt[h];
+           xr[h] = a.inter + r * act_bytes(I);
+           xs[h] = a.inter_s + r * (I / kSfPer);
+         }
+         if constexpr (NH > 1) {
+           if (threadIdx.x < kTileN) {
+-            const size_t r = size_t(m.tiles_prefix[el]) * kTileN + tile * kTileN +
++            const size_t r = size_t(m.tiles_prefix[pos19]) * kTileN + tile * kTileN +
+                              (int(threadIdx.x) < ntok ? int(threadIdx.x) : 0);
+             s_xr[threadIdx.x] = a.inter + r * act_bytes(I);
+             s_xs[threadIdx.x] = a.inter_s + r * (I / kSfPer);
+@@ -2131,8 +2140,8 @@
+   if (s_item) {  // last CTA out: its threads reset this call's FC2 tile counters (GIN) and
+                  // advance the expected GIN totals by this call's counts (a thread per entry: a
+                  // serial loop costs the call microseconds), then exit
++    for (int i = threadIdx.x; i < s_ntiles; i += blockDim.x) ctr[kCtrTile + i] = 0;
+     if (a.gin.mask) {
+-      for (int i = threadIdx.x; i < s_ntiles; i += blockDim.x) ctr[kCtrTile + i] = 0;
+       for (int u = threadIdx.x; u < kGinCounts * W; u += blockDim.x) {
+         const int i = (u / W) * kMaxWorld + u % W;
+         gin_cum(ctr)[i] += ctr[kCtrCnt + i];
