@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from functools import cache
+import os
+from functools import cache, lru_cache
 
 import torch
 from torch.nn.parameter import Parameter
@@ -20,6 +21,35 @@ from vllm.platforms import current_platform
 from vllm.utils.torch_utils import direct_register_custom_op
 
 logger = init_logger(__name__)
+
+
+@lru_cache(None)
+def _sm120_dsv41_kernel(device_index):
+    # Compile only once per worker before capture. Keep the override private
+    # to this gate rather than replacing ll_bf16's global dispatch table.
+    try:
+        from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
+            LLBf16Gemm,
+            is_available,
+        )
+
+        if not is_available():
+            return None
+
+        class SmallRouter(LLBf16Gemm):
+            def dispatch(self, *, M, K, N, output_dtype=torch.float32):
+                return self.CompileKey(
+                    backend="splitk", split_k=2, num_stages=4, output_dtype=output_dtype
+                )
+
+        with torch.accelerator.device_index(device_index):
+            kernel = SmallRouter()
+            kernel.compile(kernel.dispatch(M=5, K=5120, N=384))
+            logger.info("DS1214 gate compiled SM120 split2 stage4")
+            return kernel
+    except Exception:
+        logger.exception("SM120 gate unavailable; keeping cuBLAS")
+        return None
 
 
 @PluggableLayer.register("gate_linear")
@@ -161,6 +191,18 @@ class GateLinear(ReplicatedLinear):
             and self.weight.dtype == torch.bfloat16
             and self.out_dtype == torch.float32
         )
+
+        self._sm120_gate = None
+        if (
+            os.getenv("DS1214_ROLE") == "decode"
+            and self.allow_cublas_router_gemm
+            and (input_size, output_size) == (5120, 384)
+            and current_platform.is_cuda()
+            and torch.cuda.get_device_capability() == (12, 0)
+        ):
+            self._sm120_gate = _sm120_dsv41_kernel(
+                torch.accelerator.current_device_index()
+            )
 
         # ROCm bf16x3 router GEMM eligibility. out_dtype may still be None here
         # and is folded in by set_out_dtype; the split itself is only built
@@ -374,6 +416,20 @@ class GateLinear(ReplicatedLinear):
 
                 output = bf16x3_router_gemm(x, self.weight)
             return self._return(output)
+
+        if (
+            self._sm120_gate is not None
+            and x.ndim == 2
+            and x.shape[0] in (5, 10, 15, 20)
+            and x.shape[1] == 5120
+            and x.is_cuda
+            and x.is_contiguous()
+            and self.weight.is_contiguous()
+            and self.weight.shape == (384, 5120)
+            and self.out_dtype == torch.float32
+            and self.weight.dtype == x.dtype == torch.bfloat16
+        ):
+            return self._return(self._sm120_gate(x, self.weight))
 
         # Tier 6: cuBLAS bf16→fp32
         if self.allow_cublas_router_gemm and x.dtype == torch.bfloat16:

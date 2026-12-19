@@ -3,6 +3,7 @@
 """Custom Sparse Attention Indexer layers."""
 
 import math
+import os
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -391,6 +392,103 @@ def _upcast_logits_kernel(src_ptr, dst_ptr, row_ends_ptr, stride, BLOCK: tl.cons
         mask = offs < end
         vals = tl.load(src_ptr + offs, mask=mask)
         tl.store(dst_ptr + offs, vals.to(tl.float32), mask=mask)
+
+
+_DS1214_DECODE = os.getenv("DS1214_ROLE") == "decode"
+_DS1214_MASK = False
+
+
+# Do not replace apply_candidate_mask globally: other callers can read the tail.
+@triton.jit(do_not_specialize=["width", "nblocks"])
+def _ds1214_live_flags(
+    ids,
+    ends,
+    flags,
+    stride_row,
+    stride_col,
+    stride_end,
+    width,
+    nblocks,
+    BLOCK_SIZE: tl.constexpr,
+    K: tl.constexpr,
+    PAD_K: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    end = tl.maximum(0, tl.minimum(tl.load(ends + row * stride_end), width))
+    count = tl.cdiv(end, BLOCK_SIZE)
+    base = flags + row * (nblocks + 1)
+    # Only these flags can be read on this replay. Clear before scattering.
+    for tile in range(tl.cdiv(count, 1024)):
+        slots = tile * 1024 + tl.arange(0, 1024)
+        tl.store(base + slots, 0, slots < count)
+    cols = tl.arange(0, PAD_K)
+    block = tl.load(ids + row * stride_row + cols * stride_col, cols < K, other=-1)
+    # Original packed-column semantics: out-of-width candidates also keep
+    # width-1 if it is visible. Never turn them into the last *live* block.
+    edge = tl.max(block, axis=0) >= nblocks
+    tl.debug_barrier()
+    tl.store(base + block, 1, (block >= 0) & (block < count))
+    tl.store(base + nblocks, edge.to(tl.uint8))
+
+
+@triton.jit(do_not_specialize=["width", "nblocks"])
+def _ds1214_live_mask(
+    logits,
+    ends,
+    flags,
+    stride_row,
+    stride_end,
+    width,
+    nblocks,
+    BLOCK_SIZE: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    end = tl.maximum(0, tl.minimum(tl.load(ends + row * stride_end), width))
+    base = flags + row * (nblocks + 1)
+    edge = tl.load(base + nblocks)
+    # Constant launch shape, device trip count. As in _upcast_logits_kernel,
+    # [end, width) is unspecified; persistent_topk takes these exact ends.
+    for tile in range(tl.program_id(1), tl.cdiv(end, TILE), tl.num_programs(1)):
+        cols = tile * TILE + tl.arange(0, TILE)
+        valid = cols < end
+        keep = tl.load(base + cols // BLOCK_SIZE, valid, other=0)
+        keep = (keep != 0) | ((cols == width - 1) & (edge != 0))
+        tl.store(logits + row * stride_row + cols, -float("inf"), valid & ~keep)
+
+
+def _ds1214_mask(logits, ends, ids, block_size):
+    rows, width = logits.shape
+    nblocks = triton.cdiv(width, block_size)
+    flags = torch.empty((rows, nblocks + 1), device=logits.device, dtype=torch.uint8)
+    k = ids.shape[1]
+    _ds1214_live_flags[(rows,)](
+        ids,
+        ends,
+        flags,
+        *ids.stride(),
+        ends.stride(0),
+        width,
+        nblocks,
+        block_size,
+        k,
+        triton.next_power_of_2(k),
+        num_warps=4,
+    )
+    # At least two waves on 156 SMs for long contexts, no width-sized grid.
+    splits = min(triton.cdiv(width, 1024), triton.cdiv(312, rows))
+    _ds1214_live_mask[(rows, splits)](
+        logits,
+        ends,
+        flags,
+        logits.stride(0),
+        ends.stride(0),
+        width,
+        nblocks,
+        block_size,
+        1024,
+        num_warps=4,
+    )
 
 
 def as_fp32_logits(logits: torch.Tensor, row_ends: torch.Tensor) -> torch.Tensor:
@@ -1208,6 +1306,22 @@ def sparse_attn_indexer(
         # With localized (DCP) seq_lens a row scores only this rank's KV
         # shard: size its logits by that, not by the whole model length.
         decode_width = max_model_len
+        # DS1214: in eager mixed batches use the CPU-provided upper
+        # bound, never a device read. Capture and DCP keep the full width.
+        if (
+            _DS1214_DECODE
+            and current_platform.is_device_capability_family(120)
+            and dcp_world_size == 1
+            and not use_pcp
+            and decode_metadata.global_seq_lens is None
+            and decode_metadata.indices is None
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            max_seq_len = attn_metadata_narrowed.max_seq_len
+            if isinstance(max_seq_len, int) and 0 < max_seq_len < max_model_len:
+                decode_width = min(
+                    max_model_len, max(16384, round_up(max_seq_len, 4096))
+                )
         if decode_metadata.global_seq_lens is not None:
             decode_width = dcp_decode_logits_width(
                 max_model_len, dcp_world_size, cp_kv_cache_interleave_size
@@ -1276,6 +1390,33 @@ def sparse_attn_indexer(
                         else None
                     ),
                 )
+            elif (
+                _DS1214_MASK
+                and current_platform.is_device_capability_family(120)
+                and not has_prefill
+                and not use_pcp
+                and dcp_world_size == 1
+                and not use_fp4_cache
+                and not needs_padded_path
+                and decode_metadata.indices is None
+                and decode_metadata.global_seq_lens is None
+                and row_repeat == 1
+                and vis.numel() == num_rows == seq_lens.numel()
+                and 0 < num_rows <= 160
+                and topk_tokens == 512
+                and 16384 <= logits.shape[1] <= 1048576
+                and logits.dtype == torch.float32
+                and logits.stride(1) == 1
+                and vis.dtype == decode_candidates.dtype == torch.int32
+                and decode_candidates.shape[0] == num_rows
+                and 0 < decode_candidates.shape[1] <= 4096
+                and topk_backend in ("auto", "persistent")
+                and get_indexer_topk(topk_backend).resolve_backend(
+                    logits, topk_tokens, num_rows
+                )
+                == "persistent"
+            ):
+                _ds1214_mask(logits, vis, decode_candidates, candidate_block_size)
             else:
                 _apply_candidate_mask(
                     logits,

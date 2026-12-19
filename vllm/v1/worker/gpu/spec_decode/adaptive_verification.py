@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Adaptive verification for DSpark speculative decoding."""
 
+import os
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from typing import TYPE_CHECKING
@@ -69,6 +70,9 @@ def _assign_draft_token_budget_kernel(
     capacities_ptr,
     # [max_num_reqs * num_steps]
     survival_ptr,
+    total_ptr,
+    prompt_ptr,
+    lag_scale,
     num_reqs,
     draft_budget,
     NUM_STEPS: tl.constexpr,
@@ -83,6 +87,17 @@ def _assign_draft_token_budget_kernel(
         req_state_idx = tl.load(idx_mapping_ptr + reqs, mask=mask, other=0)
         capacity = tl.load(capacities_ptr + reqs, mask=mask, other=0)
         survival = tl.full([BLOCK_REQS], 1.0, tl.float32)
+        # Only active in pure, high occupancy K4 batches. One block spans
+        # the rank. Reweight the whole prefix, never the probabilities used
+        # for sampling. No token, accepted or rejected, can bypass verification.
+        if total_ptr is not None:
+            total = tl.load(total_ptr + req_state_idx, mask=mask, other=0)
+            prompt = tl.load(prompt_ptr + req_state_idx, mask=mask, other=0)
+            progress = (total - prompt).to(tl.float32)
+            avg = tl.sum(progress, axis=0) / num_reqs
+            survival += tl.maximum(
+                -0.25, tl.minimum(0.25, (avg - progress) * lag_scale)
+            )
         for step in tl.static_range(NUM_STEPS):
             prob = tl.load(
                 confidence_probs_ptr + req_state_idx * confidence_probs_stride + step,
@@ -133,6 +148,8 @@ def assign_draft_token_budget(
     capacities: torch.Tensor,
     draft_budget: int,
     survival: torch.Tensor,
+    lengths=None,
+    lag_scale: float = 0.0,
 ) -> None:
     """Admit the globally best `draft_budget` draft slots, in place.
 
@@ -153,12 +170,15 @@ def assign_draft_token_budget(
         idx_mapping,
         capacities,
         survival,
+        lengths[0] if lengths is not None else None,
+        lengths[1] if lengths is not None else None,
+        lag_scale,
         idx_mapping.shape[0],
         draft_budget,
         NUM_STEPS=num_steps,
-        BLOCK_REQS=256,
-        BLOCK_SIZE=1024,
-        num_warps=8,
+        BLOCK_REQS=64 if lengths is not None else 256,
+        BLOCK_SIZE=256 if lengths is not None else 1024,
+        num_warps=2 if lengths is not None else 8,
     )
 
 
@@ -247,6 +267,8 @@ class AdaptiveVerificationManager:
         # address the compacted layout, so the budget must fit one chunk.
         self._max_total_logits = max_total_logits
         self.query_start_loc = query_start_loc
+        self._ds1214 = os.getenv("DS1214_ROLE") == "decode"
+        self._lag_scale = 0.0
         self.cost_tables: tuple[np.ndarray, np.ndarray] | None = None
         # Largest cudagraph-captured token count; above it nothing pads.
         self._cudagraph_limit = 0
@@ -304,6 +326,18 @@ class AdaptiveVerificationManager:
         assign_draft_token_budget(
             self._confidence_probs, idx_mapping, capacities, 1, self._draft_survival
         )
+
+        if self.num_speculative_steps == 4 and self.req_states.max_num_reqs == 64:
+            capacities.fill_(4)
+            assign_draft_token_budget(
+                self._confidence_probs,
+                idx_mapping,
+                capacities,
+                1,
+                self._draft_survival,
+                (self.req_states.total_len.gpu, self.req_states.prompt_len.gpu),
+                0.001,
+            )
 
     def add_request(self, req_idx: int) -> None:
         self._stale_confidences[self._stale_idx].np[req_idx].fill(1.0)
@@ -420,35 +454,53 @@ class AdaptiveVerificationManager:
         assert self.cost_tables is not None
         num_reqs = scheduled_tokens.shape[0]
         num_non_draft_tokens = scheduled_tokens - scheduled_drafts
-        stale_confidences = self._stale_confidences[self._stale_idx].np[slots]
-        survival_probability = np.cumprod(stale_confidences.astype(np.float64), axis=1)
-        steps = np.arange(self.num_speculative_steps)
-        valid = steps[None, :] < scheduled_drafts[:, None]
-        scores = np.sort(survival_probability[valid])[::-1]
         num_non_draft_tokens_total = int(num_non_draft_tokens.sum())
         max_draft_budget = min(
             int(scheduled_drafts.sum()),
             max(0, self._max_total_logits - num_reqs * self.num_bonus_tokens),
         )
-        scores = scores[:max_draft_budget]
-        draft_cost_ms, verify_cost_ms = self.cost_tables
-        num_sampling_requests = np.count_nonzero(
-            self.req_states.num_computed_tokens_np[slots] + num_non_draft_tokens
-            >= self.req_states.prefill_len.np[slots]
-        )
-        num_tokens_to_estimated_accepted_tokens = np.concatenate(
-            ([num_sampling_requests], num_sampling_requests + np.cumsum(scores))
-        )
-        costs = (
-            draft_cost_ms[num_reqs]
-            + verify_cost_ms[
-                num_non_draft_tokens_total : num_non_draft_tokens_total
-                + max_draft_budget
-                + 1
-            ]
-        )
-        draft_budget = int(np.argmax(num_tokens_to_estimated_accepted_tokens / costs))
-        # Rank-local confidences must not select different TP execution sizes.
+        self._lag_scale = 0.0
+        if (
+            self._ds1214
+            and 0 < num_reqs <= 64
+            and num_non_draft_tokens_total == num_reqs
+            and self.num_speculative_steps == 4
+            and max_draft_budget == 4 * num_reqs
+            and np.all(scheduled_drafts == 4)
+            and np.all(num_non_draft_tokens == 1)
+        ):
+            # No host sort/argmax: for a pure step the fixed grid replaces it.
+            draft_budget = min(max_draft_budget, _ds1214_graph_budget(num_reqs))
+            if num_reqs >= 49:
+                self._lag_scale = 0.001
+        else:
+            stale_confidences = self._stale_confidences[self._stale_idx].np[slots]
+            survival_probability = np.cumprod(
+                stale_confidences.astype(np.float64), axis=1
+            )
+            steps = np.arange(self.num_speculative_steps)
+            valid = steps[None, :] < scheduled_drafts[:, None]
+            scores = np.sort(survival_probability[valid])[::-1]
+            scores = scores[:max_draft_budget]
+            draft_cost_ms, verify_cost_ms = self.cost_tables
+            num_sampling_requests = np.count_nonzero(
+                self.req_states.num_computed_tokens_np[slots] + num_non_draft_tokens
+                >= self.req_states.prefill_len.np[slots]
+            )
+            num_tokens_to_estimated_accepted_tokens = np.concatenate(
+                ([num_sampling_requests], num_sampling_requests + np.cumsum(scores))
+            )
+            costs = (
+                draft_cost_ms[num_reqs]
+                + verify_cost_ms[
+                    num_non_draft_tokens_total : num_non_draft_tokens_total
+                    + max_draft_budget
+                    + 1
+                ]
+            )
+            draft_budget = int(
+                np.argmax(num_tokens_to_estimated_accepted_tokens / costs)
+            )
         draft_budget = get_tp_group().broadcast_object(draft_budget, src=0)
         self._batch_budget = (scheduled_drafts, num_non_draft_tokens, draft_budget)
         return num_non_draft_tokens_total + draft_budget
@@ -551,6 +603,10 @@ class AdaptiveVerificationManager:
                     capacities,
                     draft_budget,
                     self._draft_survival,
+                    (self.req_states.total_len.gpu, self.req_states.prompt_len.gpu)
+                    if self._lag_scale
+                    else None,
+                    self._lag_scale,
                 )
                 # Equal totals alone do not ensure identical request boundaries.
                 get_tp_group().broadcast(capacities, src=0)
@@ -655,3 +711,20 @@ def maybe_create_adaptive_verification_manager(
         copy_admitted_drafts_to_host=copy_admitted_drafts_to_host,
         max_concurrent_batches=vllm_config.max_concurrent_batches,
     )
+
+
+def _ds1214_graph_budget(n: int) -> int:
+    # n is the number of requests in this rank's current pure decode step.
+    # Below a graph boundary, take spare verified prefixes for free; above
+    # it, stay on the smaller graph if the mean still reaches 2.5 drafts.
+    if n > 32:
+        rows = 112 if n <= 35 else 128 if n <= 41 else 144 if n <= 48 else 160
+        return min(4 * n, rows - n)
+    if n <= 4:
+        return 4 * n
+    floor = (7 * n + 1) // 2
+    # Preserve the measured 64-row sweet spot as batches move from 16 to 18.
+    if 16 <= n <= 18:
+        return 64 - n
+    grid = (16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160)
+    return min(4 * n, next(rows for rows in grid if rows >= floor) - n)

@@ -62,7 +62,8 @@ def deep_gemm_fp8_o_proj(
     kernel, one `wo_a` group per slot with the live groups first, so only
     the padding groups are sliced off.
     """
-    use_fp8 = wo_a.weight.dtype == torch.float8_e4m3fn
+    packed = getattr(wo_a, "_packed_wo_scales", None)
+    use_fp8 = packed is None and wo_a.weight.dtype == torch.float8_e4m3fn
     if isinstance(o, QuantizedActivation):
         assert use_fp8
         o_proj_input, o_scale = o.data[:, :n_groups], o.scale[:, :n_groups]
@@ -84,7 +85,16 @@ def deep_gemm_fp8_o_proj(
         device=o_proj_input.device,
         dtype=torch.bfloat16,
     )
-    if use_fp8:
+    if packed is not None:
+        from vllm.models.deepseek_v4.nvidia.ops.packed_wo import project_packed
+
+        assert (
+            n_groups == 8
+            and o_lora_rank == 1024
+            and o_proj_input.shape[1:] == (8, 4096)
+        )
+        project_packed(o_proj_input, wo_a.weight, packed, z)
+    elif use_fp8:
         weight_scale = (
             wo_a.weight_scale
             if hasattr(wo_a, "weight_scale")

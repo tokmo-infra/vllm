@@ -64,9 +64,39 @@ class EmulationMxfp8LinearKernel(Mxfp8LinearKernel):
         # scale is kept for the dtype/ndim asserts but is otherwise unused.
         # Opt out (VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD=0) to keep the MXFP8
         # weight and dequant per-step in apply_weights instead.
+        import os
+
         import vllm.envs as envs
 
-        if envs.VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD:
+        if (
+            os.getenv("DS1214_ROLE") == "decode"
+            and envs.VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD
+            and layer.__class__.__name__ == "DeepseekV4GroupedWoA"
+            and getattr(layer, "n_local_groups", None) == 8
+            and (N, K) == (8192, 4096)
+            and weight.is_cuda
+            and torch.cuda.get_device_capability(weight.device) == (12, 0)
+            and weight.dtype == torch.float8_e4m3fn
+            and weight_scale.dtype == torch.uint8
+            and weight_scale.shape == (8192, 128)
+        ):
+            blocks = weight_scale.view(256, 32, 128)
+            scales = blocks[:, 0].contiguous()
+            if (
+                torch.equal(blocks, blocks[:, :1].expand_as(blocks))
+                and int(scales.min()) > 0
+                and int(scales.max()) < 255
+            ):
+                from vllm.models.deepseek_v4.nvidia.ops.packed_wo import unpack_weight
+
+                assert torch.equal(
+                    unpack_weight(weight.contiguous(), scales).view(N, K),
+                    dequant_mxfp8_to_bf16(weight.contiguous(), weight_scale),
+                )
+                layer.register_buffer("_packed_wo_scales", scales, persistent=False)
+        if envs.VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD and not hasattr(
+            layer, "_packed_wo_scales"
+        ):
             weight = dequant_mxfp8_to_bf16(weight.contiguous(), weight_scale)
         replace_parameter(layer, "weight", weight.contiguous())
         replace_parameter(layer, "weight_scale", weight_scale)

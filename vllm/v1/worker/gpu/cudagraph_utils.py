@@ -2,9 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import gc
 import itertools
+import os
 from collections import defaultdict
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from itertools import groupby, product
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -326,6 +327,12 @@ class CudaGraphManager:
             varlen_sizes = self.vllm_config.get_varlen_decode_cudagraph_token_sizes(
                 self.decode_query_len
             )
+            if (
+                os.getenv("DS1214_ROLE") == "decode"
+                and self.decode_query_len == 5
+                and max(varlen_sizes, default=0) == 320
+            ):
+                varlen_sizes = sorted(set(varlen_sizes) | {144, 176, 208})
             for num_tokens, num_active_loras in product(
                 varlen_sizes, self.lora_capture_cases
             ):
@@ -535,6 +542,7 @@ class CudaGraphManager:
                             torch.accelerator.synchronize()
                             free_before = torch.accelerator.get_memory_info()[0]
                         with (
+                            _ds1214_capture(self, desc),
                             capture_pool(self.pool, self.vllm_config) as pool,
                             torch.cuda.graph(
                                 graph, pool, stream=self._capture_stream(desc)
@@ -1220,3 +1228,30 @@ def _teardown_profiling_state(runner: "GPUModelRunner") -> None:
     runner.maybe_remove_all_loras(runner.lora_config)
     gc.collect()
     torch.accelerator.empty_cache()
+
+
+@contextmanager
+def _ds1214_capture(manager, desc):
+    if not (
+        os.getenv("DS1214_ROLE") == "decode"
+        and isinstance(manager, ModelCudaGraphManager)
+        and manager._capture_mem_samples is None
+        and manager.varlen_decode
+        and desc.max_query_len == 5
+        and desc.num_tokens <= 224
+    ):
+        yield
+        return
+    from flashinfer.moe_ep.backends.mega.kernel.sm120.mxfp4_mxfp8_bf16_nosync import (
+        workspace,
+    )
+
+    from vllm.model_executor.layers import sparse_attn_indexer as indexer
+
+    old = workspace.capture_rows, indexer._DS1214_MASK
+    workspace.capture_rows = desc.num_tokens
+    indexer._DS1214_MASK = True
+    try:
+        yield
+    finally:
+        workspace.capture_rows, indexer._DS1214_MASK = old
