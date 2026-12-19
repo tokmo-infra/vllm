@@ -618,6 +618,7 @@ class FlashInferMoeEp:
             backend,
         )
         if self.replica is not None:
+            assert self._mega_layer is not None
             ww = self._mega_layer._transformed
             for x in (ww.w13, ww.w2):
                 assert x.dtype == torch.uint8 and x.is_contiguous() and x.shape[0] == 32
@@ -824,7 +825,7 @@ class FlashInferMoeEp:
         if layer is None:
             raise RuntimeError("FlashInfer MoE-EP layer was destroyed")
         if self._sm120_nosync:
-            weights = self._mega_layer._transformed
+            weights = layer._transformed
             if self.replica is not None:
                 return tuple(
                     x[:24]

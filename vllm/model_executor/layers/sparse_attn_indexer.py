@@ -395,7 +395,7 @@ def _upcast_logits_kernel(src_ptr, dst_ptr, row_ends_ptr, stride, BLOCK: tl.cons
 
 
 _DS1214_DECODE = os.getenv("DS1214_ROLE") == "decode"
-_DS1214_MASK = False
+_DS1214_MASK: bool = False
 
 
 # Do not replace apply_candidate_mask globally: other callers can read the tail.

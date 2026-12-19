@@ -817,22 +817,6 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             raise RuntimeError(
                 "Compressed sparse MLA decode requires compressed sparse indices."
             )
-        if self.swa_bytes_per_token == 584:
-            from vllm.models.deepseek_v41.nvidia import hook68
-
-            if hook68.call(
-                q,
-                swa_cache,
-                swa_indices,
-                extra_cache,
-                extra_sparse_indices,
-                output,
-                self.attn_sink,
-                swa_lens,
-                extra_sparse_lengths,
-                self.scale,
-            ):
-                return
         self._dispatch21(
             query=q,
             swa_kv_cache=swa_cache,
