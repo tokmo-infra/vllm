@@ -19,6 +19,9 @@ pub(crate) fn build_request_runtime() -> BackgroundShutdownRuntime {
         .enable_all()
         .thread_name("vllm-request")
         .worker_threads(request_worker_threads())
+        // Bound tokenizer workers and keep the pool warm across bursts.
+        .max_blocking_threads(64)
+        .thread_keep_alive(std::time::Duration::from_secs(600))
         .build()
         .expect("failed to build request runtime")
         .into()
