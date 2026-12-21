@@ -5,14 +5,14 @@
 import json
 import os
 import time
-from copy import copy
-from itertools import islice
+from itertools import chain
 from pathlib import Path
+from weakref import WeakKeyDictionary
 
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.request import RequestStatus
+from vllm.v1.request import Request, RequestStatus
 
 LIVE = Path("/dev/shm/k31-sched-1218-a")
 
@@ -38,94 +38,118 @@ def fit_chunk(remaining, budget, cap):
     return max(1, lo)
 
 
+def _unc(r, cached):
+    # Keep a chunked prompt in its original class through the last chunk.
+    if r.status == RequestStatus.RUNNING and r.prefill_stats and not r.num_preemptions:
+        return r.prefill_stats.num_computed_tokens
+    return r.num_prompt_tokens - cached
+
+
+class PrefillShare:
+    """Reserve up to half a step per class. Charge only successful allocations."""
+
+    def __init__(self, short, large, chunk):
+        self.short = short
+        self.large = large
+        self.chunk = chunk
+        self.used = [0, 0]
+
+    def limit(self, r, cached, budget):
+        if cached >= r.num_prompt_tokens:
+            return budget
+        if _unc(r, cached) <= 8192:
+            return max(0, budget - self.large)
+        return min(self.chunk, max(0, budget - self.short))
+
+    def charge(self, r, cached, n):
+        if cached >= r.num_prompt_tokens:
+            return
+        large = _unc(r, cached) > 8192
+        self.used[large] += n
+        if large:
+            self.large = max(0, self.large - n)
+        else:
+            self.short = max(0, self.short - n)
+
+
 class Elastic(Scheduler):
-    # Read-only cache lookups are bounded. The window does not cap admission.
-    lookahead = 64
-    max_bypasses = 8
-    _oldest = None
-    _bypasses = 0
     _published = _interval = 0.0
     _progress = _busy = _rate = 0.0
     _steps = _protected = _aged = 0
+    _short_tokens = _large_tokens = _mixed = 0
     _telemetry = False
+
+    def _can_probe_waiting(self, started):
+        # Four running chunks can exhaust the budget before an L2/L3 load
+        # even starts. Reuse the loads-only path and stop at the first miss.
+        if self.connector is None or not self.waiting or started >= 16:
+            return False
+        stats = self.waiting.peek_request().prefill_stats
+        return stats is not None and not stats.num_prompt_tokens
 
     def _plan(self):
         cfg = self.scheduler_config
         cap = cfg.long_prefill_token_threshold
+        budget = min(self.max_num_scheduled_tokens, cfg.max_num_batched_tokens)
         if (
             not isinstance(self.waiting, FCFSRequestQueue)
             or self.cache_aware_window
             or not cfg.enable_chunked_prefill
             or not cap
             or self.adaptive_long_prefill_threshold
-            or len(self.running) >= self.max_num_active_reqs
+            or sum(self.get_request_counts()) * cap <= budget
         ):
-            return cap
-        # vLLM drains the block-holding queue first. A transfer is usable only
-        # after the connector acknowledges it. Never preempt or free a block.
-        q = self.kv_holding_waiting or self.waiting
-        if not q:
-            return cap
-        ready = []
-        for r in islice(q, self.lookahead):
-            if r.mm_features or r.lora_request:
+            return None
+
+        if not hasattr(self, "_hints"):
+            self._hints: WeakKeyDictionary[Request, tuple[int, int]] = (
+                WeakKeyDictionary()
+            )
+        half = budget // 2
+        short = large = 0
+        running_large = []
+        for r in self.running:
+            left = r.num_prompt_tokens - r.num_computed_tokens
+            if left <= 0:
+                continue
+            if _unc(r, r.num_computed_tokens) <= 8192:
+                short += min(left, cap)
+            else:
+                large += min(left, cap)
+                running_large.append(left)
+
+        # A remote hit is usable only after the connector completes its load.
+        # A fresh GPU-only estimate is a hint, never used to charge the batch.
+        # Stop as soon as the protected half is covered, even on a hot-only queue.
+        for r in chain(self.kv_holding_waiting, self.waiting, self.async_kv_waiting):
+            if short >= half:
                 break
+            if len(self.running) >= self.max_num_active_reqs:
+                break
+            cached = r.num_computed_tokens
             if r.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
                 if r.request_id not in self.finished_recving_kv_req_ids:
                     continue
-                cached = r.num_computed_tokens
-            elif r.status == RequestStatus.WAITING:
-                cached = (
-                    r.num_computed_tokens
-                    or self.kv_cache_manager.get_num_cached_tokens(r)
-                )
+            elif r.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED):
+                if not cached and r.num_prompt_tokens > 8192:
+                    hint = self._hints.get(r)
+                    if hint is None or hint[0] != r.num_prompt_tokens:
+                        cached = self.kv_cache_manager.get_num_cached_tokens(r)
+                        self._hints[r] = (r.num_prompt_tokens, cached)
+                    else:
+                        cached = hint[1]
             else:
-                break
+                continue
             left = max(1, r.num_prompt_tokens - cached)
-            ready.append((bucket(left), left, r))
-        if not ready:
-            return cap
-        head = ready[0][2]
-        if head.request_id != self._oldest:
-            self._oldest, self._bypasses = head.request_id, 0
-        budget = min(self.max_num_scheduled_tokens, cfg.max_num_batched_tokens)
-        share = min(cap, budget // 4)
-        short = sorted(
-            (k, i, left)
-            for i, (k, left, _) in enumerate(ready)
-            if k < 2 and left <= share
-        )
-        if not short:
-            return cap
-        remaining = [
-            max(
-                0,
-                r.num_tokens_with_spec
-                + r.num_output_placeholders
-                - r.num_computed_tokens,
-            )
-            for r in self.running
-        ]
-        free = budget - sum(min(cap, n) for n in remaining)
-        aged = self._bypasses >= self.max_bypasses and short[0][1] != 0
-        if aged and free > 0:
-            self._aged += 1
-            return cap
-        if aged and ready[0][0] < 2:
-            short.sort(key=lambda x: x[1])
-        front = []
-        demand = 0
-        for _, i, left in short:
-            front.append(ready[i][2])
-            demand += left
-            if demand >= share:
-                break
-        if front[0] is not head:
-            self._bypasses += 1
-        if any(r is not ready[i][2] for i, r in enumerate(front)):
-            q.remove_requests(front)
-            q.prepend_requests(reversed(front))
-        return fit_chunk(remaining, budget - min(share, demand), cap)
+            if left <= 8192:
+                short += min(left, cap)
+            else:
+                large += min(left, cap)
+        if not short or not large:
+            return None
+        short = min(half, short)
+        chunk = fit_chunk(running_large, budget - short, cap)
+        return PrefillShare(short, min(half, large), chunk)
 
     def _measure(self, out, now):
         self._steps += 1
@@ -160,6 +184,9 @@ class Elastic(Scheduler):
             active=len(self.running),
             steps=self._steps,
             protected=self._protected,
+            mixed_steps=self._mixed,
+            mixed_short_tokens=self._short_tokens,
+            mixed_large_tokens=self._large_tokens,
             aged=self._aged,
             waiting=sum(self.get_request_counts()[1:]),
             fetching=len(self.kv_holding_waiting),
@@ -171,18 +198,18 @@ class Elastic(Scheduler):
 
     def schedule(self, throttle_prefills=False):
         now = time.monotonic()
-        cfg = self.scheduler_config
-        cap = cfg.long_prefill_token_threshold
-        target = self._plan() if not throttle_prefills else cap
-        if target != cap:
-            self._protected += 1
-            step = copy(cfg)
-            step.long_prefill_token_threshold = target
-            self.scheduler_config = step
+        share = None if throttle_prefills else self._plan()
+        self._prefill_share = share
         try:
             out = super().schedule(throttle_prefills)
         finally:
-            self.scheduler_config = cfg
+            self._prefill_share = None
+        if share is not None:
+            self._protected += 1
+            if all(share.used):
+                self._mixed += 1
+                self._short_tokens += share.used[0]
+                self._large_tokens += share.used[1]
         if self._telemetry:
             try:
                 self._measure(out, now)

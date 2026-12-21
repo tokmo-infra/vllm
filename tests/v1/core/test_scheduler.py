@@ -8992,3 +8992,29 @@ def test_cpu_encoder_input_updates_preserve_shm_handles():
     )
     assert scheduler.schedule().encoder_input_updates == {request.request_id: {1: None}}
     assert request.mm_features[0].data is handle
+
+
+def test_k31_share_ready_prefills(monkeypatch):
+    """Four running chunks must leave half the next step for ready S/M work."""
+    from vllm.v1.core.sched.k31_elastic import ElasticScheduler
+
+    monkeypatch.setenv("VLLM_ALLOW_LONG_MAX_MODEL_LEN", "1")
+    sched = create_scheduler(
+        max_model_len=65536,
+        max_num_batched_tokens=32768,
+        long_prefill_token_threshold=8192,
+        scheduler_cls=ElasticScheduler,
+        skip_tokenizer_init=True,
+        num_blocks=20000,
+    )
+    for req in create_requests(4, num_tokens=49152):
+        sched.add_request(req)
+    assert sched.schedule().total_num_scheduled_tokens == 32768
+    ids = ["s1", "s2", "s3"]
+    for req in create_requests(3, num_tokens=8192, req_ids=ids):
+        sched.add_request(req)
+    batch = sched.schedule().num_scheduled_tokens
+    assert sum(batch[k] for k in ids if k in batch) == 16384
+    assert sum(batch.values()) == 32768
+    sched.finish_requests(ids, RequestStatus.FINISHED_ABORTED)
+    assert sched.schedule().total_num_scheduled_tokens == 32768
