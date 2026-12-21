@@ -9018,3 +9018,51 @@ def test_k31_share_ready_prefills(monkeypatch):
     assert sum(batch.values()) == 32768
     sched.finish_requests(ids, RequestStatus.FINISHED_ABORTED)
     assert sched.schedule().total_num_scheduled_tokens == 32768
+
+
+@pytest.mark.parametrize(("length", "limit"), [(65536, 16384), (131072, 4096)])
+def test_k31_sparse_hit_during_long_prefills(monkeypatch, length, limit):
+    """Bound the long batch while an async prefix loads and on its first step."""
+    from tests.v1.kv_connector.unit.utils import MockKVConfig
+    from vllm.v1.core.sched.k31_elastic import ElasticScheduler
+
+    monkeypatch.setenv("VLLM_ALLOW_LONG_MAX_MODEL_LEN", "1")
+    sched = create_scheduler(
+        max_model_len=length,
+        max_num_batched_tokens=32768,
+        long_prefill_token_threshold=8192,
+        scheduler_cls=ElasticScheduler,
+        skip_tokenizer_init=True,
+        use_kv_connector=MockKVConfig(matched_tokens=16384, is_async=True),
+        num_blocks=36000,
+    )
+    ids = ["a", "b", "c", "d"]
+    for req in create_requests(4, num_tokens=length, req_ids=ids):
+        sched.add_request(req)
+    load = sched.schedule()
+    sched.update_from_output(
+        load,
+        ModelRunnerOutput(
+            req_ids=[], kv_connector_output=KVConnectorOutput(finished_recving=set(ids))
+        ),
+    )
+    assert sched.schedule().total_num_scheduled_tokens == 32768
+    (hit,) = create_requests(1, num_tokens=16896, req_ids=["hit"])
+    sched.add_request(hit)
+    load = sched.schedule()
+    assert hit.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    sched.update_from_output(load, ModelRunnerOutput(req_ids=ids))
+    pending = sched.schedule()
+    sched.update_from_output(
+        pending,
+        ModelRunnerOutput(
+            req_ids=ids, kv_connector_output=KVConnectorOutput(finished_recving={"hit"})
+        ),
+    )
+    mixed = sched.schedule().num_scheduled_tokens
+    assert mixed["hit"] == 512
+    assert load.total_num_scheduled_tokens <= limit
+    assert pending.total_num_scheduled_tokens <= limit
+    assert 0 < sum(mixed[k] for k in ids) <= limit
+    sched.finish_requests("hit", RequestStatus.FINISHED_STOPPED)
+    assert sched.schedule().total_num_scheduled_tokens == 32768

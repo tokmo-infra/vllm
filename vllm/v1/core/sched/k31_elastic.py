@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Adaptive, work-conserving K31 prefill scheduling."""
+"""K31 prefill scheduling with bounded long batches under contention."""
 
 import json
 import os
@@ -46,10 +46,10 @@ def _unc(r, cached):
 
 
 class PrefillShare:
-    """Reserve up to half a step per class. Charge only successful allocations."""
+    """Bound aggregate long work, including across Mamba chunk boundaries."""
 
-    def __init__(self, short, large, chunk):
-        self.short = short
+    def __init__(self, ceiling, large, chunk):
+        self.ceiling = ceiling
         self.large = large
         self.chunk = chunk
         self.used = [0, 0]
@@ -59,7 +59,7 @@ class PrefillShare:
             return budget
         if _unc(r, cached) <= 8192:
             return max(0, budget - self.large)
-        return min(self.chunk, max(0, budget - self.short))
+        return min(self.chunk, budget, max(0, self.ceiling - self.used[1]))
 
     def charge(self, r, cached, n):
         if cached >= r.num_prompt_tokens:
@@ -68,8 +68,6 @@ class PrefillShare:
         self.used[large] += n
         if large:
             self.large = max(0, self.large - n)
-        else:
-            self.short = max(0, self.short - n)
 
 
 class Elastic(Scheduler):
@@ -77,6 +75,7 @@ class Elastic(Scheduler):
     _progress = _busy = _rate = 0.0
     _steps = _protected = _aged = 0
     _short_tokens = _large_tokens = _mixed = 0
+    _max_mixed_large = _limited_large = _reduced_steps = 0
     _telemetry = False
 
     def _can_probe_waiting(self, started):
@@ -97,7 +96,7 @@ class Elastic(Scheduler):
             or not cfg.enable_chunked_prefill
             or not cap
             or self.adaptive_long_prefill_threshold
-            or sum(self.get_request_counts()) * cap <= budget
+            or (total := sum(self.get_request_counts())) < 2
         ):
             return None
 
@@ -108,48 +107,77 @@ class Elastic(Scheduler):
         half = budget // 2
         short = large = 0
         running_large = []
+        xl = unresolved = False
         for r in self.running:
             left = r.num_prompt_tokens - r.num_computed_tokens
             if left <= 0:
                 continue
-            if _unc(r, r.num_computed_tokens) <= 8192:
+            unc = _unc(r, r.num_computed_tokens)
+            if unc <= 8192:
                 short += min(left, cap)
             else:
                 large += min(left, cap)
                 running_large.append(left)
+                xl |= unc > 65536
 
-        # A remote hit is usable only after the connector completes its load.
-        # A fresh GPU-only estimate is a hint, never used to charge the batch.
-        # Stop as soon as the protected half is covered, even on a hot-only queue.
+        # A pending fetch already knows its external match. Protect it before
+        # completion, otherwise async scheduling queues full forwards ahead of it.
         for r in chain(self.kv_holding_waiting, self.waiting, self.async_kv_waiting):
             if short >= half:
                 break
             if len(self.running) >= self.max_num_active_reqs:
                 break
             cached = r.num_computed_tokens
-            if r.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
-                if r.request_id not in self.finished_recving_kv_req_ids:
-                    continue
-            elif r.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED):
+            if r.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED):
                 if not cached and r.num_prompt_tokens > 8192:
-                    hint = self._hints.get(r)
-                    if hint is None or hint[0] != r.num_prompt_tokens:
-                        cached = self.kv_cache_manager.get_num_cached_tokens(r)
-                        self._hints[r] = (r.num_prompt_tokens, cached)
+                    # A small batch cannot exceed the long ceiling. Avoid a
+                    # speculative GPU lookup just to estimate a sparse hit.
+                    if (total - 1) * cap <= half:
+                        if running_large:
+                            unresolved = True
+                        continue
+                    stats = r.prefill_stats
+                    if stats and stats.num_prompt_tokens and not r.num_preemptions:
+                        cached = stats.num_cached_tokens
                     else:
-                        cached = hint[1]
-            else:
+                        hint = self._hints.get(r)
+                        if hint is None or hint[0] != r.num_prompt_tokens:
+                            cached = self.kv_cache_manager.get_num_cached_tokens(r)
+                            self._hints[r] = (r.num_prompt_tokens, cached)
+                        else:
+                            cached = hint[1]
+                        if (
+                            self.connector is not None
+                            and r.num_prompt_tokens - cached > 8192
+                        ):
+                            unresolved = True
+            elif r.status != RequestStatus.WAITING_FOR_REMOTE_KVS:
                 continue
             left = max(1, r.num_prompt_tokens - cached)
             if left <= 8192:
                 short += min(left, cap)
             else:
                 large += min(left, cap)
-        if not short or not large:
+                xl |= left > 65536 and (bool(cached) or self.connector is None)
+
+        if not large and short >= half:
+            # Avoid probing the tail of a hot queue. A later long admission
+            # still obeys the ceiling, but reserves nothing from runnable hits.
+            return PrefillShare(half, 0, cap)
+        if not large or not (short or (unresolved and running_large)):
             return None
-        short = min(half, short)
-        chunk = fit_chunk(running_large, budget - short, cap)
-        return PrefillShare(short, min(half, large), chunk)
+        # Never lend the protected half to long work. For sparse arrivals
+        # behind XL chunks, keep forwards small even across KV wait steps.
+        block = (
+            self.cache_config.block_size if self.need_mamba_block_aligned_split else 1
+        )
+        ceiling = half
+        if xl and short < half:
+            demand = max(budget // 8, short)
+            ceiling = min(half, (demand + block - 1) // block * block)
+        ceiling = max(block, ceiling)
+        chunk = max(block, fit_chunk(running_large, ceiling, cap))
+        return PrefillShare(ceiling, min(ceiling, large), chunk)
 
     def _measure(self, out, now):
         self._steps += 1
@@ -185,6 +213,9 @@ class Elastic(Scheduler):
             steps=self._steps,
             protected=self._protected,
             mixed_steps=self._mixed,
+            max_mixed_large=self._max_mixed_large,
+            limited_large=self._limited_large,
+            reduced_steps=self._reduced_steps,
             mixed_short_tokens=self._short_tokens,
             mixed_large_tokens=self._large_tokens,
             aged=self._aged,
@@ -206,7 +237,10 @@ class Elastic(Scheduler):
             self._prefill_share = None
         if share is not None:
             self._protected += 1
+            self._limited_large += share.used[1]
+            self._reduced_steps += share.ceiling < self.max_num_scheduled_tokens // 2
             if all(share.used):
+                self._max_mixed_large = max(self._max_mixed_large, share.used[1])
                 self._mixed += 1
                 self._short_tokens += share.used[0]
                 self._large_tokens += share.used[1]
