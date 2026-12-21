@@ -48,11 +48,13 @@ def _unc(r, cached):
 class PrefillShare:
     """Bound aggregate long work, including across Mamba chunk boundaries."""
 
-    def __init__(self, ceiling, large, chunk):
+    def __init__(self, ceiling, large, chunk, *, xl=False):
         self.ceiling = ceiling
         self.large = large
         self.chunk = chunk
         self.used = [0, 0]
+        self.xl = xl
+        self.handoff = False
 
     def limit(self, r, cached, budget):
         if cached >= r.num_prompt_tokens:
@@ -68,6 +70,13 @@ class PrefillShare:
         self.used[large] += n
         if large:
             self.large = max(0, self.large - n)
+        elif (
+            self.xl
+            and cached + n >= r.num_prompt_tokens
+            and r.kv_transfer_params
+            and r.kv_transfer_params.get("do_remote_decode")
+        ):
+            self.handoff = True
 
 
 class Elastic(Scheduler):
@@ -76,6 +85,7 @@ class Elastic(Scheduler):
     _steps = _protected = _aged = 0
     _short_tokens = _large_tokens = _mixed = 0
     _max_mixed_large = _limited_large = _reduced_steps = 0
+    _handoff_until = _handoff_steps = 0
     _telemetry = False
 
     def _can_probe_waiting(self, started):
@@ -90,13 +100,19 @@ class Elastic(Scheduler):
         cfg = self.scheduler_config
         cap = cfg.long_prefill_token_threshold
         budget = min(self.max_num_scheduled_tokens, cfg.max_num_batched_tokens)
+        # Async scheduling can queue a full batch before the result that
+        # triggers the P/D send. Keep the next two forwards small, then
+        # ramp up for four steps. Never carry the guard across an idle P.
+        if not self.running:
+            self._handoff_until = 0
+        remaining = self._handoff_until - self.current_step
         if (
             not isinstance(self.waiting, FCFSRequestQueue)
             or self.cache_aware_window
             or not cfg.enable_chunked_prefill
             or not cap
             or self.adaptive_long_prefill_threshold
-            or (total := sum(self.get_request_counts())) < 2
+            or (total := sum(self.get_request_counts())) < (1 if remaining > 0 else 2)
         ):
             return None
 
@@ -164,7 +180,8 @@ class Elastic(Scheduler):
             # Avoid probing the tail of a hot queue. A later long admission
             # still obeys the ceiling, but reserves nothing from runnable hits.
             return PrefillShare(half, 0, cap)
-        if not large or not (short or (unresolved and running_large)):
+        guarding = remaining > 0 and xl and bool(running_large)
+        if not large or not (short or (unresolved and running_large) or guarding):
             return None
         # Never lend the protected half to long work. For sparse arrivals
         # behind XL chunks, keep forwards small even across KV wait steps.
@@ -174,10 +191,14 @@ class Elastic(Scheduler):
         ceiling = half
         if xl and short < half:
             demand = max(budget // 8, short)
+            if guarding and not short and not unresolved and remaining <= 4:
+                demand = max(demand, budget // 4)
             ceiling = min(half, (demand + block - 1) // block * block)
         ceiling = max(block, ceiling)
         chunk = max(block, fit_chunk(running_large, ceiling, cap))
-        return PrefillShare(ceiling, min(ceiling, large), chunk)
+        if guarding:
+            self._handoff_steps += 1
+        return PrefillShare(ceiling, min(ceiling, large), chunk, xl=xl)
 
     def _measure(self, out, now):
         self._steps += 1
@@ -216,6 +237,7 @@ class Elastic(Scheduler):
             max_mixed_large=self._max_mixed_large,
             limited_large=self._limited_large,
             reduced_steps=self._reduced_steps,
+            handoff_steps=self._handoff_steps,
             mixed_short_tokens=self._short_tokens,
             mixed_large_tokens=self._large_tokens,
             aged=self._aged,
@@ -236,6 +258,8 @@ class Elastic(Scheduler):
         finally:
             self._prefill_share = None
         if share is not None:
+            if share.handoff:
+                self._handoff_until = self.current_step + 6
             self._protected += 1
             self._limited_large += share.used[1]
             self._reduced_steps += share.ceiling < self.max_num_scheduled_tokens // 2

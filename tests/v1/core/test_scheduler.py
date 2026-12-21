@@ -9066,3 +9066,46 @@ def test_k31_sparse_hit_during_long_prefills(monkeypatch, length, limit):
     assert 0 < sum(mixed[k] for k in ids) <= limit
     sched.finish_requests("hit", RequestStatus.FINISHED_STOPPED)
     assert sched.schedule().total_num_scheduled_tokens == 32768
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_k31_prefill_handoff(monkeypatch, async_scheduling):
+    """Do not queue a full XL forward between P's last chunk and KV dispatch."""
+    from vllm.v1.core.sched.k31_elastic import ElasticAsyncScheduler, ElasticScheduler
+
+    monkeypatch.setenv("VLLM_ALLOW_LONG_MAX_MODEL_LEN", "1")
+    sched = create_scheduler(
+        max_model_len=131072,
+        max_num_batched_tokens=32768,
+        long_prefill_token_threshold=8192,
+        scheduler_cls=ElasticAsyncScheduler if async_scheduling else ElasticScheduler,
+        async_scheduling=async_scheduling,
+        skip_tokenizer_init=True,
+        num_blocks=36000,
+    )
+    for req in create_requests(4, num_tokens=131072, max_tokens=1):
+        sched.add_request(req)
+    assert sched.schedule().total_num_scheduled_tokens == 32768
+    params = SamplingParams(
+        max_tokens=1,
+        extra_args={
+            "kv_transfer_params": {"do_remote_decode": True, "transfer_id": "t"}
+        },
+    )
+    (hit,) = create_requests(1, num_tokens=512, req_ids=["hit"], sampling_params=params)
+    sched.add_request(hit)
+    mixed = sched.schedule().num_scheduled_tokens
+    assert mixed["hit"] == 512
+    assert sum(mixed.values()) - mixed["hit"] == 4096
+    if async_scheduling:
+        # The engine can enqueue another forward before the result arrives.
+        assert sched.schedule().total_num_scheduled_tokens == 4096
+    sched.finish_requests("hit", RequestStatus.FINISHED_LENGTH_CAPPED)
+    dispatch = sched.schedule()
+    assert "hit" in dispatch.finished_req_ids
+    assert 0 < dispatch.total_num_scheduled_tokens <= 8192
+    # No permanent cap when only XL work remains.
+    for _ in range(8):
+        batch = sched.schedule()
+        assert batch.total_num_scheduled_tokens > 0
+    assert batch.total_num_scheduled_tokens == 32768
