@@ -582,6 +582,264 @@ def _commit_kda_state_kernel(
     tl.store(final_ptrs, state, mask=mask_state)
 
 
+# Six slots remain addressable on each request. The decision to skip the
+# last two recurrent updates uses the device query length, not the graph size.
+import os as _glm_kda_os
+
+_GLM_KDA_VERIFY = (
+    _glm_kda_os.getenv("GLM_KDA_FAST") == "verify"
+    and _glm_kda_os.getenv("GLM53_C300_ROLE") == "d"
+)
+
+
+@triton.jit
+def _glm_kda_verify_kernel(
+    q_ptr,
+    k_ptr,
+    v_ptr,
+    raw_g_ptr,
+    raw_beta_ptr,
+    A_log_ptr,
+    dt_bias_ptr,
+    state_ptr,
+    correction_cache_ptr,
+    kg_cache_ptr,
+    out_ptr,
+    query_start_loc_ptr,
+    state_indices_ptr,
+    lower_bound,
+    null_block_id,
+    stride_q_token,
+    stride_k_token,
+    stride_v_token,
+    stride_g_token,
+    stride_beta_token,
+    stride_state_block,
+    stride_state_head,
+    stride_state_v,
+    stride_state_k,
+    stride_correction_row,
+    stride_correction_head,
+    stride_correction_pos,
+    stride_correction_dim,
+    stride_kg_row,
+    stride_kg_head,
+    stride_kg_pos,
+    stride_kg_dim,
+    stride_out_token,
+    stride_query_start_loc,
+    stride_state_indices,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BK: tl.constexpr,
+    BV: tl.constexpr,
+    SPEC_QUERY_LEN: tl.constexpr,
+    USE_LOWER_BOUND: tl.constexpr,
+):
+    pid_v = tl.program_id(0)
+    pid_b = tl.program_id(1)
+    pid_h = tl.program_id(2)
+
+    bos = tl.load(query_start_loc_ptr + pid_b * stride_query_start_loc).to(tl.int64)
+    eos = tl.load(query_start_loc_ptr + (pid_b + 1) * stride_query_start_loc).to(
+        tl.int64
+    )
+    query_len = eos - bos
+    state_idx = tl.load(state_indices_ptr + pid_b * stride_state_indices).to(tl.int64)
+
+    offs_k = tl.arange(0, BK)
+    offs_v = pid_v * BV + tl.arange(0, BV)
+    mask_k = offs_k < K
+    mask_v = offs_v < V
+    mask_state = mask_v[:, None] & mask_k[None, :]
+
+    if state_idx <= null_block_id:
+        for token_offset in tl.static_range(SPEC_QUERY_LEN):
+            token_valid = token_offset < query_len
+            tl.store(
+                out_ptr + (bos + token_offset) * stride_out_token + pid_h * V + offs_v,
+                tl.zeros([BV], dtype=tl.float32),
+                mask=token_valid & mask_v,
+            )
+        return
+
+    state_ptrs = (
+        state_ptr
+        + state_idx * stride_state_block
+        + pid_h * stride_state_head
+        + offs_v[:, None] * stride_state_v
+        + offs_k[None, :] * stride_state_k
+    )
+    state = tl.load(state_ptrs, mask=mask_state, other=0.0).to(tl.float32)
+    A = tl.exp(tl.load(A_log_ptr + pid_h).to(tl.float32))
+
+    for token_offset in tl.static_range(4):
+        token_valid = token_offset < query_len
+        token = bos + token_offset
+        q = tl.load(
+            q_ptr + token * stride_q_token + pid_h * K + offs_k,
+            mask=token_valid & mask_k,
+            other=0.0,
+        ).to(tl.float32)
+        k = tl.load(
+            k_ptr + token * stride_k_token + pid_h * K + offs_k,
+            mask=token_valid & mask_k,
+            other=0.0,
+        ).to(tl.float32)
+        v = tl.load(
+            v_ptr + token * stride_v_token + pid_h * V + offs_v,
+            mask=token_valid & mask_v,
+            other=0.0,
+        ).to(tl.float32)
+        raw_g = tl.load(
+            raw_g_ptr + token * stride_g_token + pid_h * K + offs_k,
+            mask=token_valid & mask_k,
+            other=0.0,
+        ).to(tl.float32)
+        raw_beta = tl.load(
+            raw_beta_ptr + token * stride_beta_token + pid_h,
+            mask=token_valid,
+            other=0.0,
+        ).to(tl.float32)
+
+        q *= tl.rsqrt(tl.sum(q * q) + 1e-6) * (K**-0.5)
+        dt_bias = tl.load(dt_bias_ptr + pid_h * K + offs_k, mask=mask_k, other=0.0).to(
+            tl.float32
+        )
+        updated_state, correction = _kda_recurrent_step(
+            state,
+            k,
+            v,
+            raw_g,
+            raw_beta,
+            dt_bias,
+            A,
+            lower_bound,
+            USE_LOWER_BOUND,
+        )
+        state = tl.where(token_valid, updated_state, state)
+
+        out = tl.sum(state * q[None, :], axis=1)
+        tl.store(
+            out_ptr + token * stride_out_token + pid_h * V + offs_v,
+            out,
+            mask=token_valid & mask_v,
+        )
+
+        correction_ptr = (
+            correction_cache_ptr
+            + pid_b * stride_correction_row
+            + pid_h * stride_correction_head
+            + token_offset * stride_correction_pos
+        )
+        tl.store(
+            correction_ptr + offs_v * stride_correction_dim,
+            correction,
+            mask=token_valid & mask_v,
+        )
+        if pid_v == 0:
+            kg_ptr = (
+                kg_cache_ptr
+                + pid_b * stride_kg_row
+                + pid_h * stride_kg_head
+                + token_offset * stride_kg_pos
+            )
+            tl.store(
+                kg_ptr + offs_k * stride_kg_dim,
+                k,
+                mask=token_valid & mask_k,
+            )
+            tl.store(
+                kg_ptr + (K + offs_k) * stride_kg_dim,
+                raw_g,
+                mask=token_valid & mask_k,
+            )
+
+    if query_len <= 4:
+        return
+    for token_offset in tl.static_range(4, SPEC_QUERY_LEN):
+        token_valid = token_offset < query_len
+        token = bos + token_offset
+        q = tl.load(
+            q_ptr + token * stride_q_token + pid_h * K + offs_k,
+            mask=token_valid & mask_k,
+            other=0.0,
+        ).to(tl.float32)
+        k = tl.load(
+            k_ptr + token * stride_k_token + pid_h * K + offs_k,
+            mask=token_valid & mask_k,
+            other=0.0,
+        ).to(tl.float32)
+        v = tl.load(
+            v_ptr + token * stride_v_token + pid_h * V + offs_v,
+            mask=token_valid & mask_v,
+            other=0.0,
+        ).to(tl.float32)
+        raw_g = tl.load(
+            raw_g_ptr + token * stride_g_token + pid_h * K + offs_k,
+            mask=token_valid & mask_k,
+            other=0.0,
+        ).to(tl.float32)
+        raw_beta = tl.load(
+            raw_beta_ptr + token * stride_beta_token + pid_h,
+            mask=token_valid,
+            other=0.0,
+        ).to(tl.float32)
+
+        q *= tl.rsqrt(tl.sum(q * q) + 1e-6) * (K**-0.5)
+        dt_bias = tl.load(dt_bias_ptr + pid_h * K + offs_k, mask=mask_k, other=0.0).to(
+            tl.float32
+        )
+        updated_state, correction = _kda_recurrent_step(
+            state,
+            k,
+            v,
+            raw_g,
+            raw_beta,
+            dt_bias,
+            A,
+            lower_bound,
+            USE_LOWER_BOUND,
+        )
+        state = tl.where(token_valid, updated_state, state)
+
+        out = tl.sum(state * q[None, :], axis=1)
+        tl.store(
+            out_ptr + token * stride_out_token + pid_h * V + offs_v,
+            out,
+            mask=token_valid & mask_v,
+        )
+
+        correction_ptr = (
+            correction_cache_ptr
+            + pid_b * stride_correction_row
+            + pid_h * stride_correction_head
+            + token_offset * stride_correction_pos
+        )
+        tl.store(
+            correction_ptr + offs_v * stride_correction_dim,
+            correction,
+            mask=token_valid & mask_v,
+        )
+        if pid_v == 0:
+            kg_ptr = (
+                kg_cache_ptr
+                + pid_b * stride_kg_row
+                + pid_h * stride_kg_head
+                + token_offset * stride_kg_pos
+            )
+            tl.store(
+                kg_ptr + offs_k * stride_kg_dim,
+                k,
+                mask=token_valid & mask_k,
+            )
+            tl.store(
+                kg_ptr + (K + offs_k) * stride_kg_dim,
+                raw_g,
+                mask=token_valid & mask_k,
+            )
+
+
 @dataclass(frozen=True, slots=True)
 class KDARecoverSSMRecords:
     """One KDA layer's RecoverSSM verify records.
@@ -691,7 +949,11 @@ def kda_recoverssm_verify(
     block_k = triton.next_power_of_2(key_dim)
     block_v = min(triton.next_power_of_2(value_dim), 32)
     grid = (triton.cdiv(value_dim, block_v), batch, num_heads)
-    _kda_recoverssm_verify_kernel[grid](
+    verify_kernel = _kda_recoverssm_verify_kernel
+    if (_GLM_KDA_VERIFY and spec_query_len == 6 and num_heads == 64
+            and key_dim == value_dim == 128):
+        verify_kernel = _glm_kda_verify_kernel
+    verify_kernel[grid](
         q,
         k,
         v,

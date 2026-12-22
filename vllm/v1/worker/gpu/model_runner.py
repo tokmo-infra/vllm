@@ -451,6 +451,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                             load_dummy_weights,
                         )
                     self.speculator.free_unused_weights(self.model)
+                    _install_d8(self.speculator, self.model)
         time_after_load = time.perf_counter()
 
         self.model_memory_usage = m.consumed_memory
@@ -2737,3 +2738,80 @@ def sort_batch_req_ids(
         num,
     )
     return sorted(num_tokens_per_req, key=key)
+
+
+def _install_d8(spec, target):
+    import os
+
+    if os.environ.get("GLM_D8") != "1" or os.environ.get("GLM53_C300_ROLE") != "d":
+        return
+    from vllm import _custom_ops as ops
+
+    if not (
+        type(spec).__name__ == "DFlash2Speculator"
+        and torch.cuda.get_device_capability() == (12, 0)
+        and ops.cutlass_scaled_mm_supports_fp8(120)
+    ):
+        return
+    model = spec.model
+    # Do not change a shared LM head module; attach its new weight only to
+    # this draft candidate processor. No re-quantization of target parameters.
+    target_ids = {id(t) for t in target.modules()}
+    candidates = [
+        layer
+        for l in model.model.layers
+        for layer in (l.mlp.gate_up_proj, l.mlp.down_proj)
+    ]
+    processor = model.candidate_logits_processor
+    if id(processor) in target_ids or processor.head_dtype not in (
+        None,
+        torch.bfloat16,
+    ):
+        return
+    for layer in candidates:
+        if (
+            layer.bias is not None
+            or id(layer) in target_ids
+            or layer.tp_size != 1
+            or not layer.return_bias
+        ):
+            return
+    for layer in [*candidates, model.lm_head]:
+        w = layer.weight
+        if (
+            w.dtype != torch.bfloat16
+            or not w.is_contiguous()
+            or w.ndim != 2
+            or any(n % 16 for n in w.shape)
+        ):
+            return
+
+    def install(layer, processor=None):
+        w = layer.weight
+        q, s = ops.scaled_fp8_quant(w, use_per_token_if_dynamic=True)
+
+        def gemm(x):
+            shape = x.shape
+            xx, xs = ops.scaled_fp8_quant(
+                x.reshape(-1, shape[-1]).contiguous(), use_per_token_if_dynamic=True
+            )
+            return ops.cutlass_scaled_mm(xx, q.t(), xs, s, torch.bfloat16).view(
+                *shape[:-1], q.shape[0]
+            )
+
+        if processor is not None:
+            orig = processor._apply_head
+
+            def head(h, x, bias):
+                if h is layer and bias is None and x.dtype == torch.bfloat16:
+                    return gemm(x)
+                return orig(h, x, bias)
+
+            processor._apply_head = head
+        else:
+            layer.forward = lambda x: (gemm(x), None)
+
+    for l in model.model.layers:
+        install(l.mlp.gate_up_proj)
+        install(l.mlp.down_proj)
+    install(model.lm_head, model.candidate_logits_processor)

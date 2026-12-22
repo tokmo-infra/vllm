@@ -20,6 +20,7 @@ LIFECYCLE = PROFILE / 'store-lifecycle'
 CONNECTOR = 'vllm/distributed/kv_transfer/kv_connector/v1/'
 STORE_ROOT = CONNECTOR + 'mooncake_store/'
 COMMON_CHANGES = frozenset({
+    'vllm/models/kimi_k3/nvidia/ops/recoverssm.py',
     'vllm/config/vllm.py',
     'vllm/v1/attention/backends/mla/flashinfer_mla_sparse.py',
     'vllm/v1/attention/backends/mla/indexer.py',
