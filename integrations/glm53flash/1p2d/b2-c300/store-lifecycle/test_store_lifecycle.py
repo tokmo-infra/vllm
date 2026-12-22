@@ -97,6 +97,7 @@ def testable_multi_connector():
                          n.target.id == '_unsafe_initialization' or
                          isinstance(n, ast.FunctionDef) and n.name in (
                              '__init__', 'shutdown', 'get_num_new_matched_tokens',
+                             'can_use_direct_local_hits',
                              'update_state_after_alloc', '_aggregate_request_finished')]
         nodes.append(node)
     class Connector:
@@ -131,6 +132,22 @@ class LookupRegression(unittest.TestCase):
         workers[0].get_num_new_matched_tokens.return_value = (1023, True)
         workers[1].get_num_new_matched_tokens.return_value = (None, False)
         return multi, workers
+
+    def test_divergent_hits_require_unambiguous_direct_receiver(self):
+        multi, (direct, store) = self.pair(self.direct, self.store)
+        direct.supports_divergent_local_hybrid_hits = True
+        store.connector_scheduler = Obj(enable_lookup=False)
+        self.assertTrue(multi.can_use_direct_local_hits(self.req))
+        store.connector_scheduler.enable_lookup = True
+        self.assertFalse(multi.can_use_direct_local_hits(self.req))
+        store.connector_scheduler.enable_lookup = False
+        direct.supports_divergent_local_hybrid_hits = False
+        self.assertFalse(multi.can_use_direct_local_hits(self.req))
+        direct.supports_divergent_local_hybrid_hits = True
+        for key in self.req.kv_transfer_params:
+            params = self.req.kv_transfer_params.copy()
+            del params[key]
+            self.assertFalse(multi.can_use_direct_local_hits(Obj(kv_transfer_params=params)))
 
     def test_direct_does_not_wait_for_store_but_both_retire(self):
         multi, (direct, store) = self.pair(self.direct, self.store)

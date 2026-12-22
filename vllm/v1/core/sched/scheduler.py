@@ -729,7 +729,13 @@ class Scheduler(SchedulerInterface):
         self, request: Request, max_cache_hit_length: int | None = None
     ) -> tuple[KVCacheBlocks, int, int, bool]:
         connector = self.connector
-        if connector is not None and connector.supports_divergent_local_hybrid_hits:
+        if connector is not None and (
+            connector.supports_divergent_local_hybrid_hits
+            or (
+                hasattr(connector, "can_use_direct_local_hits")
+                and connector.can_use_direct_local_hits(request)
+            )
+        ):
             return self.kv_cache_manager.get_computed_blocks_for_connector(
                 request, max_cache_hit_length
             )

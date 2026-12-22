@@ -264,6 +264,27 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             c.supports_divergent_local_hybrid_hits for c in self._connectors
         )
 
+    def can_use_direct_local_hits(self, request: "Request") -> bool:
+        """Only the direct reader can consume divergent local group hits.
+
+        A second Store child with lookup enabled must still be able to take
+        over on a direct miss, so keep its common prefix in that case.
+        """
+        if not self._direct_before_store:
+            return False
+        direct, store = self._connectors
+        params = request.kv_transfer_params
+        return bool(
+            params
+            and params.get("do_remote_prefill")
+            and params.get("remote_engine_id")
+            and params.get("remote_bootstrap_addr")
+            and params.get("transfer_id")
+            and direct.supports_divergent_local_hybrid_hits
+            and store.connector_scheduler is not None
+            and not store.connector_scheduler.enable_lookup
+        )
+
     @property
     def supports_transfer_polling(self) -> bool:
         return bool(self._connectors) and all(
