@@ -1658,6 +1658,23 @@ guide: |
   `VLLM_SSM_CONV_STATE_LAYOUT=DS`: NIXL transfers the Kimi Delta Attention conv state in three
   reads, which needs that layout, and the NIXL connector refuses to start without it.
 
+  ### Adaptive prefill with a shared token budget
+
+  To use the default scheduler, omit `--scheduler-cls`. With chunked prefill
+  enabled, set these flags on the prefill workers only. Leave decode unchanged.
+
+  ```text
+  --max-num-batched-tokens 32768 \
+  --long-prefill-token-threshold 1024 \
+  --long-prefill-token-threshold-adaptive
+  ```
+
+  All prompt lengths share one budget. A lone request can use the full step.
+  For `N > 1` running and waiting requests combined, the per-request chunk cap
+  is `max(1024, 32768 // N)` tokens. The cap is 8192 at four requests and
+  1024 at 32 or more. The scheduler reserves no minimum per request. Remaining
+  budget and cache block alignment can reduce the actual chunk size.
+
   ## KV cache offloading
 
   The **Simple** option on the KV Offload row adds `SimpleCPUOffloadConnector`, a host-DRAM
