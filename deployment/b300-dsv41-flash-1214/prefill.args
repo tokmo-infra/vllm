@@ -1,0 +1,3 @@
+--max-num-batched-tokens 16384
+--long-prefill-token-threshold 1024
+--long-prefill-token-threshold-adaptive
