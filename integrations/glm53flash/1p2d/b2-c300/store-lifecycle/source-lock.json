@@ -18,6 +18,6 @@
   },
   "p": {
     "vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/worker.py": "53bac8dc9eeec191f2cfcb0b5a14b6b94aae5741141870c20dbc86df847092fd",
-    "vllm/v1/core/sched/scheduler.py": "05e5a3c3b433a81260967786ac96135c6b915a65df0258c20a1b11cda70b784d"
+    "vllm/v1/core/sched/scheduler.py": "161fc6aa7f6260a25ef106c4826b20faf7e31bfba64f96754e95e8b272a4fd39"
   }
 }

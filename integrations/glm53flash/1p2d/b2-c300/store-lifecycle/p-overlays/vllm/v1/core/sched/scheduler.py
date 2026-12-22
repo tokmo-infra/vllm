@@ -187,6 +187,11 @@ class Scheduler(SchedulerInterface):
             if self.scheduler_config.max_num_scheduled_tokens is not None
             else self.scheduler_config.max_num_batched_tokens
         )
+        # Optional, P-only, local operator configuration. No file I/O by default.
+        self._prefill_policy_path = os.getenv("GLM53_PREFILL_POLICY_FILE")
+        self._prefill_refresh_at = 0.0
+        self._prefill_cap = 0
+        self._prefer_short = False
         self.adaptive_long_prefill_threshold = (
             self.scheduler_config.long_prefill_token_threshold_adaptive
         )
@@ -907,6 +912,11 @@ class Scheduler(SchedulerInterface):
             if self.scheduler_config.enable_chunked_prefill and num_eligible_reqs > 1
             else 0
         )
+        prefer_short = False
+        if long_prefill_token_threshold and self._prefill_policy_path:
+            self._refresh_prefill_policy(scheduled_timestamp)
+            long_prefill_token_threshold = self._prefill_cap or long_prefill_token_threshold
+            prefer_short = self._prefer_short
         if long_prefill_token_threshold > 0 and self.adaptive_long_prefill_threshold:
             # Floor the cap at a fair share of the input budget so it never
             # cuts a request below max_num_batched_tokens / num requests.
@@ -967,6 +977,8 @@ class Scheduler(SchedulerInterface):
                 - request.num_computed_tokens
             )
             cap = long_prefill_token_threshold if grant is None else grant
+            if cap and prefer_short and getattr(request, "_glm_bulk", False):
+                cap = min(cap, self.scheduler_config.long_prefill_token_threshold)
             if 0 < cap < num_new_tokens:
                 num_new_tokens = cap
             num_new_tokens = min(
@@ -1208,6 +1220,8 @@ class Scheduler(SchedulerInterface):
         fallback = "other_queue"
         # Next, schedule the WAITING requests.
         if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
+            if prefer_short and not defer_prefills and token_budget > 0:
+                self._order_by_remaining_prefill()
             if self.cache_aware_window and not defer_prefills:
                 self._reorder_waiting_by_cached_prefix()
 
@@ -1559,6 +1573,10 @@ class Scheduler(SchedulerInterface):
 
                     # Never apply a prompt grant to a cache-hit decode step.
                     cap = long_prefill_token_threshold
+                    if (cap and num_new_tokens > input_budget + self.scheduler_config.max_num_batched_tokens * 4
+                            and prefer_short and not pad_spec_decode):
+                        request._glm_bulk = True
+                        cap = min(cap, self.scheduler_config.long_prefill_token_threshold)
                     if grant is not None and not pad_spec_decode and num_new_tokens > 1:
                         cap = grant
                     if 0 < cap < num_new_tokens:
@@ -3138,6 +3156,83 @@ class Scheduler(SchedulerInterface):
             self.async_kv_waiting.add_request(request)
         else:
             self.waiting.add_request(request)
+
+    def _refresh_prefill_policy(self, now: float) -> None:
+        """A missing, malformed or oversize file restores the startup policy."""
+        if now < self._prefill_refresh_at:
+            return
+        self._prefill_refresh_at = now + 0.25
+        self._prefer_short = False
+        self._prefill_cap = 0
+        try:
+            with open(self._prefill_policy_path, "rb") as stream:
+                raw = stream.read(65)
+        except OSError:
+            return
+        parts = raw.split()
+        if (
+            len(raw) > 64
+            or not parts
+            or parts[1:] not in ([], [b"short"])
+            or not parts[0].isdigit()
+        ):
+            return
+        cap = int(parts[0])
+        if 0 < cap <= self.scheduler_config.max_num_batched_tokens:
+            self._prefill_cap = cap
+            self._prefer_short = len(parts) == 2
+
+    def _order_by_remaining_prefill(self) -> None:
+        """Bounded, stable short-work-first. Hints never satisfy a real lookup."""
+        if (
+            self.policy != SchedulingPolicy.FCFS
+            or len(self.waiting) < 2
+            or not self.cache_config.enable_prefix_caching
+            or self.cache_aware_window
+            or self.async_kv_waiting
+            or self.kv_holding_waiting
+        ):
+            return
+        head = []
+        for req in itertools.islice(self.waiting, 8):
+            if (
+                req.priority != 0
+                or req.status != RequestStatus.WAITING
+                or req.num_computed_tokens
+                or req.resumable
+                or req.num_preemptions
+                or req.has_encoder_inputs
+                or req.skip_reading_external_kv
+                or req.lora_request is not None
+                or getattr(req, "_glm_bypass", 0) >= 4
+            ):
+                break
+            head.append(req)
+        if len(head) < 2:
+            return
+
+        def cost(req):
+            n = getattr(req, "_glm_work", None)
+            if n is None:
+                n = max(
+                    1,
+                    req.num_prompt_tokens
+                    - self.kv_cache_manager.get_num_cached_tokens(req),
+                )
+                req._glm_work = n
+            return (n + 255) // 256
+
+        order = sorted(head, key=cost)
+        if order == head:
+            return
+        # Count each overtaking peer. Never allow an unlimited sequence of
+        # new arrivals to bypass a cold head. Keep the untouched suffix in O(1).
+        for i, req in enumerate(head):
+            jumps = sum(cost(t) < cost(req) for t in head[i + 1 :])
+            req._glm_bypass = getattr(req, "_glm_bypass", 0) + jumps
+            self.waiting.pop_request()
+        for req in reversed(order):
+            self.waiting.prepend_request(req)
 
     def _reorder_waiting_by_cached_prefix(self) -> None:
         """Move waiting requests with a cached prefix to the front of the window.
