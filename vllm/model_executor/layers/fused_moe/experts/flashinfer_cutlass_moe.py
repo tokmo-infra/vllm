@@ -66,6 +66,116 @@ def is_valid_flashinfer_cutlass_fused_moe(
     return True
 
 
+import ctypes as _ct
+import os as _os
+
+_LOCAL_BANK = {}
+
+
+def _setup_local(ex, layer):
+    if (
+        _os.getenv("GLM_LOCAL_MOE") != "1"
+        or _os.getenv("GLM53_C300_ROLE") != "d"
+        or ex.ep_size != 8
+    ):
+        return
+    from vllm.model_executor.layers.fused_moe.glm53_nvfp4 import _eligible
+
+    if (
+        not _eligible(ex, layer, local_only=True)
+        or not ex.quant_config.is_scale_swizzled
+    ):
+        return
+    dev = layer.w13_weight.device
+    if dev not in _LOCAL_BANK:
+        try:
+            fn = _ct.CDLL("/opt/glm53-c300/local_sm120.so").run_local
+        except (OSError, AttributeError):
+            logger.warning_once("GLM SM120 local kernel unavailable; using FlashInfer")
+            return
+        fn.argtypes = [
+            _ct.POINTER(_ct.c_void_p),
+            _ct.c_int,
+            _ct.c_int,
+            _ct.c_int,
+            _ct.c_void_p,
+        ]
+        fn.restype = _ct.c_int
+
+        def buf(size):
+            return torch.empty(size, device=dev, dtype=torch.uint8)
+
+        # The single forward stream reuses this across layers. Do not enable with DBO.
+        cap = 896
+        nr = cap * 8
+        ws = [
+            buf(cap * 256),
+            buf(nr * 4),
+            buf((1 + 36 + (nr + 63) // 64) * 16),
+            buf(nr * 1024),
+            buf(nr * 128),
+            buf(nr * 8192),
+        ]
+        _LOCAL_BANK[dev] = (fn, ws)
+    ex._local64 = _LOCAL_BANK[dev]
+    ex._local_a2 = ex.a2_gscale.reshape(-1).expand(36).contiguous()
+
+
+def _local_apply(ex, x, sf, ids, prob, w13, w2, out):
+    m = x.shape[0]
+    if m < 32 or m > 896 or m % 8 or sf is None:
+        return False
+    fn, ws = ex._local64
+    ids = ids.to(torch.int32)
+    values = [
+        x,
+        sf,
+        ids,
+        prob,
+        w13,
+        ex.w1_scale,
+        ex.g1_alphas,
+        w2,
+        ex.w2_scale,
+        ex.g2_alphas,
+        ex._local_a2,
+        *ws,
+        out,
+    ]
+    if (
+        x.shape != (m, 2048)
+        or ids.shape != (m, 8)
+        or prob.shape != ids.shape
+        or out.shape != (m, 4096)
+        or x.element_size() != 1
+        or sf.numel() * sf.element_size() < ((m + 127) // 128) * 128 * 256
+        or w13.shape != (36, 4096, 2048)
+        or w2.shape != (36, 4096, 1024)
+        or ex.w1_scale.numel() != 36 * 4096 * 256
+        or ex.w2_scale.numel() != 36 * 4096 * 128
+        or ex.w1_scale.dtype != torch.float8_e4m3fn
+        or ex.w2_scale.dtype != torch.float8_e4m3fn
+        or w13.element_size() != 1
+        or w2.element_size() != 1
+        or out.dtype != torch.bfloat16
+        or prob.dtype != torch.float32
+        or any(
+            v.dtype != torch.float32 or v.numel() != 36
+            for v in (ex.g1_alphas, ex.g2_alphas, ex._local_a2)
+        )
+        or any(
+            not v.is_contiguous() or v.device != x.device or v.data_ptr() % 16
+            for v in values
+        )
+    ):
+        return False
+    ptr = (_ct.c_void_p * 18)(*(v.data_ptr() for v in values))
+    rc = fn(ptr, m, ex.ep_rank, 15, torch.cuda.current_stream(x.device).cuda_stream)
+    if rc:
+        raise RuntimeError("GLM local MoE CUDA error " + str(rc))
+    return True
+
+
 class FlashInferExperts(mk.FusedMoEExpertsModular):
     @staticmethod
     def prepare_fp8_weights(
@@ -106,6 +216,7 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
             from vllm.model_executor.layers.fused_moe.glm53_nvfp4 import bind_native
 
             bind_native(self, layer)
+            _setup_local(self, layer)
 
     def __init__(
         self,
@@ -402,6 +513,15 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
             fc1_expert_weights = w1
             fc2_expert_weights = w2
 
+        if (
+            hasattr(self, "_local64")
+            and activation == MoEActivation.SILU
+            and not apply_router_weight_on_input
+            and _local_apply(
+                self, hidden_states, a1q_scale, topk_ids, topk_weights, w1, w2, output
+            )
+        ):
+            return
         _ = flashinfer_cutlass_fused_moe(
             input=hidden_states,
             token_selected_experts=topk_ids.to(torch.int),

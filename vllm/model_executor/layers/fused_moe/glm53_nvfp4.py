@@ -70,8 +70,8 @@ def configure_peer_kernel(device):
     _PEER_KERNEL[group] = use
 
 
-def _eligible(experts, layer):
-    if os.environ.get("VLLM_GLM53_NVFP4_FUSED_MOE") != "1":
+def _eligible(experts, layer, *, local_only=False):
+    if not local_only and os.environ.get("VLLM_GLM53_NVFP4_FUSED_MOE") != "1":
         return False
     mc = experts.moe_config
     pc = mc.moe_parallel_config

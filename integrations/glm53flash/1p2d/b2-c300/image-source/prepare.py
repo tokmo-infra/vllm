@@ -20,6 +20,9 @@ LIFECYCLE = PROFILE / 'store-lifecycle'
 CONNECTOR = 'vllm/distributed/kv_transfer/kv_connector/v1/'
 STORE_ROOT = CONNECTOR + 'mooncake_store/'
 COMMON_CHANGES = frozenset({
+    'vllm/model_executor/kernels/linear/nvfp4/flashinfer.py',
+    'vllm/model_executor/layers/fused_moe/experts/flashinfer_cutlass_moe.py',
+    'vllm/model_executor/layers/fused_moe/glm53_nvfp4.py',
     'vllm/models/kimi_k3/nvidia/ops/recoverssm.py',
     'vllm/config/vllm.py',
     'vllm/v1/attention/backends/mla/flashinfer_mla_sparse.py',
@@ -171,6 +174,10 @@ def main():
     dockerfile = LIFECYCLE / 'Dockerfile.qa' if args.lifecycle_qa else HERE / 'Dockerfile'
     if pins is not None:
         dockerfile = LIFECYCLE / 'Dockerfile.native'
+        kernel = LIFECYCLE / 'local_sm120.cu'
+        if digest(kernel) != 'd9d85a6babe248471413214c6d93e131e09725556fae0797ccf58d53b4617e1f':
+            raise ValueError('GLM SM120 kernel source drift')
+        shutil.copyfile(kernel, payload / kernel.name)
         native_dest = args.destination / 'native'
         native_dest.mkdir()
         for name, sha in pins.items():

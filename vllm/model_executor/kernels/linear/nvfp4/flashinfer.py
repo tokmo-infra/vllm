@@ -172,6 +172,17 @@ class FlashInferCuteDslNvFp4LinearKernel(NvFp4LinearKernel):
         return out.view(*qa.orig_shape[:-1], output_size)
 
 
+import os as _low4_os
+
+_LOW4_MODE = (
+    _low4_os.getenv("GLM_LOW4_B12", "0")
+    if _low4_os.getenv("GLM53_C300_ROLE") == "d"
+    else "0"
+)
+_LOW4_DENSE = _LOW4_MODE in ("dense", "both")
+_LOW4_SHARED = _LOW4_MODE in ("shared", "both")
+
+
 class FlashInferCutlassNvFp4LinearKernel(NvFp4LinearKernel):
     """NVFP4 GEMM via FlashInfer's CUTLASS wrapper."""
 
@@ -225,7 +236,30 @@ class FlashInferCutlassNvFp4LinearKernel(NvFp4LinearKernel):
             layer.weight_scale,
             layer.alpha,
             qa.orig_dtype,
-            backend="cutlass",
+            backend=(
+                "b12x"
+                if (
+                    (_LOW4_DENSE or _LOW4_SHARED)
+                    and not torch.compiler.is_compiling()
+                    and current_platform.is_device_capability(120)
+                    and qa.data.shape[0] in (6, 12, 18, 24, 48)
+                    and (
+                        (
+                            _LOW4_DENSE
+                            and (
+                                (output_size == 24576 and qa.data.shape[1] == 2048)
+                                or (output_size == 4096 and qa.data.shape[1] == 6144)
+                            )
+                        )
+                        or (
+                            _LOW4_SHARED
+                            and output_size == 4096
+                            and qa.data.shape[1] in (1024, 2048)
+                        )
+                    )
+                )
+                else "cutlass"
+            ),
         )
 
         out = slice_nvfp4_output(out, output_size)
