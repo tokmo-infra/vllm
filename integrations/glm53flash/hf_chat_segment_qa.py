@@ -463,6 +463,25 @@ class Candidate(unittest.TestCase):
             )
         )
 
+    def test_boolean_thinking_preserves_ids_and_reuses_segments(self):
+        messages = [{"role": "user", "content": "修复函数 / cache " * 4096}]
+        for value in (True, False):
+            request = ChatCompletionRequest(
+                chat_template_kwargs={"thinking": value, "enable_thinking": value}
+            )
+            expected = self.chat(self.off, request=request, messages=messages)
+            self.assertEqual(expected, self.chat(request=request, messages=messages))
+            before = self.cache.snapshot()["reused_tokens"]
+            self.assertEqual(expected, self.chat(request=request, messages=messages))
+            self.assertGreater(self.cache.snapshot()["reused_tokens"], before)
+        before = self.cache.snapshot()["reused_tokens"]
+        request = ChatCompletionRequest(chat_template_kwargs={"thinking": "false"})
+        self.assertEqual(
+            self.chat(self.off, request=request, messages=messages),
+            self.chat(request=request, messages=messages),
+        )
+        self.assertEqual(self.cache.snapshot()["reused_tokens"], before)
+
     def test_long_real_ids_tools_and_default_online_false(self):
         for text in (
             " hello" * 198_960,
@@ -642,9 +661,19 @@ class Candidate(unittest.TestCase):
             ChatCompletionRequest(chat_template_kwargs={"truncation": False}),
         ):
             with self.subTest(request=request):
-                self.assertEqual(
-                    self.chat(self.off, request=request), self.chat(request=request)
-                )
+                # Newer HF versions reject control-token sanitization on
+                # tokenize=False. Both paths must preserve that exact error.
+                try:
+                    expected = self.chat(self.off, request=request)
+                except VLLMValidationError as exc:
+                    self.assertEqual(request.chat_template_kwargs,
+                                     {"sanitize_control_tokens": True})
+                    self.assertIn("requires `tokenize=True`", str(exc))
+                    with self.assertRaises(VLLMValidationError) as ctx:
+                        self.chat(request=request)
+                    self.assertEqual(str(ctx.exception), str(exc))
+                else:
+                    self.assertEqual(expected, self.chat(request=request))
         for kws in (
             dict(return_token_offsets=True),
             dict(truncate_prompt_tokens=12),

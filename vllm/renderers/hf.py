@@ -975,6 +975,7 @@ def _apply_hf_chat_template(
             segment is not None
             and tokenize is True
             and resolved_kwargs.get("return_dict") is False
+            and type(kwargs.get("thinking", True)) is bool
             and kwargs.keys() <= _GLM_CHAT_JINJA_KWARGS
         ):
             rendered = apply(False)
@@ -1004,6 +1005,7 @@ _GLM_CHAT_JINJA_KWARGS = frozenset(
         "continue_final_message",
         "reasoning_effort",
         "enable_thinking",
+        "thinking",
     }
 )
 # Cannot be constructed by JSON; removed before TokensPrompt is built.
@@ -1519,6 +1521,7 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
             and bool(salt)
             and cache is not None
             and not prompt_embeds_tensors
+            and type(chat_template_kwargs.get("thinking", True)) is bool
             and chat_template_kwargs.keys()
             <= _GLM_CHAT_JINJA_KWARGS | {"tools", "chat_template", "tokenize"}
         )

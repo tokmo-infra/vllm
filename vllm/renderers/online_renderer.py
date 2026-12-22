@@ -915,7 +915,9 @@ class OnlineRenderer:
                 and not request.echo
                 and not request.return_prompt_text
                 and request.chat_template is None
-                and set(request.chat_template_kwargs or {}) <= {"enable_thinking"}
+                and set(request.chat_template_kwargs or {})
+                <= {"enable_thinking", "thinking"}
+                and type((request.chat_template_kwargs or {}).get("thinking", True)) is bool
                 and tok_params._supports_hf_chat_segments()
             ):
                 chat_params = replace(
