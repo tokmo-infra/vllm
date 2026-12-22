@@ -793,6 +793,7 @@ class Scheduler(SchedulerInterface):
         req_to_new_blocks: dict[str, KVCacheBlocks] = {}
         num_scheduled_tokens: dict[str, int] = {}
         token_budget = self.max_num_scheduled_tokens
+        share = getattr(self, "_prefill_share", None)
         spec = self.vllm_config.speculative_config
         draft_slots = spec.max_num_new_slots_for_drafting if spec is not None else 0
         input_budget = self.scheduler_config.max_num_batched_tokens
@@ -886,6 +887,11 @@ class Scheduler(SchedulerInterface):
             num_new_tokens = min(
                 num_new_tokens, token_budget, input_budget - draft_slots
             )
+            if share is not None:
+                num_new_tokens = min(
+                    num_new_tokens,
+                    share.limit(request, request.num_computed_tokens, token_budget),
+                )
 
             # Make sure the input position does not exceed the max model len.
             # This is necessary when using spec decoding.
@@ -1067,6 +1073,8 @@ class Scheduler(SchedulerInterface):
             req_to_new_blocks[request_id] = new_blocks
             num_scheduled_tokens[request_id] = num_new_tokens
             token_budget -= num_new_tokens
+            if share is not None:
+                share.charge(request, request.num_computed_tokens, num_new_tokens)
             input_budget -= num_new_tokens + draft_slots
             req_index += 1
             drafts_needed = drafts_needed or not self._drafts_unused(
@@ -1177,6 +1185,14 @@ class Scheduler(SchedulerInterface):
                     # No running slot or token budget left: start async KV loads
                     # only, which take neither until their KV has arrived.
                     request_queue = self.async_kv_waiting
+                elif (
+                    self._pause_state == PauseState.UNPAUSED
+                    and not defer_prefills
+                    and num_running < self.max_num_active_reqs
+                    and (probe := getattr(self, "_can_probe_waiting", None))
+                    and probe(num_async_kv_loads)
+                ):
+                    request_queue = self.waiting
                 else:
                     break
                 if not request_queue or (
@@ -1428,6 +1444,14 @@ class Scheduler(SchedulerInterface):
                     break
                 else:
                     request_token_budget = min(token_budget, input_budget - draft_slots)
+                    if share is not None:
+                        request_token_budget = min(
+                            request_token_budget,
+                            share.limit(request, num_computed_tokens, token_budget),
+                        )
+                        if not request_token_budget:
+                            skip_request(request_queue)
+                            continue
                     if did_prefix_cache_lookup:
                         # Fresh admission: local and/or sync external hit.
                         num_replay_tokens = self._mark_prefix_replay(
@@ -1738,6 +1762,8 @@ class Scheduler(SchedulerInterface):
                 )
                 num_scheduled_tokens[request_id] = num_new_tokens
                 token_budget -= num_new_tokens
+                if share is not None:
+                    share.charge(request, num_computed_tokens, num_new_tokens)
                 input_budget -= num_new_tokens + draft_slots
                 request.status = RequestStatus.RUNNING
                 request.num_computed_tokens = num_computed_tokens
