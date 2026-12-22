@@ -231,13 +231,15 @@ class MooncakeStoreCoordinator:
         block_hashes: Sequence[BlockHash],
         max_length: int,
         cached_block_pool: ExternalCachedBlockPool,
+        *,
+        request_end: int | None = None,
     ) -> tuple[tuple[list[bool], ...], int]:
         """Returns `(load_mask_per_group, hit_length)`. `mask[g][i]` is True iff
         group `g` populates physical block `i` (e.g. SWA and Mamba tail-only);
         recv-side callers skip False slots.
         """
         blocks_per_group, hit_length = self._find_hit_blocks(
-            block_hashes, max_length, cached_block_pool
+            block_hashes, max_length, cached_block_pool, request_end=request_end
         )
         masks = tuple(
             [blk is not cached_block_pool.null_block for blk in blocks]
@@ -249,6 +251,8 @@ class MooncakeStoreCoordinator:
         self,
         block_hashes: Sequence[BlockHash],
         token_len: int,
+        *,
+        request_end: int | None = None,
     ) -> tuple[list[bool], ...]:
         """Per-group load masks: `mask[g][i]` is True iff group `g`'s
         spec would populate physical block `i` at length `token_len`
@@ -258,6 +262,7 @@ class MooncakeStoreCoordinator:
             block_hashes,
             token_len,
             ExternalCachedBlockPool(self.hash_block_size),
+            request_end=request_end,
         )
         return masks
 
@@ -358,6 +363,8 @@ class MooncakeStoreCoordinator:
         block_hashes: Sequence[BlockHash],
         max_length: int,
         cached_block_pool: ExternalCachedBlockPool,
+        *,
+        request_end: int | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
         """Converge registered managers' hits as in HybridKVCacheCoordinator."""
         alignment_tokens = (
@@ -365,6 +372,8 @@ class MooncakeStoreCoordinator:
             if self.enable_partial_hash_hits
             else self.lcm_block_size
         )
+        # Never allow an inconsistent end to shorten the required tail.
+        window_end = request_end if request_end is not None and request_end >= max_length else None
         if len(self.attention_groups) == 1:
             manager_config, block_size, group_ids = self.attention_groups[0]
             manager_cls = manager_config.manager_cls
@@ -376,6 +385,7 @@ class MooncakeStoreCoordinator:
                 block_size=block_size,
                 manager_config=manager_config,
                 alignment_tokens=alignment_tokens,
+                num_request_tokens=window_end,
             )
             num_groups = len(self.kv_cache_groups)
             blocks_by_group: list[list[KVCacheBlock]] = [[] for _ in range(num_groups)]
@@ -409,6 +419,9 @@ class MooncakeStoreCoordinator:
                     block_size=block_size,
                     manager_config=manager_config,
                     alignment_tokens=alignment_tokens,
+                    # DFlash reads a window relative to the final target token.
+                    # A shorter candidate hit must never move that window back.
+                    num_request_tokens=window_end,
                 )
                 curr_hit_length = _new_hit_length
                 for gid, blocks in zip(group_ids, hit_blocks, strict=True):

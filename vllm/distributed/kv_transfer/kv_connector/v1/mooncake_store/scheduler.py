@@ -362,6 +362,7 @@ class MooncakeStoreScheduler:
             can_load=False,
             tail_key_boundaries=lookup_result.tail_key_boundaries,
             intermediate_checkpoint=lookup_result.intermediate_checkpoint,
+            request_end=request.num_tokens,
         )
 
         return need_to_allocate, self.load_async

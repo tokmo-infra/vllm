@@ -229,6 +229,7 @@ class LoadSpec:
     token_len: int = 0
     tail_key_boundaries: tuple[TailKeyBoundary, ...] = ()
     intermediate_checkpoint: bool = False
+    request_end: int | None = None
 
 
 @dataclass(slots=True)

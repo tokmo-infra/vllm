@@ -364,7 +364,7 @@ class StoreLifecycleTest(unittest.TestCase):
             with self.subTest(boundary=boundary):
                 thread = Recv.__new__(Recv)
                 thread.block_size = 64
-                thread.coord = Obj(load_mask=lambda *_: [[True]])
+                thread.coord = Obj(load_mask=lambda *_,request_end: [[True]])
                 thread.group_participates = [True]
                 thread.token_databases = [Obj(
                     store_layout=Obj(block_size=64), hash_block_size=64,
@@ -374,7 +374,7 @@ class StoreLifecycleTest(unittest.TestCase):
                 thread.set_failed_request = failed.append
                 thread._load_request(Obj(req_id='bad-tail', block_hashes=[b'good', b'other'],
                     load_spec=Obj(token_len=64, vllm_cached_tokens=0,
-                                  intermediate_checkpoint=False,
+                                  request_end=None, intermediate_checkpoint=False,
                                   tail_key_boundaries=[Obj(group_id=0, num_tokens=boundary)])))
                 self.assertEqual(failed, ['bad-tail'])
 
@@ -392,14 +392,14 @@ class StoreLifecycleTest(unittest.TestCase):
                  prepare_values=lambda *_: ([[i] for i in range(6)], [[64]] * 6, list(range(1, 7))))
         req = Obj(req_id='split', block_ids=[list(range(1, 7))], block_hashes=list('abcdef'),
                   load_spec=Obj(token_len=384, vllm_cached_tokens=0, tail_key_boundaries=[],
-                                intermediate_checkpoint=False))
+                                request_end=None, intermediate_checkpoint=False))
         for outcome, expected, ncall in [('ok', [], 3), ('partial', [[5, 6, 1]], 2),
                                           ('exception', [[4, 5, 6, 1]], 2),
                                           ('short', [[5, 6, 1]], 2), ('zero', [[5, 6, 1]], 2),
                                           ('retry_short', [[5, 6, 1]], 2)]:
             with self.subTest(outcome=outcome), patch.dict(NS, {n:deps[n] for n in names | {'envs', 'LEASE_EXPIRED'}}):
                 t=Recv.__new__(Recv); t.tp_rank=1; t.block_size=64
-                t.coord=Obj(load_mask=lambda *_:[[True]*6]); t.group_participates=[True]
+                t.coord=Obj(load_mask=lambda *_,request_end:[[True]*6]); t.group_participates=[True]
                 t.usable_disk_offload_buffer_budget_bytes=t.disk_offload_buffer_budget_bytes=24576
                 t.token_databases=[Obj(store_layout=st, process_tokens=lambda *_:[
                     (64*i, 64*(i+1), h) for i,h in enumerate(req.block_hashes)])]
@@ -432,7 +432,7 @@ class StoreLifecycleTest(unittest.TestCase):
 
     def empty(self, *, has_external, intermediate, hma, fails, invalid_plan=False):
         req = Obj(req_id='case', block_ids=([19, 4],), block_hashes=[], load_spec=Obj(
-            token_len=128, intermediate_checkpoint=intermediate,
+            token_len=128, request_end=192, intermediate_checkpoint=intermediate,
             vllm_cached_tokens=0 if has_external else 128, tail_key_boundaries=(),
         ))
         thread = Recv.__new__(Recv)
@@ -447,7 +447,8 @@ class StoreLifecycleTest(unittest.TestCase):
         thread.set_failed_request = failed.append
         thread._add_load_error_block_ids = invalid.extend
 
-        def load_mask(*_):
+        def load_mask(*_, request_end):
+            self.assertEqual(request_end, None if intermediate else 192)
             if invalid_plan:
                 raise ValueError('synthetic planning error')
             return ()
