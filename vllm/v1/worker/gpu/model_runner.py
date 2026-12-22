@@ -1983,6 +1983,24 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             allow_skip_drafts=scheduler_output.skip_drafts,
         )
 
+        if (
+            not dummy_run
+            and not is_profile
+            and self.adaptive_verification is not None
+            and self.adaptive_verification._glm_adaptive
+            and self.pcp_manager is None
+            and batch_req_state is not None
+            and batch_req_state.decode_graph_eligible
+            and not batch_req_state.is_prefilling_np.any()
+            and scheduler_output.scheduled_spec_decode_tokens
+            and batch_desc.cg_mode == CUDAGraphMode.FULL
+            and num_toks < batch_desc.num_tokens
+        ):
+            num_toks = self.adaptive_verification.glm_fill(
+                num_reqs, num_toks, batch_desc.num_tokens
+            )
+            batch_req_state = batch_req_state._replace(num_tokens=num_toks)
+
         if batch_desc.num_tokens == 0:
             # All DP ranks have zero tokens to run.
             empty_output = self.kv_connector.no_forward(scheduler_output)

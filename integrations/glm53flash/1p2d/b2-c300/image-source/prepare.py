@@ -20,6 +20,12 @@ LIFECYCLE = PROFILE / 'store-lifecycle'
 CONNECTOR = 'vllm/distributed/kv_transfer/kv_connector/v1/'
 STORE_ROOT = CONNECTOR + 'mooncake_store/'
 COMMON_CHANGES = frozenset({
+    'vllm/config/vllm.py',
+    'vllm/v1/attention/backends/mla/flashinfer_mla_sparse.py',
+    'vllm/v1/attention/backends/mla/indexer.py',
+    'vllm/v1/worker/gpu/model_runner.py',
+    'vllm/v1/worker/gpu/spec_decode/acceptance_estimator.py',
+    'vllm/v1/worker/gpu/spec_decode/adaptive_verification.py',
     'vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/coordinator.py',
     'vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/data.py',
     CONNECTOR + 'base.py', CONNECTOR + 'multi_connector.py',

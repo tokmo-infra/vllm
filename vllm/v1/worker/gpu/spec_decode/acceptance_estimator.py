@@ -39,6 +39,10 @@ def _accumulate_kernel(
         tl.int64
     )
 
+    # A -1 slot denotes graph padding, not a position in persistent state.
+    # Mask BEFORE pointer arithmetic, including feature and prediction reads.
+    req_mask = req_mask & (req_state_block >= 0)
+    req_state_block = tl.where(req_mask, req_state_block, 0)
     num_sampled = tl.load(num_sampled_ptr + req_block, mask=req_mask, other=0).to(
         tl.int64
     )
@@ -97,6 +101,7 @@ def _refit_kernel(
     NUM_SPECULATIVE_STEPS: tl.constexpr,
     L2: tl.constexpr,
     DAMPING: tl.constexpr,
+    TRUST: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     k = tl.arange(0, BLOCK)
@@ -137,6 +142,11 @@ def _refit_kernel(
         (tl.abs(step_w) < float("inf")) & (w + step_w >= 0.0), step_w, 0.0
     )
     # Update the shared slope.
+    if TRUST:
+        # The feature is limited to +/-40: cap each refit slope change
+        # to at most two units of log-odds across this input range.
+        step_w = tl.minimum(0.05, tl.maximum(-0.05, step_w))
+        step_w = tl.minimum(1.0, w + step_w) - w
     new_w = w + step_w
 
     # Solve for the per-position intercept deltas, Δβₖ, in the same system.
@@ -146,7 +156,15 @@ def _refit_kernel(
     # Mask out non-finite steps.
     step_bias = tl.where(tl.abs(step_bias) < float("inf"), step_bias, 0.0)
     # Update the per-position intercepts.
+    if TRUST:
+        # A near-zero diagonal can yield a finite, but unusable step of
+        # thousands. Do not permanently saturate the sigmoid. The wider
+        # initial steps still allow low-temperature confident draft scores.
+        limit = tl.where(tl.abs(bias) < 6.0, 6.0, 2.5)
+        step_bias = tl.maximum(-limit, tl.minimum(limit, step_bias))
     new_bias = bias + step_bias
+    if TRUST:
+        new_bias = tl.maximum(-40.0, tl.minimum(40.0, new_bias))
 
     tl.store(slope_ptr, new_w)
     tl.store(intercepts_ptr + k, new_bias, mask=mask)
@@ -379,6 +397,13 @@ class OnlineAcceptanceEstimator:
         self.device = device
         self._steps_since_refit = 0
         self._refits = 0
+        import os
+
+        self._trust_enabled = (
+            os.getenv("GLM53_C300_ROLE") == "d"
+            and os.getenv("GLM_TRUST3") == "1"
+            and num_speculative_steps == 5
+        )
         self._accumulate_block_r = max(256, triton.next_power_of_2(max_num_reqs))
 
         # The learned coefficients used for predicting acceptance.
@@ -490,6 +515,7 @@ class OnlineAcceptanceEstimator:
             NUM_SPECULATIVE_STEPS=self.num_speculative_steps,
             L2=self.L2,
             DAMPING=self.DAMPING_OBSERVATIONS,
+            TRUST=self._trust_enabled,
             BLOCK=triton.next_power_of_2(self.num_speculative_steps),
         )
 

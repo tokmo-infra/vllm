@@ -939,6 +939,17 @@ def _supports_varlen_paged_mqa_logits() -> bool:
 
 
 def _supports_flattened_device_query_lens() -> bool:
+    import os
+
+    # On SM120 we use flattened one-row queries. The adaptive branch uses
+    # GPU decode_lens for both seq length and block-table repeat_interleave.
+    if (
+        os.environ.get("GLM_AV2") == "1"
+        and os.environ.get("GLM53_C300_ROLE") == "d"
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability(120)
+    ):
+        return True
     return (
         current_platform.is_cuda()
         and current_platform.is_device_capability_family(90)

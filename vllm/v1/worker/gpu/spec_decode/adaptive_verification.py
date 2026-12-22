@@ -67,6 +67,9 @@ def _assign_draft_token_budget_kernel(
     capacities_ptr,
     # [max_num_reqs * num_steps]
     survival_ptr,
+    total_ptr,
+    prompt_ptr,
+    lag_gain,
     num_reqs,
     draft_budget,
     NUM_STEPS: tl.constexpr,
@@ -81,6 +84,14 @@ def _assign_draft_token_budget_kernel(
         req_state_idx = tl.load(idx_mapping_ptr + reqs, mask=mask, other=0)
         capacity = tl.load(capacities_ptr + reqs, mask=mask, other=0)
         survival = tl.full([BLOCK_REQS], 1.0, tl.float32)
+        if total_ptr is not None:
+            length = tl.load(total_ptr + req_state_idx, mask=mask, other=0)
+            prompt = tl.load(prompt_ptr + req_state_idx, mask=mask, other=0)
+            done = (length - prompt).to(tl.float32)
+            avg = tl.sum(done, axis=0) / num_reqs
+            priority = tl.exp2(
+                tl.maximum(-2.0, tl.minimum(2.0, (avg - done) * lag_gain))
+            )
         for step in tl.static_range(NUM_STEPS):
             prob = tl.load(
                 confidence_probs_ptr + req_state_idx * confidence_probs_stride + step,
@@ -88,7 +99,14 @@ def _assign_draft_token_budget_kernel(
                 other=0.0,
             )
             survival *= prob
-            bits = tl.where(step < capacity, survival.to(tl.int32, bitcast=True), -1)
+            score = survival
+            if total_ptr is not None:
+                # Always place the first two ahead of the flexible slots.
+                if step < 2:
+                    score = 16.0 + survival * priority
+                else:
+                    score = (survival + 0.0625) * priority
+            bits = tl.where(step < capacity, score.to(tl.int32, bitcast=True), -1)
             tl.store(survival_ptr + reqs * NUM_STEPS + step, bits, mask=mask)
     tl.debug_barrier()
 
@@ -131,6 +149,9 @@ def assign_draft_token_budget(
     capacities: torch.Tensor,
     draft_budget: int,
     survival: torch.Tensor,
+    total=None,
+    prompt=None,
+    gain=0.0,
 ) -> None:
     """Admit the globally best `draft_budget` draft slots, in place.
 
@@ -151,6 +172,9 @@ def assign_draft_token_budget(
         idx_mapping,
         capacities,
         survival,
+        total,
+        prompt,
+        gain,
         idx_mapping.shape[0],
         draft_budget,
         NUM_STEPS=num_steps,
@@ -236,6 +260,27 @@ class AdaptiveVerificationManager:
     ):
         self.req_states = req_states
         self.num_speculative_steps = req_states.num_speculative_steps
+        import os
+
+        # Keep the CPU estimator for non-GLM, TP and host-admission paths.
+        self._glm_adaptive = (
+            os.getenv("GLM_AV2") == "1"
+            and os.getenv("GLM53_C300_ROLE") == "d"
+            and self.num_speculative_steps == 5
+            and num_bonus_tokens == 1
+            and not copy_admitted_drafts_to_host
+            and get_tp_group().world_size == 1
+        )
+        self._glm_skip_stale = (
+            self._glm_adaptive and os.getenv("GLM_AV2_SKIP_STALE") == "1"
+        )
+        self._glm_draining = False
+        self._fair = False
+        self._glm_width = 30
+        self._gain = 0.03
+        self._glm_smooth = os.getenv("GLM_SMOOTH") == "1"
+        self._glm_config_dir = os.getenv("GLM53_VERIFY_POLICY_DIR")
+        self._glm_next_read = 0.0
         device = req_states.device
         self._copy_stream = new_d2h_stream(device)
 
@@ -304,6 +349,9 @@ class AdaptiveVerificationManager:
         )
 
     def add_request(self, req_idx: int) -> None:
+        if self._glm_skip_stale:
+            self._confidence_probs[req_idx].fill_(1.0)
+            return
         self._stale_confidences[self._stale_idx].np[req_idx].fill(1.0)
         for i, resets in enumerate(self._pending_resets):
             if i != self._stale_idx:
@@ -384,6 +432,11 @@ class AdaptiveVerificationManager:
         """Publish this step's raw confidences for the ranking kernel and start
         copying them to the CPU, where a later step's budget reads them."""
         num_reqs = input_batch.num_reqs
+        if self._glm_skip_stale:
+            self._confidence_probs[input_batch.idx_mapping] = confidence_probs[
+                :num_reqs
+            ]
+            return
         ready_idx = (self._stale_idx + 1) % len(self._stale_confidences)
         with gpu_sync_allowed():
             self._copy_events[ready_idx].synchronize()
@@ -431,32 +484,10 @@ class AdaptiveVerificationManager:
             dtype=np.int32,
             count=num_reqs,
         )
-        stale_confidences = self._stale_confidences[self._stale_idx].np[slots]
-        survival_probability = np.cumprod(stale_confidences.astype(np.float64), axis=1)
-        steps = np.arange(self.num_speculative_steps)
-        valid = steps[None, :] < scheduled_drafts[:, None]
-        scores = np.sort(survival_probability[valid])[::-1]
         num_non_draft_tokens_total = int(num_non_draft_tokens.sum())
         max_draft_budget = min(
             int(scheduled_drafts.sum()),
             max(0, self._max_total_logits - num_reqs * self.num_bonus_tokens),
-        )
-        scores = scores[:max_draft_budget]
-        draft_cost_ms, verify_cost_ms = self.cost_tables
-        num_sampling_requests = np.count_nonzero(
-            self.req_states.num_computed_tokens_np[slots] + num_non_draft_tokens
-            >= self.req_states.prefill_len.np[slots]
-        )
-        num_tokens_to_estimated_accepted_tokens = np.concatenate(
-            ([num_sampling_requests], num_sampling_requests + np.cumsum(scores))
-        )
-        costs = (
-            draft_cost_ms[len(req_ids)]
-            + verify_cost_ms[
-                num_non_draft_tokens_total : num_non_draft_tokens_total
-                + max_draft_budget
-                + 1
-            ]
         )
         num_drafts_per_req = {
             req_id: int(num_drafts)
@@ -466,7 +497,63 @@ class AdaptiveVerificationManager:
             req_id: int(num_tokens)
             for req_id, num_tokens in zip(req_ids, num_non_draft_tokens, strict=True)
         }
-        draft_budget = int(np.argmax(num_tokens_to_estimated_accepted_tokens / costs))
+        if self._glm_skip_stale:
+            draft_budget = max_draft_budget
+        else:
+            stale_confidences = self._stale_confidences[self._stale_idx].np[slots]
+            survival_probability = np.cumprod(
+                stale_confidences.astype(np.float64), axis=1
+            )
+            steps = np.arange(self.num_speculative_steps)
+            valid = steps[None, :] < scheduled_drafts[:, None]
+            scores = np.sort(survival_probability[valid])[::-1]
+            scores = scores[:max_draft_budget]
+            draft_cost_ms, verify_cost_ms = self.cost_tables
+            num_sampling_requests = np.count_nonzero(
+                self.req_states.num_computed_tokens_np[slots] + num_non_draft_tokens
+                >= self.req_states.prefill_len.np[slots]
+            )
+            num_tokens_to_estimated_accepted_tokens = np.concatenate(
+                ([num_sampling_requests], num_sampling_requests + np.cumsum(scores))
+            )
+            costs = (
+                draft_cost_ms[len(req_ids)]
+                + verify_cost_ms[
+                    num_non_draft_tokens_total : num_non_draft_tokens_total
+                    + max_draft_budget
+                    + 1
+                ]
+            )
+            draft_budget = int(
+                np.argmax(num_tokens_to_estimated_accepted_tokens / costs)
+            )
+        self._fair = False
+        if self._glm_adaptive:
+            # Keep all five under low load. Limit aggregate work, not the
+            # per-request rank: only DFlash2's GPU confidence kernel picks slots.
+            if (scheduled_drafts == 5).all() and (num_non_draft_tokens == 1).all():
+                if num_reqs > 8 or num_reqs <= 6:
+                    self._glm_draining = num_reqs > 8
+                smooth = num_reqs in (7, 8) and self._glm_draining and self._glm_smooth
+                if num_reqs <= 8 and not smooth:
+                    draft_budget = max_draft_budget
+                else:
+                    if self._glm_config_dir:
+                        self._refresh_glm_budget()
+                    self._fair = True
+                    draft_budget = min(
+                        max_draft_budget,
+                        (max(self._glm_width, 20) * num_reqs + 5) // 10,
+                    )
+                    if smooth:
+                        # Flat between the K5 small shape (36 rows) and N=9.
+                        next_shape = 9 + (max(20, self._glm_width) * 9 + 5) // 10
+                        draft_budget = min(
+                            max_draft_budget, max(36, next_shape) - num_reqs
+                        )
+            else:
+                # Mixed batches keep the original scheduled split, including prefill.
+                draft_budget = max_draft_budget
         # Rank-local confidences must not select different TP execution sizes.
         draft_budget = get_tp_group().broadcast_object(draft_budget, src=0)
         self._batch_budget = (
@@ -475,6 +562,46 @@ class AdaptiveVerificationManager:
             draft_budget,
         )
         return sum(num_non_draft_tokens_per_req.values()) + draft_budget
+
+    def _refresh_glm_budget(self) -> None:
+        import time
+        from pathlib import Path
+
+        now = time.monotonic()
+        if now < self._glm_next_read:
+            return
+        self._glm_next_read = now + 0.5
+
+        def read(name: str, low: int, high: int) -> int:
+            try:
+                with (Path(self._glm_config_dir) / name).open("rb") as f:
+                    raw = f.read(17)
+                value = int(raw)
+                if len(raw) <= 16 and low <= value <= high:
+                    return value
+            except (ValueError, OSError):
+                pass
+            return 30
+
+        self._glm_width = read("glm2width", 20, 45)
+        self._gain = read("glm2gain", 0, 100) / 1000
+
+    def glm_fill(self, n, planned, padded):
+        # Only applies to full five-draft rows from this iteration. No CPU
+        # view of GPU-chosen per-request lengths is needed at this point.
+        batch = self._batch_budget
+        if not batch or not getattr(self, "_fair", False) or padded <= planned:
+            return planned
+        drafts, base, budget = batch
+        if len(base) != n or planned != n + budget:
+            return planned
+        limit = min(
+            padded, self._max_total_logits, n * (self.num_speculative_steps + 1)
+        )
+        if limit > planned:
+            self._batch_budget = (drafts, base, limit - n)
+            return limit
+        return planned
 
     def compact_batch(
         self,
@@ -553,6 +680,13 @@ class AdaptiveVerificationManager:
                     capacities,
                     draft_budget,
                     self._draft_survival,
+                    self.req_states.total_len.gpu
+                    if getattr(self, "_fair", False)
+                    else None,
+                    self.req_states.prompt_len.gpu
+                    if getattr(self, "_fair", False)
+                    else None,
+                    getattr(self, "_gain", 0.0),
                 )
                 # Equal totals alone do not ensure identical request boundaries.
                 get_tp_group().broadcast(capacities, src=0)

@@ -302,6 +302,29 @@ class FlashInferMLASparseMetadataBuilder(
     metadata_cls = FlashInferMLASparseMetadata
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
 
+    @classmethod
+    def get_varlen_cudagraph_max_query_len(cls, vllm_config, kv_cache_spec):
+        # SM120 GLM NVFP4 reads physical slots/counts independently per row;
+        # common metadata uses device query_start_loc, including zero-length padding.
+        import os
+        from vllm.config.glm_mla_kv import is_glm_next_nope
+
+        pc = vllm_config.parallel_config
+        if (
+            os.getenv("GLM_AV2") == "1"
+            and os.getenv("GLM53_C300_ROLE") == "d"
+            and current_platform.is_device_capability(120)
+            and vllm_config.cache_config.cache_dtype in ("nvfp4", "glm_nvfp4_mla")
+            and is_glm_next_nope(vllm_config.model_config.hf_text_config)
+            and pc.tensor_parallel_size
+            == pc.prefill_context_parallel_size
+            == pc.decode_context_parallel_size
+            == 1
+            and vllm_config.num_speculative_tokens == 5
+        ):
+            return max_decode_query_len(vllm_config)
+        return None
+
     def __init__(
         self,
         kv_cache_spec: AttentionSpec,

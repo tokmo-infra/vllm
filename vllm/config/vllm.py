@@ -850,6 +850,16 @@ class VllmConfig:
             self.compilation_config.max_decode_cudagraph_capture_tokens
             or max_requests * decode_query_len,
         )
+        import os
+
+        if os.getenv("GLM_AV2") == "1" and os.getenv("GLM53_C300_ROLE") == "d":
+            grid = current_platform.get_varlen_decode_cudagraph_capture_grid(
+                max_tokens, False
+            )
+            extra = set(range(6, 49, 6)) | set(range(12, 129, 4))
+            return validate_cudagraph_capture_grid(
+                sorted(set(grid) | {n for n in extra if n <= max_tokens}), max_tokens
+            )
         return validate_cudagraph_capture_grid(
             current_platform.get_varlen_decode_cudagraph_capture_grid(
                 max_tokens, self.performance_mode == "interactivity"
