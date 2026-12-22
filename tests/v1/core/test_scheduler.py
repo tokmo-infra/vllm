@@ -7722,3 +7722,32 @@ def test_glm_share_1536(monkeypatch):
     batch = sched.schedule().num_scheduled_tokens
     assert sum(batch.get(k, 0) for k in ids) >= 768
     assert sum(batch.values()) == 1536
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_full_batch_preserves_ready_wait_probe(monkeypatch, async_scheduling):
+    """The extra KV probe must leave the ready-wait tracker intact."""
+    from unittest.mock import Mock
+
+    from vllm.v1.core.sched.prefill_share import Elastic, ElasticAsyncScheduler
+
+    monkeypatch.setenv("VLLM_ALLOW_LONG_MAX_MODEL_LEN", "1")
+    sched = create_scheduler(
+        max_model_len=65536,
+        max_num_seqs=24,
+        block_size=64,
+        max_num_batched_tokens=1536,
+        long_prefill_token_threshold=512,
+        scheduler_cls=ElasticAsyncScheduler if async_scheduling else Elastic,
+        async_scheduling=async_scheduling,
+        skip_tokenizer_init=True,
+        num_blocks=20000,
+    )
+    sched.scheduler_config.max_num_inflight_kv_loads = 0
+    tracker = Mock(ready={"other": 1})
+    sched.ready_wait_probe = tracker
+    for req in create_requests(3, num_tokens=49152, block_size=64):
+        sched.add_request(req)
+    batch = sched.schedule()
+    assert batch.total_num_scheduled_tokens == 1536
+    tracker.missed.assert_called_once_with(batch.num_scheduled_tokens, {}, "token_budget")

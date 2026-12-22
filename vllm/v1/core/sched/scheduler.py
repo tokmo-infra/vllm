@@ -1189,8 +1189,10 @@ class Scheduler(SchedulerInterface):
                     self._pause_state == PauseState.UNPAUSED
                     and not defer_prefills
                     and num_running < self.max_num_active_reqs
-                    and (probe := getattr(self, "_can_probe_waiting", None))
-                    and probe(num_async_kv_loads)
+                    and (
+                        can_probe_waiting := getattr(self, "_can_probe_waiting", None)
+                    )
+                    and can_probe_waiting(num_async_kv_loads)
                 ):
                     request_queue = self.waiting
                 else:
