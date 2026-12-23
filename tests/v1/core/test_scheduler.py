@@ -7580,157 +7580,11 @@ def test_diffusion_read_deferral_keeps_a_longer_pp_wait():
     assert read.next_decode_eligible_step == 7
 
 
-def test_share_ready_prefills(monkeypatch):
-    """Four running chunks must leave half the next step for ready S/M work."""
-    from vllm.v1.core.sched.prefill_share import Elastic
-
-    monkeypatch.setenv("VLLM_ALLOW_LONG_MAX_MODEL_LEN", "1")
-    sched = create_scheduler(
-        max_model_len=65536,
-        max_num_batched_tokens=16384,
-        long_prefill_token_threshold=8192,
-        scheduler_cls=Elastic,
-        skip_tokenizer_init=True,
-        num_blocks=20000,
-    )
-    for req in create_requests(4, num_tokens=49152):
-        sched.add_request(req)
-    assert sched.schedule().total_num_scheduled_tokens == 16384
-    ids = ["s1", "s2", "s3"]
-    for req in create_requests(3, num_tokens=8192, req_ids=ids):
-        sched.add_request(req)
-    batch = sched.schedule(throttle_prefills=True).num_scheduled_tokens
-    assert sum(batch[k] for k in ids if k in batch) >= 8192
-    assert sum(batch.values()) == 16384
-    sched.finish_requests(ids, RequestStatus.FINISHED_ABORTED)
-    assert sched.schedule().total_num_scheduled_tokens == 16384
-
-
-@pytest.mark.parametrize(("length", "limit"), [(65536, 8192), (131072, 2048)])
-def test_sparse_hit_during_long_prefills(monkeypatch, length, limit):
-    """Bound the long batch while an async prefix loads and on its first step."""
-    from tests.v1.kv_connector.unit.utils import MockKVConfig
-    from vllm.v1.core.sched.prefill_share import Elastic
-
-    monkeypatch.setenv("VLLM_ALLOW_LONG_MAX_MODEL_LEN", "1")
-    sched = create_scheduler(
-        max_model_len=length,
-        max_num_batched_tokens=16384,
-        long_prefill_token_threshold=8192,
-        scheduler_cls=Elastic,
-        skip_tokenizer_init=True,
-        use_kv_connector=MockKVConfig(matched_tokens=16384, is_async=True),
-        num_blocks=36000,
-    )
-    ids = ["a", "b"]
-    for req in create_requests(len(ids), num_tokens=length, req_ids=ids):
-        sched.add_request(req)
-    load = sched.schedule()
-    sched.update_from_output(
-        load,
-        ModelRunnerOutput(
-            req_ids=[], kv_connector_output=KVConnectorOutput(finished_recving=set(ids))
-        ),
-    )
-    assert sched.schedule().total_num_scheduled_tokens == 16384
-    (hit,) = create_requests(1, num_tokens=16896, req_ids=["hit"])
-    sched.add_request(hit)
-    load = sched.schedule()
-    assert hit.status == RequestStatus.WAITING_FOR_REMOTE_KVS
-    sched.update_from_output(load, ModelRunnerOutput(req_ids=ids))
-    pending = sched.schedule()
-    sched.update_from_output(
-        pending,
-        ModelRunnerOutput(
-            req_ids=ids, kv_connector_output=KVConnectorOutput(finished_recving={"hit"})
-        ),
-    )
-    mixed = sched.schedule().num_scheduled_tokens
-    assert mixed["hit"] == 512
-    assert load.total_num_scheduled_tokens <= limit
-    assert pending.total_num_scheduled_tokens <= limit
-    assert 0 < sum(mixed[k] for k in ids) <= limit
-    sched.finish_requests("hit", RequestStatus.FINISHED_STOPPED)
-    assert sched.schedule().total_num_scheduled_tokens == 16384
-
-
-@pytest.mark.parametrize("async_scheduling", [False, True])
-def test_prefill_handoff(monkeypatch, async_scheduling):
-    """Do not queue a full XL forward between P's last chunk and KV dispatch."""
-    from vllm.v1.core.sched.prefill_share import ElasticAsyncScheduler, Elastic
-
-    monkeypatch.setenv("VLLM_ALLOW_LONG_MAX_MODEL_LEN", "1")
-    sched = create_scheduler(
-        max_model_len=131072,
-        max_num_batched_tokens=16384,
-        long_prefill_token_threshold=8192,
-        scheduler_cls=ElasticAsyncScheduler if async_scheduling else Elastic,
-        async_scheduling=async_scheduling,
-        skip_tokenizer_init=True,
-        num_blocks=36000,
-    )
-    for req in create_requests(4, num_tokens=131072, max_tokens=1):
-        sched.add_request(req)
-    assert sched.schedule().total_num_scheduled_tokens == 16384
-    params = SamplingParams(
-        max_tokens=1,
-        extra_args={
-            "kv_transfer_params": {"do_remote_decode": True, "transfer_id": "t"}
-        },
-    )
-    (hit,) = create_requests(1, num_tokens=512, req_ids=["hit"], sampling_params=params)
-    sched.add_request(hit)
-    mixed = sched.schedule().num_scheduled_tokens
-    assert mixed["hit"] == 512
-    assert sum(mixed.values()) - mixed["hit"] == 2048
-    if async_scheduling:
-        # The engine can enqueue another forward before the result arrives.
-        assert sched.schedule().total_num_scheduled_tokens == 2048
-    sched.finish_requests("hit", RequestStatus.FINISHED_LENGTH_CAPPED)
-    dispatch = sched.schedule()
-    assert "hit" in dispatch.finished_req_ids
-    assert 0 < dispatch.total_num_scheduled_tokens <= 4096
-    # No permanent cap when only XL work remains.
-    for _ in range(8):
-        batch = sched.schedule()
-        assert batch.total_num_scheduled_tokens > 0
-    assert batch.total_num_scheduled_tokens == 16384
-
-
-def test_glm_share_1536(monkeypatch):
-    """Three long chunks must not consume the short prompt share."""
-    from vllm.v1.core.sched.prefill_share import Elastic
-
-    monkeypatch.setenv("VLLM_ALLOW_LONG_MAX_MODEL_LEN", "1")
-    sched = create_scheduler(
-        max_model_len=65536,
-        max_num_seqs=24,
-        block_size=64,
-        max_num_batched_tokens=1536,
-        long_prefill_token_threshold=512,
-        scheduler_cls=Elastic,
-        skip_tokenizer_init=True,
-        num_blocks=20000,
-    )
-    assert not sched.adaptive_long_prefill_threshold
-    for req in create_requests(3, num_tokens=49152, block_size=64):
-        sched.add_request(req)
-    assert sched.schedule().total_num_scheduled_tokens == 1536
-    ids = ["s1", "s2"]
-    for req in create_requests(2, num_tokens=512, req_ids=ids, block_size=64):
-        sched.add_request(req)
-    batch = sched.schedule().num_scheduled_tokens
-    assert sum(batch.get(k, 0) for k in ids) >= 768
-    assert sum(batch.values()) == 1536
-
-
 @pytest.mark.parametrize("async_scheduling", [False, True])
 def test_full_batch_preserves_ready_wait_probe(monkeypatch, async_scheduling):
     """The extra KV probe must leave the ready-wait tracker intact."""
     from unittest.mock import Mock
 
-    from vllm.v1.core.sched.prefill_share import Elastic, ElasticAsyncScheduler
-
     monkeypatch.setenv("VLLM_ALLOW_LONG_MAX_MODEL_LEN", "1")
     sched = create_scheduler(
         max_model_len=65536,
@@ -7738,7 +7592,6 @@ def test_full_batch_preserves_ready_wait_probe(monkeypatch, async_scheduling):
         block_size=64,
         max_num_batched_tokens=1536,
         long_prefill_token_threshold=512,
-        scheduler_cls=ElasticAsyncScheduler if async_scheduling else Elastic,
         async_scheduling=async_scheduling,
         skip_tokenizer_init=True,
         num_blocks=20000,

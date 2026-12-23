@@ -58,6 +58,15 @@ WANTED = {
                         '_request', '_wait_for_socket'},
 }
 module = ast.parse(SOURCE.read_bytes())
+if any(isinstance(n, ast.Name) and n.id == 'MOONCAKE_NO_AVAILABLE_HANDLE'
+       for n in ast.walk(module)):
+    NS['MOONCAKE_NO_AVAILABLE_HANDLE'] = ast.literal_eval(next(
+        n.value for n in module.body if isinstance(n, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == 'MOONCAKE_NO_AVAILABLE_HANDLE'
+                for t in n.targets)))
+if any(isinstance(n, ast.FunctionDef) and n.name == '_retry_transient_reads'
+       for n in ast.walk(module)):
+    WANTED['KVCacheStoreRecvingThread'].add('_retry_transient_reads')
 classes = []
 for node in module.body:
     if isinstance(node, ast.ClassDef) and node.name in WANTED:

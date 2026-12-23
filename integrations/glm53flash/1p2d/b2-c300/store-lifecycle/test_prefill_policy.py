@@ -3,21 +3,21 @@
 
 import ast
 import itertools
-import tempfile
 import unittest
 from collections import deque
 from pathlib import Path
 from types import SimpleNamespace as Obj
 
-RequestStatus = Obj(WAITING=1)
+RequestStatus = Obj(WAITING=1, RUNNING=2, PREEMPTED=3, WAITING_FOR_REMOTE_KVS=4)
 SchedulingPolicy = Obj(FCFS=1)
+PauseState = Obj(UNPAUSED=1)
 source = Path(__file__).parent / "p-overlays/vllm/v1/core/sched/scheduler.py"
 tree = ast.parse(source.read_bytes())
 methods = [
     f
     for f in ast.walk(tree)
     if isinstance(f, ast.FunctionDef)
-    and f.name in ("_order_by_remaining_prefill", "_refresh_prefill_policy")
+    and f.name in ("_order_by_remaining_prefill", "_bulk_prefill_cap")
 ]
 exec(compile(ast.Module(methods, []), str(source), "exec"))
 
@@ -25,6 +25,9 @@ exec(compile(ast.Module(methods, []), str(source), "exec"))
 class Queue(deque):
     pop_request = deque.popleft
     prepend_request = deque.appendleft
+
+    def peek_request(self):
+        return self[0]
 
 
 def item(n, cached=0):
@@ -55,6 +58,31 @@ def scheduler(*requests):
 
 
 class PolicyTest(unittest.TestCase):
+    def test_refill_preserves_peers_and_bounds_pressure(self):
+        s = scheduler(item(20000), item(20000))
+        s.scheduler_config = Obj(long_prefill_token_threshold=512, max_num_batched_tokens=1536)
+        s.running = []
+        s.max_num_active_reqs = 24
+        s.num_waiting_for_streaming_input = 0
+        s._pause_state = PauseState.UNPAUSED
+        s.adaptive_long_prefill_threshold = True
+        self.assertEqual(_bulk_prefill_cap(s, 1536, None), 768)
+        s.running.append(s.waiting.popleft())
+        self.assertEqual(_bulk_prefill_cap(s, 1536, 0), 768)
+        self.assertEqual(_bulk_prefill_cap(s, 768, None), 768)
+        s.waiting[0] = item(256)
+        self.assertEqual(_bulk_prefill_cap(s, 1536, 0), 1280)
+        s.waiting.clear()
+        self.assertEqual(_bulk_prefill_cap(s, 1280, 0), 1280)
+        s.waiting.extend([item(20000), item(20000)])
+        self.assertEqual(_bulk_prefill_cap(s, 1536, 0), 512)
+        s.waiting.clear()
+        s.async_kv_waiting.append(item(1000))
+        self.assertEqual(_bulk_prefill_cap(s, 1536, 0), 512)
+        s.async_kv_waiting.clear()
+        s.waiting.extend(item(128) for _ in range(9))
+        self.assertEqual(_bulk_prefill_cap(s, 1536, 0), 512)
+
     def test_short_remaining_and_stable_ties(self):
         cold, hot, small = item(16000), item(140128, 140000), item(64)
         s = scheduler(cold, hot, small)
@@ -81,35 +109,6 @@ class PolicyTest(unittest.TestCase):
             s = scheduler(head, item(16))
             _order_by_remaining_prefill(s)
             self.assertIs(s.waiting[0], head)
-
-    def test_reload_and_restore(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "cap"
-            s = Obj(
-                _prefill_policy_path=path,
-                _prefill_refresh_at=0,
-                scheduler_config=Obj(max_num_batched_tokens=1536),
-            )
-            path.write_text("1536 short")
-            _refresh_prefill_policy(s, 1)
-            self.assertTrue(s._prefer_short)
-            path.write_text("512")
-            _refresh_prefill_policy(s, 1.1)
-            self.assertEqual(s._prefill_cap, 1536)
-            _refresh_prefill_policy(s, 1.3)
-            self.assertEqual(s._prefill_cap, 512)
-            self.assertFalse(s._prefer_short)
-            for now, val in enumerate(
-                ("9999 short", "768 short garbage", "0", "word", "x" * 70, None), 2
-            ):
-                if val is None:
-                    path.unlink()
-                else:
-                    path.write_text(val)
-                _refresh_prefill_policy(s, now)
-                self.assertEqual(s._prefill_cap, 0)
-                self.assertFalse(s._prefer_short)
-
 
 if __name__ == "__main__":
     unittest.main()

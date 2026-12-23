@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
-import os
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable
@@ -187,11 +186,6 @@ class Scheduler(SchedulerInterface):
             if self.scheduler_config.max_num_scheduled_tokens is not None
             else self.scheduler_config.max_num_batched_tokens
         )
-        # Optional, P-only, local operator configuration. No file I/O by default.
-        self._prefill_policy_path = os.getenv("GLM53_PREFILL_POLICY_FILE")
-        self._prefill_refresh_at = 0.0
-        self._prefill_cap = 0
-        self._prefer_short = False
         self.adaptive_long_prefill_threshold = (
             self.scheduler_config.long_prefill_token_threshold_adaptive
         )
@@ -841,6 +835,53 @@ class Scheduler(SchedulerInterface):
         return _FcfsPrefillGrants(head.request_id, tail.request_id, fair,
                                  head_left < fair, tail_left, draft_slots)
 
+    def _bulk_prefill_cap(self, budget: int, running_idx: int | None) -> int:
+        """Share otherwise unused P tokens without revisiting allocated KV.
+
+        The current request is either running[running_idx] or waiting[0].
+        Only look ahead at unscheduled peers. A WAITING prompt may still
+        hit remote KV, so never treat a sorting hint as a verified hit.
+        """
+        base = self.scheduler_config.long_prefill_token_threshold
+        if (
+            budget <= base or not self.adaptive_long_prefill_threshold
+            or self.policy != SchedulingPolicy.FCFS
+            or self._pause_state != PauseState.UNPAUSED or self.cache_aware_window
+            or self.kv_holding_waiting or self.async_kv_waiting
+            or self.num_waiting_for_streaming_input
+        ):
+            return base
+        start = len(self.running) if running_idx is None else running_idx + 1
+        skip = int(running_idx is None)
+        slots = max(0, self.max_num_active_reqs - len(self.running))
+        # Preserve the base chunk under contention. Bound the work even
+        # when many tiny requests are queued or the queue is overloaded.
+        if len(self.running) - start + min(slots, len(self.waiting)) - skip > 8:
+            return base
+        peers = itertools.chain(
+            itertools.islice(self.running, start, None),
+            itertools.islice(self.waiting, skip, slots),
+        )
+        bulk = 1
+        for peer in peers:
+            if (peer.status not in (RequestStatus.RUNNING, RequestStatus.WAITING)
+                    or peer.resumable or peer.has_encoder_inputs or peer.lora_request):
+                return base
+            left = peer.num_prompt_tokens - peer.num_computed_tokens
+            if left <= 0:
+                return base
+            if left > base and (
+                getattr(peer, "_glm_bulk", False)
+                or (peer.status == RequestStatus.WAITING
+                    and left > 5 * self.scheduler_config.max_num_batched_tokens)
+            ):
+                bulk += 1
+            else:
+                budget -= left
+            if budget <= base * bulk:
+                return base
+        return budget // bulk
+
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
         # NOTE(woosuk) on the scheduling algorithm:
@@ -912,17 +953,10 @@ class Scheduler(SchedulerInterface):
             if self.scheduler_config.enable_chunked_prefill and num_eligible_reqs > 1
             else 0
         )
-        prefer_short = False
-        if long_prefill_token_threshold and self._prefill_policy_path:
-            self._refresh_prefill_policy(scheduled_timestamp)
-            long_prefill_token_threshold = self._prefill_cap or long_prefill_token_threshold
-            prefer_short = self._prefer_short
-        if long_prefill_token_threshold > 0 and self.adaptive_long_prefill_threshold:
-            # Floor the cap at a fair share of the input budget so it never
-            # cuts a request below max_num_batched_tokens / num requests.
-            long_prefill_token_threshold = max(
-                long_prefill_token_threshold, input_budget // num_eligible_reqs
-            )
+        # The P overlay always prioritizes short remaining work. Only bulk
+        # prompts compete for the base chunk; peers can consume unused tokens.
+        if long_prefill_token_threshold:
+            long_prefill_token_threshold = self.scheduler_config.max_num_batched_tokens
 
         prefill_grants = (
             self._plan_fcfs_prefill(
@@ -977,8 +1011,13 @@ class Scheduler(SchedulerInterface):
                 - request.num_computed_tokens
             )
             cap = long_prefill_token_threshold if grant is None else grant
-            if cap and prefer_short and getattr(request, "_glm_bulk", False):
-                cap = min(cap, self.scheduler_config.long_prefill_token_threshold)
+            if cap and getattr(request, "_glm_bulk", False):
+                bulk_cap = self.scheduler_config.long_prefill_token_threshold
+                if not draft_slots:
+                    bulk_cap = self._bulk_prefill_cap(
+                        min(token_budget, input_budget), req_index
+                    )
+                cap = min(cap, bulk_cap)
             if 0 < cap < num_new_tokens:
                 num_new_tokens = cap
             num_new_tokens = min(
@@ -1220,7 +1259,7 @@ class Scheduler(SchedulerInterface):
         fallback = "other_queue"
         # Next, schedule the WAITING requests.
         if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
-            if prefer_short and not defer_prefills and token_budget > 0:
+            if long_prefill_token_threshold and not defer_prefills and token_budget > 0:
                 self._order_by_remaining_prefill()
             if self.cache_aware_window and not defer_prefills:
                 self._reorder_waiting_by_cached_prefix()
@@ -1574,9 +1613,12 @@ class Scheduler(SchedulerInterface):
                     # Never apply a prompt grant to a cache-hit decode step.
                     cap = long_prefill_token_threshold
                     if (cap and num_new_tokens > input_budget + self.scheduler_config.max_num_batched_tokens * 4
-                            and prefer_short and not pad_spec_decode):
+                            and not pad_spec_decode):
                         request._glm_bulk = True
-                        cap = min(cap, self.scheduler_config.long_prefill_token_threshold)
+                        bulk_cap = self.scheduler_config.long_prefill_token_threshold
+                        if not draft_slots and request_queue is self.waiting:
+                            bulk_cap = self._bulk_prefill_cap(request_token_budget, None)
+                        cap = min(cap, bulk_cap)
                     if grant is not None and not pad_spec_decode and num_new_tokens > 1:
                         cap = grant
                     if 0 < cap < num_new_tokens:
@@ -3156,31 +3198,6 @@ class Scheduler(SchedulerInterface):
             self.async_kv_waiting.add_request(request)
         else:
             self.waiting.add_request(request)
-
-    def _refresh_prefill_policy(self, now: float) -> None:
-        """A missing, malformed or oversize file restores the startup policy."""
-        if now < self._prefill_refresh_at:
-            return
-        self._prefill_refresh_at = now + 0.25
-        self._prefer_short = False
-        self._prefill_cap = 0
-        try:
-            with open(self._prefill_policy_path, "rb") as stream:
-                raw = stream.read(65)
-        except OSError:
-            return
-        parts = raw.split()
-        if (
-            len(raw) > 64
-            or not parts
-            or parts[1:] not in ([], [b"short"])
-            or not parts[0].isdigit()
-        ):
-            return
-        cap = int(parts[0])
-        if 0 < cap <= self.scheduler_config.max_num_batched_tokens:
-            self._prefill_cap = cap
-            self._prefer_short = len(parts) == 2
 
     def _order_by_remaining_prefill(self) -> None:
         """Bounded, stable short-work-first. Hints never satisfy a real lookup."""

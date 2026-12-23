@@ -683,6 +683,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
         self._store_pressure_active = False
         self._skip_store_requests: set[str] = set()
         self._store_pressure_probe_at = 0.0
+        self._pressure_retry_after = 0.0
 
         # Per-request high-water mark of complete hybrid checkpoints.
         self._saved_offset: dict[str, int] = {}
@@ -924,6 +925,61 @@ class KVCacheStoreSendingThread(KVTransferThread):
             return None
         return results
 
+    def _retry_pressure_put(self, req_meta, keys, addrs, sizes, group_ids, results):
+        """Retry allocation misses only, while the sender still owns the blocks."""
+        if MOONCAKE_NO_AVAILABLE_HANDLE not in results:
+            return results
+        started = time.monotonic()
+        if started < self._pressure_retry_after or not self.is_live_store_job(req_meta):
+            return results
+        self._pressure_retry_after = started + 2.0
+        pending = [i for i, code in enumerate(results) if code == MOONCAKE_NO_AVAILABLE_HANDLE]
+        initial = len(pending)
+        merged = list(results)
+        # The first probe often succeeds. A busy master took 413 ms to evict.
+        # Deadlines are relative to the first miss, not additive sleeps. Do not
+        # spend another retry if a slow RPC already used the window.
+        for offset in (0.150, 0.550):
+            delay = started + offset - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+            if not self.is_live_store_job(req_meta) or time.monotonic() > started + 0.750:
+                break
+            retry_sizes = [sizes[i] for i in pending]
+            start = time.perf_counter()
+            retry = None
+            try:
+                if group_ids is not None:
+                    self.replicate_config.group_ids = [group_ids[i] for i in pending]
+                codes = self.store_service.put(
+                    [keys[i] for i in pending], [addrs[i] for i in pending],
+                    retry_sizes, self.replicate_config,
+                )
+                if len(codes) == len(pending) and all(isinstance(c, int) for c in codes):
+                    retry = codes
+            except Exception:
+                logger.warning("Mooncake capacity retry failed; keeping pressure guard")
+            finally:
+                if group_ids is not None:
+                    self.replicate_config.group_ids = group_ids
+            if retry is not None:
+                for i, code in zip(pending, retry, strict=True):
+                    merged[i] = code
+            failed = sum(merged[i] < 0 for i in pending)
+            self._record_operation(
+                "save_put_retry", start, len(pending), num_bytes=_sum_batch_bytes(retry_sizes),
+                status="partial_failure" if failed else "ok", num_failed_keys=failed,
+            )
+            if retry is None or not failed:
+                break
+            pending = [i for i in pending if merged[i] == MOONCAKE_NO_AVAILABLE_HANDLE]
+            if not pending:
+                break
+        remaining = sum(early == MOONCAKE_NO_AVAILABLE_HANDLE and late < 0
+                        for early, late in zip(results, merged, strict=True))
+        logger.info("Mooncake capacity retry: recovered=%d remaining=%d", initial - remaining, remaining)
+        return merged
+
     def _maybe_offload_boundary_states(self, req_meta: ReqMeta) -> bool:
         """Persist this job's boundary puts, deduped against the store.
 
@@ -1005,6 +1061,9 @@ class KVCacheStoreSendingThread(KVTransferThread):
             status="partial_failure" if failed else "ok",
             num_failed_keys=len(failed),
         )
+        if failed:
+            res = self._retry_pressure_put(req_meta, keys, addrs, sizes, group_ids, res)
+            failed = [i for i in failed if res[i] < 0]
         if failed:
             failed_codes = {res[i] for i in failed}
             logger.warning(
@@ -1282,6 +1341,11 @@ class KVCacheStoreSendingThread(KVTransferThread):
                     status="partial_failure" if failed_indices else "ok",
                     num_failed_keys=len(failed_indices),
                 )
+                if failed_indices:
+                    res = self._retry_pressure_put(
+                        req_meta, keys, addrs, sizes, group_ids, res
+                    )
+                    failed_indices = {i for i in failed_indices if res[i] < 0}
                 failed_codes = {res[i] for i in failed_indices}
                 if failed_indices:
                     logger.warning(
@@ -1484,6 +1548,42 @@ class KVCacheStoreRecvingThread(KVTransferThread):
             self.set_finished_request(req_meta.req_id)
             self.request_queue.task_done()
 
+    def _retry_transient_reads(self, keys, addrs, sizes, results):
+        """One fresh, fenced GET for a small failed subset, never a partial hit."""
+        indices = [
+            i for i, code in enumerate(results)
+            if code in (MOONCAKE_NO_AVAILABLE_HANDLE, -800, -901)
+        ]
+        if not indices or len(indices) > 8:
+            return results
+        for attr in ("has_guarded_classic_rdma_store_buffers",
+                     "has_guarded_classic_rdma_store_file_reads"):
+            check = getattr(self.store, attr, None)
+            if not callable(check) or check() is not True:
+                return results
+        retry_sizes = [sizes[i] for i in indices]
+        nbytes = sum(map(sum, retry_sizes))
+        if nbytes > 128 * 1024 * 1024:
+            return results
+        start = time.perf_counter()
+        merged = list(results)
+        try:
+            fresh = self.store_service.get(
+                [keys[i] for i in indices], [addrs[i] for i in indices], retry_sizes
+            )
+            if len(fresh) == len(indices):
+                for i, count in zip(indices, fresh, strict=True):
+                    if count == sum(sizes[i]) and count > 0:
+                        merged[i] = count
+        except Exception:
+            logger.warning("Mooncake targeted read failed; falling back to recompute")
+        missed = sum(merged[i] < 0 for i in indices)
+        self._record_operation(
+            "load_get_transient_retry", start, len(indices), num_bytes=nbytes,
+            status="partial_failure" if missed else "ok", num_failed_keys=missed,
+        )
+        return merged
+
     def _load_request(self, req_meta: ReqMeta):
         token_len = req_meta.load_spec.token_len  # type: ignore[union-attr]
         req_id = req_meta.req_id
@@ -1685,6 +1785,30 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                     num_failed_keys=len(failed),
                 )
                 load_get_recorded = True
+                if failed:
+                    logger.warning(
+                        "GLM_STORE_GET before_retry elapsed_ms=%.3f keys=%d "
+                        "bytes=%d failures=%d codes=%s",
+                        (time.perf_counter() - load_get_start) * 1000,
+                        len(batch_keys), batch_bytes, len(failed),
+                        sorted({code for _, code, _ in failed})[:8],
+                    )
+                # Only retry after native retirement, while the original job
+                # still owns the destination. Keep the existing lease path separate.
+                # The disk owner can temporarily run out of staging handles.
+                # Retry only completed, failed reads, never the whole request.
+                if (failed and all(code in (MOONCAKE_NO_AVAILABLE_HANDLE, -800, -901)
+                                   for _, code, _ in failed)
+                        and time.perf_counter() - load_get_start < 2.0):
+                    res = self._retry_transient_reads(
+                        batch_keys, batch_addrs, batch_sizes, res
+                    )
+                    failed = [
+                        (key, value, block_id)
+                        for key, value, block_id, expected in zip(
+                            batch_keys, res, batch_block_ids, expected_bytes, strict=True
+                        ) if value != expected
+                    ]
                 expired = [i for i, value in enumerate(res) if value == LEASE_EXPIRED]
                 # Only completed failed reads may take the existing recompute path.
                 slow_expiry = bool(expired) and time.perf_counter() - load_get_start >= 10.0

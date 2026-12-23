@@ -27,7 +27,7 @@
     "vllm/v1/worker/gpu/spec_decode/adaptive_verification.py": "03488d17630416b11036bfe267ceb6ec8ed886e55e776258b9de4b3184cf0d2f"
   },
   "p": {
-    "vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/worker.py": "53bac8dc9eeec191f2cfcb0b5a14b6b94aae5741141870c20dbc86df847092fd",
-    "vllm/v1/core/sched/scheduler.py": "161fc6aa7f6260a25ef106c4826b20faf7e31bfba64f96754e95e8b272a4fd39"
+    "vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/worker.py": "2108dd3cb62663adc308c61ffe4aa6d1c89cf2e5b6554a8bde58a83f5f05eefa",
+    "vllm/v1/core/sched/scheduler.py": "0070a42a779748c102ca77cb3b73176296bb575de644c71be00b34c706a36528"
   }
 }

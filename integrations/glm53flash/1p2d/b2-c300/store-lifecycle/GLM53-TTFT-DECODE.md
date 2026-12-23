@@ -8,9 +8,20 @@
 
 - 分词：保留原缓存域。布尔 thinking 不再绕开分段复用，其他类型回原路径；跨轮保持相同 reasoning_effort，模板变化仍会影响 KV。
 - Mooncake：按实际请求末尾确定 DFlash 窗口，中间检查点独立处理。140,032 token 案例从误判 0 恢复至 139,776，删任一必需页仍拒绝该命中。无需清缓存或改 Master。
-- P 每卡 1536、基础阈值 512 和自适应回填不变。默认关闭新排序。只读挂载配置目录，在 P 设置 GLM53_PREFILL_POLICY_FILE=/run/glm53/cap，文件内容为「1536 short」（不含引号）。原子替换为「512」或删除以恢复旧策略。每 250 ms 至多读取一次。按剩余工作量稳定排序队头至多 8 条普通请求；累计被超过至少 4 次后不再参与下轮重排。大段冷计算有竞争时回落原限额。
 - D 仅在双接收端、直传身份完整且备选 Store 不查不写时启用分组前缀复用。线上 Store 开查询时保持共同前缀。不要为复现而关闭线上 Store；此功能不代表生成 KV 自动回传 P。
 - [Router 配置和回退](https://github.com/tokmo-infra/router/blob/1371d2bef04630d28ebfc43bdcbbd86cd30805b6/DEPLOYMENT.md)：实验 P/D 都用 cache_aware，VLLM_ROUTER_LONG_PREFIX_AFFINITY=1。默认关闭，原 D 轮询可保留，Shim 指定 P 时优先遵守。
+
+## P 端固定使用 short
+
+P 角色直接使用内置调度器，无需策略参数、策略文件或单独调度器类。升级时移除旧的策略文件环境变量、目录挂载与自定义调度器参数。每卡启动参数：
+
+~~~sh
+--max-num-batched-tokens 1536 --long-prefill-token-threshold 512 --long-prefill-token-threshold-adaptive
+~~~
+
+按剩余工作量稳定排序队头至多 8 条普通请求；累计被超过至少 4 次后不再参与下轮重排。缓存提示只影响排序，不代替 KV 校验。保留长请求基础预算和余量回填。预算 1536、基础 512 时，块对齐前，两条长请求各 768；256 与一条长请求可分 256 和 1280；三条长请求各 512。异步 KV 等待、优先级队列等不安全场景保留原约束。Router 的调度策略独立。
+
+本次统一 P/D 镜像 ID：a7d6bdee87567b694ad0fb4c29a707f61260ae405054049807ffe3570606d0de。按 source-lock.json 和角色文件逐项核对，P 6634、D 6636。P 端缓存写入只对分配失败的键做限次补写；读重试要求两种原生保护均生效且逐键字节数完全一致。配套 [KV Events 版 Master 修复](../../../patches/kv-events-1221/README.md)。
 
 ## 可选 D 端 M4
 
