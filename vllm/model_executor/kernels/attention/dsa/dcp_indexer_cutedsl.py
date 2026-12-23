@@ -187,7 +187,7 @@ class PackDCPTopkCandidatesKernel(
         score_col = safe_local_idx + row_start
         score_col = tl.minimum(score_col, tl.maximum(num_cols - 1, 0))
         score = tl.load(
-            logits + row * logits_stride0 + score_col * logits_stride1,
+            logits + row.to(tl.int64) * logits_stride0 + score_col * logits_stride1,
             mask=mask & valid,
             other=-float("inf"),
         )

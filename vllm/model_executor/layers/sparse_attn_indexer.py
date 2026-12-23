@@ -657,6 +657,23 @@ def sparse_attn_indexer(
     # the DCP merge read an FP32 copy.
     fp32_decode_logits = topk_backend != "deep_select" or dcp_world_size != 1
 
+    # K31 lab. The varlen DCP8 decode metadata records this rank's causal
+    # lengths after expanding each query row. For an interleave of one,
+    # each rank owns <= ceil(global / 8) keys, even with partial CP groups.
+    # Keep global ids, positions, prefill and the actual context limit intact.
+    _lab_dcp_local = (
+        dcp_world_size == 8
+        and cp_kv_cache_interleave_size == 1
+        and not use_pcp
+        and max_model_len == 1048576
+        and use_fp4_cache
+        and candidate_blocks is None
+        and current_platform.is_cuda()
+    )
+    _lab_width = max_model_len
+    if _lab_dcp_local:
+        _lab_width = round_up((max_model_len + 7) // 8, 1536)
+
     decode_budget = envs.VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB * 1024 * 1024
     chunk_decode = (
         decode_budget > 0
@@ -725,7 +742,7 @@ def sparse_attn_indexer(
             // torch.float32.itemsize
             * (logits_dtype.itemsize + copy_bytes),
             max_decode_tokens
-            * round_up(max_model_len, row_align)
+            * round_up(_lab_width, row_align)
             * (logits_dtype.itemsize + decode_copy_bytes),
         )
         _ = torch.empty(
@@ -1213,6 +1230,8 @@ def sparse_attn_indexer(
                 weights[:num_padded_tokens],
                 logits_dtype,
             )
+            if _lab_dcp_local and decode_metadata.global_seq_lens is None:
+                raise RuntimeError("DCP8 requires rank-local indexer metadata")
             logits = fp8_fp4_paged_mqa_logits(
                 (padded_q_quant_cast, padded_q_scale),
                 kv_cache,
@@ -1220,7 +1239,7 @@ def sparse_attn_indexer(
                 seq_lens,
                 decode_metadata.block_table,
                 decode_metadata.schedule_metadata,
-                max_model_len=max_model_len,
+                max_model_len=_lab_width,
                 logits_dtype=logits_dtype,
                 indices=decode_metadata.indices,
             )
@@ -1274,7 +1293,9 @@ def sparse_attn_indexer(
             next_n,
             topk_indices,
             topk_tokens,
-            attn_metadata_narrowed.max_seq_len,
+            min(attn_metadata_narrowed.max_seq_len, _lab_width)
+            if _lab_dcp_local
+            else attn_metadata_narrowed.max_seq_len,
         )
 
         if decode_metadata.global_seq_lens is not None:
