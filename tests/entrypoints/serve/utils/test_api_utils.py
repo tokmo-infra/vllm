@@ -117,6 +117,65 @@ def test_create_json_response_preserves_error_status():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("disconnect", [True, False])
+async def test_cancellation_drains_both_tasks_and_releases_one_load(disconnect):
+    """Closing the outer ASGI task must also stop an in-flight prefill."""
+    app = FastAPI()
+    app.state.enable_server_load_tracking = True
+    app.state.server_load_metrics = 3
+    started, listening, cleaned = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    closed = asyncio.Event()
+    children = []
+
+    async def receive():
+        current = asyncio.current_task()
+        assert current is not None
+        children.append(current)
+        listening.set()
+        await closed.wait()
+        return {"type": "http.disconnect"}
+
+    @api_utils.with_cancellation
+    @api_utils.load_aware_call
+    async def handler(raw_request: Request):
+        current = asyncio.current_task()
+        assert current is not None
+        children.append(current)
+        started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            if disconnect:
+                # Non-streaming chat may convert cancellation to a response.
+                return JSONResponse({"error": "disconnected"})
+            raise
+        finally:
+            # AsyncLLM.abort is asynchronous.
+            await asyncio.sleep(0)
+            cleaned.set()
+
+    req = Request({"type": "http", "app": app}, receive)
+    outer = asyncio.create_task(handler(raw_request=req))
+    try:
+        await asyncio.wait_for(asyncio.gather(started.wait(), listening.wait()), 5)
+        assert app.state.server_load_metrics == 4
+        if disconnect:
+            closed.set()
+            await asyncio.wait_for(outer, 5)
+        else:
+            outer.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(outer, 5)
+        assert cleaned.is_set()
+        assert all(task.done() for task in children)
+        assert app.state.server_load_metrics == 3
+    finally:
+        for task in children:
+            task.cancel()
+        await asyncio.gather(*children, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_with_cancellation_disconnect_skips_response_validation():
     """A disconnect must cancel the handler without a response_model 500."""
     app = FastAPI()

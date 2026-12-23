@@ -474,6 +474,7 @@ class MockKVConnector(KVConnectorBase_V1):
                 "supports_divergent_local_hybrid_hits", False
             ),
         )
+        self.lookup_counts: defaultdict[str, int] = defaultdict(int)
         self._defers_left: defaultdict[str, int] = defaultdict(
             lambda: self.config.num_defers_before_matching
         )
@@ -487,6 +488,7 @@ class MockKVConnector(KVConnectorBase_V1):
         request: Request,
         num_computed_tokens: int,
     ) -> tuple[int | None, bool]:
+        self.lookup_counts[request.request_id] += 1
         if self._defers_left[request.request_id] > 0:
             self._defers_left[request.request_id] -= 1
             return (None, False)

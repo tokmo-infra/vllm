@@ -475,6 +475,9 @@ class Scheduler(SchedulerInterface):
         self._inflight_prefills: set[Request] = set()
         self._parked_reservations: dict[Request, int] = {}
         self._parked_reserved_blocks = 0
+        # Local and external lengths from a refused async load. A capacity
+        # hint only: never use it to allocate blocks or authorize a read.
+        self._blocked_loads: dict[Request, tuple[int, int]] = {}
 
         # Requests with an async KV load, by stage (KV_FETCH_STAGES).
         # None when not tracked (no KV connector, or no stats or load cap).
@@ -1158,6 +1161,22 @@ class Scheduler(SchedulerInterface):
                         block_aligned_local = (
                             num_new_local_computed_tokens - partial_tail
                         )
+                        if request_queue is self.async_kv_waiting:
+                            blocked = self._blocked_loads.get(request)
+                            if blocked is not None:
+                                if (
+                                    not request.skip_reading_external_kv
+                                    and num_new_local_computed_tokens == blocked[0]
+                                    and self._load_still_blocked(
+                                        request, new_computed_blocks, *blocked
+                                    )
+                                ):
+                                    # Probe only the head of the blocked load queue.
+                                    # Keep the normal queue open for local work.
+                                    take_async_kv = False
+                                    continue
+                                # Re-enter the normal TTL and signature checks.
+                                self._blocked_loads.pop(request)
                         ext_tokens, load_kv_async = (
                             self.connector.get_num_new_matched_tokens(
                                 request, block_aligned_local
@@ -1531,7 +1550,26 @@ class Scheduler(SchedulerInterface):
                 )
 
                 if new_blocks is None:
-                    # The request cannot be scheduled.
+                    # Repeatedly polling a refused load renews expired Store
+                    # lookups even though the load still cannot start.
+                    if (
+                        load_kv_async
+                        and request.status == RequestStatus.WAITING
+                        and request_queue is not self.kv_holding_waiting
+                        and (self._inflight_prefills or self._parked_reservations)
+                        and not request.resumable
+                        and not self.is_encoder_decoder
+                        and self.kv_cache_config.hisparse_host_num_blocks is None
+                        and num_external_computed_tokens > 0
+                    ):
+                        if request_queue is self.waiting:
+                            self.async_kv_waiting.add_request(
+                                request_queue.pop_request()
+                            )
+                        self._blocked_loads[request] = (
+                            num_new_local_computed_tokens,
+                            num_external_computed_tokens,
+                        )
 
                     # NOTE: we need to untouch the request from the encode cache
                     # manager
@@ -3174,6 +3212,7 @@ class Scheduler(SchedulerInterface):
         self._inflight_prefills.discard(request)
         self._unreserve_parked(request)
         self._set_kv_fetch_stage(request, None)
+        self._blocked_loads.pop(request, None)
         connector_delay_free_blocks, kv_xfer_params = self._connector_finished(request)
 
         # EC Connector: mirror the KV hook. The contract requires firing
@@ -3559,6 +3598,48 @@ class Scheduler(SchedulerInterface):
             if stage is not None:
                 kv_fetch_stages[request] = stage
                 self._kv_fetch_counts[stage] += 1
+
+    def _load_still_blocked(
+        self,
+        request: Request,
+        local_blocks: KVCacheBlocks,
+        local: int,
+        external: int,
+    ) -> bool:
+        """Check the last proposed transfer against live GPU headroom."""
+        # A stale hint must never prevent progress once the holders drain.
+        if not (
+            self._inflight_prefills
+            or self._parked_reservations
+            or self._aborted_kv_loads
+        ):
+            return False
+        manager = self.kv_cache_manager
+        free = manager.block_pool.get_num_free_blocks()
+        reserved = (
+            self._inflight_prefill_reserved_blocks() + self._spec_decode_step_blocks
+        )
+        if free <= reserved:
+            return True
+        total = local + external
+
+        def required(tokens: int, full: bool) -> int:
+            return manager.coordinator.get_num_blocks_to_allocate(
+                request_id=request.request_id,
+                num_tokens=tokens,
+                new_computed_blocks=local_blocks.blocks,
+                num_encoder_tokens=0,
+                total_computed_tokens=total,
+                num_local_computed_tokens=local,
+                num_tokens_main_model=tokens,
+                apply_admission_cap=full,
+                prefill_end=max(request.num_prompt_tokens, request.num_tokens - 1),
+            )
+
+        return required(total, False) > free - reserved or (
+            self.scheduler_reserve_full_isl
+            and required(min(request.num_tokens, self.max_model_len), True) > free
+        )
 
     def _inflight_prefill_reserved_blocks(self) -> int:
         """Num blocks in-flight prefills still need to finish (their reservation)."""

@@ -55,13 +55,6 @@ async def listen_for_disconnect(request: Request) -> None:
     while True:
         message = await request.receive()
         if message["type"] == "http.disconnect":
-            # If load tracking is enabled *and* the counter exists, decrement
-            # it. Combines the previous nested checks into a single condition
-            # to satisfy the linter rule.
-            if getattr(
-                request.app.state, "enable_server_load_tracking", False
-            ) and hasattr(request.app.state, "server_load_metrics"):
-                request.app.state.server_load_metrics -= 1
             break
 
 
@@ -97,16 +90,30 @@ def with_cancellation(handler_func):
         handler_task = asyncio.create_task(handler_func(*args, **kwargs))
         cancellation_task = asyncio.create_task(listen_for_disconnect(request))
 
-        done, pending = await asyncio.wait(
-            [handler_task, cancellation_task], return_when=asyncio.FIRST_COMPLETED
-        )
-        for task in pending:
-            task.cancel()
-
-        if handler_task in done:
-            return handler_task.result()
-        # The client is gone; an empty response skips response_model validation.
-        return Response()
+        tasks = (handler_task, cancellation_task)
+        deliver = False
+        try:
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            if handler_task in done:
+                response = handler_task.result()
+                deliver = True
+                return response
+            # Propagate receive errors, including parent cancellation.
+            cancellation_task.result()
+            return Response()
+        finally:
+            # Also run when the HTTP server cancels the outer ASGI task.
+            # Drain handler cleanup (including AsyncLLM.abort) before returning.
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            try:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            finally:
+                # A handler may turn CancelledError into an error response.
+                # A discarded response never runs its background callbacks.
+                if not deliver:
+                    decrement_server_load(request)
 
     return wrapper
 
@@ -180,7 +187,8 @@ def json_or_sse_responses(
 
 
 def decrement_server_load(request: Request):
-    request.app.state.server_load_metrics -= 1
+    if request.scope.pop("_vllm_load_counted", False):
+        request.app.state.server_load_metrics -= 1
 
 
 def load_aware_call(func):
@@ -201,10 +209,11 @@ def load_aware_call(func):
             raw_request.app.state.server_load_metrics = 0
 
         raw_request.app.state.server_load_metrics += 1
+        raw_request.scope["_vllm_load_counted"] = True
         try:
             response = await func(*args, **kwargs)
-        except Exception:
-            raw_request.app.state.server_load_metrics -= 1
+        except (asyncio.CancelledError, Exception):
+            decrement_server_load(raw_request)
             raise
 
         if isinstance(response, Response):
@@ -224,7 +233,7 @@ def load_aware_call(func):
                 tasks.add_task(decrement_server_load, raw_request)
                 response.background = tasks
         else:
-            raw_request.app.state.server_load_metrics -= 1
+            decrement_server_load(raw_request)
 
         return response
 

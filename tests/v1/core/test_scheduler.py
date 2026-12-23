@@ -8065,6 +8065,58 @@ def test_async_load_reservation_prevents_wedge_e2e():
     assert b.request_id not in req_to_blocks
 
 
+def test_blocked_load_waits_for_capacity_before_repeating_lookup():
+    """No lookup churn behind a reserved load. Recheck before taking blocks."""
+    from tests.v1.kv_connector.unit.utils import create_model_runner_output
+
+    scheduler = create_scheduler(
+        block_size=16,
+        num_blocks=10,
+        use_kv_connector=mock_kv(matched_tokens=64, is_async=True),
+    )
+    first, waiting = create_requests(2, num_tokens=128, req_ids=["a", "b"])
+    scheduler.add_request(first)
+    scheduler.add_request(waiting)
+    for _ in range(20):
+        out = scheduler.schedule()
+        scheduler.update_from_output(out, create_model_runner_output([]))
+    assert first.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert waiting.status == RequestStatus.WAITING
+    assert scheduler.connector.lookup_counts["b"] == 1
+
+    # Abort the holder and drain its outstanding receive. The waiting load
+    # must ask the connector again before using any previously reported hit.
+    scheduler.finish_requests("a", RequestStatus.FINISHED_ABORTED)
+    scheduler.update_from_output(
+        scheduler.schedule(), create_model_runner_output([], finished_recving={"a"})
+    )
+    scheduler.schedule()
+    assert waiting.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert scheduler.connector.lookup_counts["b"] == 2
+
+
+def test_refused_load_does_not_block_local_work_or_retain_an_abort():
+    scheduler = create_scheduler(
+        block_size=16,
+        num_blocks=10,
+        use_kv_connector=mock_kv(matched_tokens=64, is_async=True),
+    )
+    first, waiting = create_requests(2, num_tokens=128, req_ids=["a", "b"])
+    (short,) = create_requests(
+        1,
+        num_tokens=8,
+        req_ids=["short"],
+        sampling_params=SamplingParams(skip_reading_prefix_cache=True),
+    )
+    for req in (first, waiting, short):
+        scheduler.add_request(req)
+    scheduler.schedule()
+    assert scheduler.schedule().num_scheduled_tokens["short"] == 8
+    scheduler.finish_requests("b", RequestStatus.FINISHED_ABORTED)
+    assert scheduler.get_request_counts()[1] == 1  # Only the active transfer.
+    assert waiting not in scheduler._blocked_loads
+
+
 def test_async_load_admission_reads_parked_reservations_from_cache(monkeypatch):
     """Admitting an async KV load computes only its own reservation, not that of
     every load already parked, which made admissions quadratic in a burst."""
