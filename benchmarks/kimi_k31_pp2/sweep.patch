@@ -1,0 +1,135 @@
+diff --git a/vllm/v1/core/sched/async_scheduler.py b/vllm/v1/core/sched/async_scheduler.py
+--- a/vllm/v1/core/sched/async_scheduler.py
++++ b/vllm/v1/core/sched/async_scheduler.py
+@@ -6,12 +6,30 @@
+ from vllm.v1.core.sched.scheduler import Scheduler
+
+
++
++def _k31_trial():
++    import re
++    with open("/run/k31-test/mode", encoding="ascii") as f:
++        text = f.read().strip()
++    if not re.fullmatch("[12] (off|[a-z]+[0-9]+r[0-9]+)",text):
++        raise RuntimeError("invalid local PP sweep mode")
++    depth, label = text.split()
++    return int(depth), label
++
+ class AsyncScheduler(Scheduler):
+     def __init__(self, *args, **kwargs) -> None:
+         super().__init__(*args, **kwargs)
+         self.decode_stagger = self.parallel_config.pipeline_parallel_size
+         if not envs.VLLM_XPU_PP_MICROBATCH:
+             self.decode_stagger = 1
++
++
++    def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
++        # The stock cadence is 1 when PP microbatch is off and 2 when on.
++        # Only the first PP stage needs a corresponding receive ring.
++        if not self.running:
++            self.decode_stagger, _ = _k31_trial()
++        return super().schedule(throttle_prefills)
+
+     def _update_after_schedule(self, scheduler_output: SchedulerOutput) -> None:
+         super()._update_after_schedule(scheduler_output)
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -206,6 +206,16 @@
+ logger = init_logger(__name__)
+
+
++
++def _k31_trial():
++    import re
++    with open("/run/k31-test/mode", encoding="ascii") as f:
++        text = f.read().strip()
++    if not re.fullmatch("[12] (off|[a-z]+[0-9]+r[0-9]+)",text):
++        raise RuntimeError("invalid local PP sweep mode")
++    depth, label = text.split()
++    return int(depth), label
++
+ class GPUModelRunner(LoRAModelRunnerMixin):
+     def __init__(self, vllm_config: VllmConfig, device: torch.device):
+         self.vllm_config = vllm_config
+@@ -1297,6 +1307,31 @@
+         if self.encoder_cache is not None:
+             for mm_hash in scheduler_output.free_encoder_mm_hashes:
+                 self.encoder_cache.free_encoder_cache(mm_hash)
++
++
++    def _k31_begin(self, kind, batch, rows):
++        if getattr(self, "_k31_tag", "off") == "off":
++            return None
++        import os
++        import json
++        import time
++        import collections
++        pool = self._k31_pending.setdefault(kind, collections.deque())
++        # Process completed pairs only. No forced synchronization in a measured step.
++        while pool and pool[0][1].query():
++            begin, end, nr, nt, padded, wall = pool.popleft()
++            prev = self._k31_previous.get(kind)
++            delta = prev.elapsed_time(begin) if prev is not None else None
++            self._k31_previous[kind] = begin
++            row = [kind, nr, nt, padded, wall, begin.elapsed_time(end), delta]
++            path = f"/lab/timings/{self._k31_tag}-{torch.cuda.current_device()}-{os.getpid()}.jsonl"
++            with open(path, "a") as file:
++                file.write(json.dumps(row) + "\n")
++        a = torch.cuda.Event(enable_timing=True)
++        b = torch.cuda.Event(enable_timing=True)
++        pool.append((a,b,int(batch.num_reqs),int(batch.num_tokens),int(rows),time.time()))
++        a.record()
++        return b
+
+     def update_pp_decode_requests(self):
+         # For non-last PP ranks, update decode requests with sampler output from
+@@ -1870,6 +1905,20 @@
+             self.update_pp_decode_requests()
+             self.finish_requests(scheduler_output)
+             self.free_states(scheduler_output)
++
++            if scheduler_output.scheduled_new_reqs and not self.req_states.num_reqs:
++                depth, self._k31_tag = _k31_trial()
++                if self.pp_handler is not None and not self.is_last_pp_rank:
++                    ring = self.pp_handler.queue
++                    if len(ring) != depth:
++                        for slot in ring:
++                            if slot is not None:
++                                slot.event.synchronize()
++                        ring.clear()
++                        ring.extend([None] * depth)
++                self._k31_pending = {}
++                self._k31_previous = {}
++                print("K31_PP_SWEEP depth", depth, "events", self._k31_tag, flush=True)
+             self.add_requests(scheduler_output)
+             self.update_requests(scheduler_output)
+             if self.encoder_cache is not None:
+@@ -2168,7 +2217,10 @@
+             self.kv_connector.pre_forward(
+                 scheduler_output, input_batch, attn_metadata=attn_metadata
+             )
++            _stop = self._k31_begin("target", input_batch, batch_desc.num_tokens)
+             model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
++            if _stop is not None:
++                _stop.record()
+         else:
+             # For piecewise and eager mode, just call model().
+             batch_descriptor = BatchDescriptor(
+@@ -2424,6 +2476,7 @@
+                 self.model, draft_hidden_states
+             )
+             with self.draft_context():
++                _draft_end = self._k31_begin("draft", input_batch, input_batch.num_reqs)
+                 draft_tokens = self.speculator.propose(
+                     input_batch,
+                     attn_metadata,
+@@ -2440,6 +2493,8 @@
+                     dp_sync_state=dp_sync_state,
+                     mm_inputs=mm_inputs,
+                 )
++                if _draft_end is not None:
++                    _draft_end.record()
+             if self.pcp_manager is not None:
+                 self.pcp_manager.sync_drafts(
+                     draft_tokens, input_batch.idx_mapping, self.speculator.draft_logits

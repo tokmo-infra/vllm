@@ -1,0 +1,194 @@
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/decode.py b/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/decode.py
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/decode.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/decode.py
+@@ -3,6 +3,7 @@
+ """The specialized decode executor over the stock Kimi K3 backbone: one routing
+ decision per step, then every layer's prepared providers in one loop."""
+
++import os
+ from functools import partial
+ from typing import Any, NamedTuple
+
+@@ -460,7 +461,11 @@
+         if not (b in self.batches or wide):
+             return None
+         if wide and self.hybrid is None and self.pp.world_size > 1:
+-            return None
++            # Keep the upstream path by default. Only uniform q5 verify is eligible.
++            if (os.getenv("K31_CAPTURE_PATH") not in ("dsa", "moe", "wide")
++                    or self.pp.world_size != 2 or self.tp != 8 or self.dcp != 8
++                    or self.dep or self.q != 5 or b <= 64 or b > 320):
++                return None
+         if not self.kv_prepared:  # KV cache not prepared (memory profiling)
+             return None
+         if not torch.cuda.is_current_stream_capturing():
+@@ -487,7 +492,7 @@
+         if self.hybrid is not None:
+             return self.hybrid.run(step, input_ids, inputs_embeds, intermediate_tensors)
+         if step.wide:
+-            return self.run_wide(step, input_ids, inputs_embeds)
++            return self.run_wide(step, input_ids, inputs_embeds, intermediate_tensors)
+         upstream = None
+         if not self.pp.is_first_rank:
+             x = intermediate_tensors["hidden_states"]
+@@ -537,25 +542,33 @@
+             )
+         return (out, aux_out) if aux_out else out
+
+-    def run_wide(self, step, input_ids, inputs_embeds):
++    def run_wide(self, step, input_ids, inputs_embeds, intermediate_tensors=None):
+         """A wide step: the stock decoder layer loop (KimiLinearModel.forward without
+         pipeline or sequence parallelism: AttnRes, o_proj + all-reduce, MoE / dense
+         MLP), with the attention layers whose kind serves this many rows running the
+         specialized input projection and core instead of the stock module's."""
+         backbone = self.backbone
+-        x = inputs_embeds
+-        if x is None:
+-            x = backbone.embed_input_ids(input_ids)
++        variant = os.getenv("K31_CAPTURE_PATH", "wide")
++        upstream = None
++        if not self.pp.is_first_rank:
++            x = intermediate_tensors["hidden_states"]
++            upstream = intermediate_tensors["residual"]
++        else:
++            x = inputs_embeds if inputs_embeds is not None else backbone.embed_input_ids(input_ids)
+         b, q, slots, positions = x.shape[0], step.q, step.slot_mapping, step.positions
+-        aux = [x] if backbone.start_layer in self.aux_layers else []
++        aux = [x] if self.pp.is_first_rank and backbone.start_layer in self.aux_layers else []
+         residual = x.new_empty(b, backbone.num_attn_res_blocks, x.shape[1])
++        if upstream is not None:
++            residual[:, :upstream.size(1), :].copy_(upstream)
++        if self.pp.world_size > 1 and self.rank == 0:
++            print(f"K31_WIDE_CAPTURE path={variant} start={backbone.start_layer} rows={b} q={q}",flush=True)
+         prefix_sum, hidden = x, None
+         for layer, md in zip(self.layers, step.metadata):
+             hidden, prefix_sum, residual = layer._pre_attn_norm(
+                 hidden, residual, prefix_sum
+             )
+             attention = self.attention.get(layer.layer_idx)
+-            if attention is not None and b in attention.wide:
++            if variant != "moe" and attention is not None and b in attention.wide:
+                 caches = caches_of(layer.self_attn)
+                 hidden = attention.run_wide(hidden, caches, md, slots, q)
+             else:
+@@ -566,7 +579,7 @@
+             # moe.wide for the rows it prepared (65-WIDE_ROWS); dense MLP and any
+             # other wide rows (a step cap below 64): stock.
+             moe = self.wide_moe.get(layer.layer_idx)
+-            if moe is not None and moe.serves(b):
++            if variant != "dsa" and moe is not None and moe.serves(b):
+                 hidden = moe.run(hidden)
+             else:
+                 hidden = layer.mlp(hidden)
+@@ -576,6 +589,13 @@
+                         layer.layer_idx, prefix_sum, hidden, residual
+                     )
+                 )
++        # Match the non-SP stage boundary in KimiLinearModel.forward.
++        if not self.pp.is_last_rank:
++            return IntermediateTensors({
++                "hidden_states": hidden + prefix_sum,
++                "residual": residual,
++                **backbone.pack_local_aux_hidden_states(aux),
++            })
+         final = backbone.output_attn_res_norm
+         hidden = attn_res(
+             prefix_sum,
+diff --git a/vllm/v1/worker/gpu/cudagraph_utils.py b/vllm/v1/worker/gpu/cudagraph_utils.py
+--- a/vllm/v1/worker/gpu/cudagraph_utils.py
++++ b/vllm/v1/worker/gpu/cudagraph_utils.py
+@@ -2,6 +2,7 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ import gc
+ import itertools
++import os
+ from collections import defaultdict
+ from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
+ from contextlib import ExitStack
+@@ -201,6 +202,7 @@
+         self._lora_dispatch_map, self._max_lora_case = self._build_lora_dispatch_map()
+
+         self.graphs: dict[BatchExecutionDescriptor, torch.cuda.CUDAGraph] = {}
++        self._k31_alternates = {}
+         self.pool = current_platform.get_global_graph_pool() if cudagraph_mode else None
+         # The stream of the last capture; graphs replayed inside these ones (in
+         # their eager breaks) can capture on it to share the pool's free blocks.
+@@ -440,6 +442,7 @@
+         every captured graph holding a stale data pointer. `_capture_descs` is
+         kept, so `needs_capture()` still reports the work to redo.
+         """
++        self._k31_alternates.clear()
+         self.graphs.clear()
+         self._graphs_captured = False
+         if self.breakable_cg_runner is not None:
+@@ -497,7 +500,17 @@
+                     descs = descs[: self._max_full_descs_to_capture]
+                 if is_global_first_rank():
+                     descs = tqdm(descs, desc=f"{progress_bar_desc} ({mode.name})")
+-                for desc in descs:
++                def variants(desc):
++                    yield "stock"
++                    if (type(self) is ModelCudaGraphManager
++                            and self._capture_mem_samples is None
++                            and self._max_full_descs_to_capture is None
++                            and desc.cg_mode == CUDAGraphMode.FULL
++                            and 64 < desc.num_tokens <= 320
++                            and os.getenv("K31_AB_LAB") == "1"):
++                        yield from ("dsa", "moe", "wide")
++
++                for desc, variant in ((d,v) for d in descs for v in variants(d)):
+                     # Prepare inputs and get forward function
+                     forward_fn = create_forward_fn(desc, warmup=True)
+
+@@ -521,7 +534,9 @@
+                         if desc.cg_mode == CUDAGraphMode.PIECEWISE:
+                             forward_fn(CUDAGraphMode.PIECEWISE)
+                             continue
+-                        assert desc not in self.graphs, (
++                        key = desc if variant == "stock" else (variant, desc)
++                        table = self.graphs if variant == "stock" else self._k31_alternates
++                        assert key not in table, (
+                             f"Graph already captured for {desc}"
+                         )
+                         graph = torch.cuda.CUDAGraph()
+@@ -537,7 +552,14 @@
+                                 graph, pool, stream=self._capture_stream(desc)
+                             ),
+                         ):
+-                            forward_fn(CUDAGraphMode.NONE)
++                            if variant == "stock":
++                                forward_fn(CUDAGraphMode.NONE)
++                            else:
++                                os.environ["K31_CAPTURE_PATH"] = variant
++                                try:
++                                    forward_fn(CUDAGraphMode.NONE)
++                                finally:
++                                    del os.environ["K31_CAPTURE_PATH"]
+                             # Join offloader's copy stream after forward to avoid
+                             # unjoined stream error. The last layer's start_prefetch
+                             # forks copy_stream, but wait_prefetch only happens in
+@@ -547,7 +569,7 @@
+                             torch.accelerator.synchronize()
+                             free_after = torch.accelerator.get_memory_info()[0]
+                             self._capture_mem_samples.append(free_before - free_after)
+-                        self.graphs[desc] = graph
++                        table[key] = graph
+                         compilation_counter.num_cudagraph_captured += 1
+
+         self._graphs_captured = True
+@@ -617,7 +639,14 @@
+         # cannot see. Without this, replay could overwrite static buffers
+         # while those copies are still in flight.
+         get_offloader().sync_prev_onload()
+-        self.graphs[desc].replay()
++        graph = self.graphs[desc]
++        if self._k31_alternates and desc.num_tokens > 64:
++            # Lab-only. The controller switches both hosts with the service idle.
++            with open("/lab/mode", encoding="ascii") as f:
++                selection = f.read(12).strip()
++            if selection != "stock":
++                graph = self._k31_alternates[selection, desc]
++        graph.replay()
+
+     def init_breakable_cg_runner(
+         self, model: nn.Module, key_fn: Callable[..., Hashable] | None = None
