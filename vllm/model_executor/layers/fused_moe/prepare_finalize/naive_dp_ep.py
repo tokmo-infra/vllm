@@ -192,6 +192,13 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
             a1, quant_config, defer_input_quant
         )
 
+        mode = getattr(quant_config, '_moelab', 'off')
+        if mode != 'off':
+            from vllm.model_executor.layers.fused_moe.glm53_moelab import prepare
+            direct = prepare(self, mode, a1q, scales, topk_ids, topk_weights)
+            if direct is not None:
+                return direct
+
         # When LoRA is active, dispatch the per-token LoRA id along with
         # hidden_states so every rank receives the correct mapping for the
         # tokens it ends up processing. The punica_wrapper stores indices as

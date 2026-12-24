@@ -1,5 +1,7 @@
 # 满盘回读与主机内存生命周期
 
+[2026-12-24：wide1224 角色与包校验、CUDA 构建和验证](wide1224/README.md)
+
 [2026-12-22：长对话 TTFT、分词缓存、DFlash 与可选 SM120 Decode 配置](GLM53-TTFT-DECODE.md)
 
 

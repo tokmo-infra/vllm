@@ -173,6 +173,7 @@ class FlashInferCuteDslNvFp4LinearKernel(NvFp4LinearKernel):
 
 
 import os as _low4_os
+_WIDE_B12 = _low4_os.environ.get('GLM_WIDE_B12') == '1' 
 
 _LOW4_MODE = (
     _low4_os.getenv("GLM_LOW4_B12", "0")
@@ -182,6 +183,13 @@ _LOW4_MODE = (
 _LOW4_DENSE = _LOW4_MODE in ("dense", "both")
 _LOW4_SHARED = _LOW4_MODE in ("shared", "both")
 
+
+_glm_b12_extra = frozenset()
+if _WIDE_B12 and (_LOW4_DENSE or _LOW4_SHARED):
+    _glm_b12_choices = {'100:4096:4096': (100, 4096, 2048), '104:4096:4096': (104, 4096, 2048), '108:4096:4096': (108, 4096, 2048), '112:4096:4096': (112, 4096, 2048), '100:4096:2048': (100, 4096, 1024), '104:4096:2048': (104, 4096, 1024), '108:4096:2048': (108, 4096, 1024), '112:4096:2048': (112, 4096, 1024), '100:4096:12288': (100, 4096, 6144), '104:4096:12288': (104, 4096, 6144), '108:4096:12288': (108, 4096, 6144), '112:4096:12288': (112, 4096, 6144), '100:24576:4096': (100, 24576, 2048), '104:24576:4096': (104, 24576, 2048), '108:24576:4096': (108, 24576, 2048), '112:24576:4096': (112, 24576, 2048)}
+    _glm_b12_keys = _low4_os.getenv('GLM_WIDE_B12_EXTRA', '')
+    if _glm_b12_keys:
+        _glm_b12_extra = frozenset(_glm_b12_choices[key] for key in _glm_b12_keys.split(','))
 
 class FlashInferCutlassNvFp4LinearKernel(NvFp4LinearKernel):
     """NVFP4 GEMM via FlashInfer's CUTLASS wrapper."""
@@ -242,7 +250,12 @@ class FlashInferCutlassNvFp4LinearKernel(NvFp4LinearKernel):
                     (_LOW4_DENSE or _LOW4_SHARED)
                     and not torch.compiler.is_compiling()
                     and current_platform.is_device_capability(120)
-                    and qa.data.shape[0] in (6, 12, 18, 24, 48)
+                    and (qa.data.shape[0] in (6, 12, 18, 24, 48)
+                         or (_WIDE_B12 and qa.data.shape[0] in (80, 96)
+                             and output_size == 4096)
+                         or (_glm_b12_extra and qa.orig_dtype == torch.bfloat16
+                             and (qa.data.shape[0], output_size, qa.data.shape[1])
+                             in _glm_b12_extra))
                     and (
                         (
                             _LOW4_DENSE

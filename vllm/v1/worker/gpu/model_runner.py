@@ -340,6 +340,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         self.step_timing = StepTimingCollector()
         self.adaptive_verification: AdaptiveVerificationManager | None = None
+        self._dl_probe = None
         self.input_buffers = InputBuffers(
             max_num_reqs=self.max_num_reqs,
             max_num_tokens=self.max_num_tokens,
@@ -452,6 +453,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         )
                     self.speculator.free_unused_weights(self.model)
                     _install_d8(self.speculator, self.model)
+                    import os as _dl_os
+                    if (_dl_os.getenv("GLM53_C300_ROLE") == "d" and
+                            type(self.speculator).__name__ == "DFlash2Speculator"):
+                        _sp = self.speculator
+                        if _dl_os.getenv("GLM_DL_PROBE") == "1":
+                            self._dl_probe = _DraftLabProbe(self.dp_rank)
+                            _sp._dl_shape = None
+                        logger.info("DRAFTLAB rank=%d K=%d query=%d top_k=%d method=%s "
+                                    "cache=%s verify=%s mix=%s probe=%s",
+                            self.dp_rank, _sp.num_speculative_steps, _sp.num_query_per_req,
+                            _sp.top_k, self.speculative_config.draft_sample_method,
+                            None if _sp.draft_logits is None else tuple(_sp.draft_logits.values.shape),
+                            self.speculative_config.rejection_sample_method,
+                            _dl_os.getenv("GLM_DL_MIX", "0"), self._dl_probe is not None)
         time_after_load = time.perf_counter()
 
         self.model_memory_usage = m.consumed_memory
@@ -653,6 +668,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     ) -> None:
         """Reload weights in place."""
         vllm_config = self.vllm_config
+        if getattr(getattr(self,'speculator',None),'_glm_d8_trimmed',False):
+            raise RuntimeError("GLM static draft: restart to reload weights")
         model = self.get_model()
         reload_weights(
             vllm_config, model, weights_iterator, weights_path, is_checkpoint_format
@@ -1509,6 +1526,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 (prefill_runs_as_decode_np | ~is_prefilling_np).all()
             )
 
+        av = self.adaptive_verification
+        if (av is not None and av._draftlab_mix and decode_graph_eligible
+                and self.pcp_manager is None and not self.use_pp and draft_tokens
+                and type(self.speculator).__name__ == "DFlash2Speculator"):
+            num_toks = av._draftlab_mixed_rows(
+                num_toks, num_draft_tokens_np, is_prefilling_np)
+
         batch_state = BatchReqState(
             req_ids=req_ids,
             num_scheduled_tokens=num_scheduled_tokens,
@@ -1800,6 +1824,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         else:
             sample_hidden_states = hidden_states[input_batch.logits_indices]
             logits = self.model_state.compute_sample_logits(sample_hidden_states)
+            if self._dl_probe is not None:
+                self._dl_probe.mark()
 
         if self.masked_token_ids is not None:
             logits.index_fill_(-1, self.masked_token_ids, float("-inf"))
@@ -1966,6 +1992,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # cross-attention cache with dynamic encoder outputs.
             skip_compiled = True
 
+        _dl_plan = num_toks
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
             num_reqs,
@@ -2002,6 +2029,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
             batch_req_state = batch_req_state._replace(num_tokens=num_toks)
 
+        if self._dl_probe is not None:
+            self._dl_probe.active = None
+            if not dummy_run and not is_profile and batch_req_state is not None and batch_desc.num_tokens:
+                self._dl_probe.start(self.speculator, batch_req_state, batch_desc, num_toks)
+                if self._dl_probe.active:
+                    self._dl_probe.active[0]['plan'] = _dl_plan
         if batch_desc.num_tokens == 0:
             # All DP ranks have zero tokens to run.
             empty_output = self.kv_connector.no_forward(scheduler_output)
@@ -2381,6 +2414,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.pcp_manager.restore_for_sampling(hidden_states, aux_hidden_states)
             )
 
+        if self._dl_probe is not None:
+            self._dl_probe.mark()
         sampler_output, num_sampled, num_rejected = self.sample(
             hidden_states, input_batch, grammar_output
         )
@@ -2470,6 +2505,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # ensuring that `copy_event` is recorded before calling postprocess.
         # This sequencing may slightly reduce latency as async D2H copy does not
         # need to wait for the postprocess to finish.
+        if self._dl_probe is not None:
+            self._dl_probe.mark()
         self.postprocess_sampled(
             input_batch.idx_mapping,
             sampler_output.sampled_token_ids,
@@ -2478,6 +2515,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch.query_start_loc,
         )
 
+        if self._dl_probe is not None:
+            self._dl_probe.mark()
         if self.speculator is not None:
             assert self.sampler is not None
             if isinstance(self.speculator, DraftModelSpeculator):
@@ -2527,6 +2566,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if self.pp_handler is not None and num_spec_tokens > 0:
                 self.pp_handler.broadcast_drafts(draft_tokens)
 
+        if self._dl_probe is not None:
+            self._dl_probe.finish(self.speculator)
         if defer_kv_finalize:
             self.kv_connector.finalize_step()
         model_runner_output.ec_connector_output = ec_connector_output
@@ -2815,3 +2856,70 @@ def _install_d8(spec, target):
         install(l.mlp.gate_up_proj)
         install(l.mlp.down_proj)
     install(model.lm_head, model.candidate_logits_processor)
+    if os.getenv("GLM_TRIM_DRAFT") == "1":
+        # D8 exclusively uses the bound FP8 q+s. Never change a tied parameter,
+        # embeddings, head or target. Only static inference can use this option.
+        from collections import Counter
+        def ptr(t):
+            return (t.device,t.untyped_storage().data_ptr())
+        uses=Counter(ptr(t) for module in (target,model)
+                     for entries in (module.named_parameters,module.named_buffers)
+                     for _,t in entries(remove_duplicate=False) if t.is_cuda and t.numel())
+        released=0
+        for layer in candidates:
+            w=layer.weight
+            if (not isinstance(w,torch.nn.Parameter) or not w.is_cuda or not w.numel()
+                or torch.nn.utils.parametrize.is_parametrized(layer) or layer._forward_hooks
+                or layer._forward_pre_hooks or uses[ptr(w)]!=1 or w.storage_offset()!=0
+                or w.untyped_storage().nbytes()!=w.numel()*w.element_size()):
+                continue
+            released+=w.numel()*w.element_size()
+            layer.register_parameter('weight',None)
+        del w
+        spec._glm_d8_trimmed = released > 0
+        logger.info('GLM_TRIM_DRAFT unregistered %d inactive BF16 bytes',released)
+
+
+
+class _DraftLabProbe:
+    """Only diagnostic runs. Drain completed events without a stream wait."""
+    def __init__(self, rank):
+        from collections import deque
+        self.pending = deque()
+        self.rank = rank
+        self.seq = 0
+        self.active = None
+
+    def start(self, spec, state, desc, rows):
+        import time
+        self.active = None
+        while self.pending and self.pending[0][1][-1].query():
+            record, events = self.pending.popleft()
+            record['ms'] = [round(a.elapsed_time(b), 4)
+                            for a, b in zip(events, events[1:])]
+            import json
+            print('DRAFTLAB_STEP ' + json.dumps(record, separators=(',', ':')), flush=True)
+        self.seq += 1
+        if len(self.pending) >= 32:
+            return
+        d = state.num_draft_tokens_np
+        spec._dl_shape = None
+        self.active = (dict(rank=self.rank, seq=self.seq, ns=time.monotonic_ns(),
+            n=len(state.req_ids), k5=0 if d is None else int((d == 5).sum()),
+            scheduled=int(state.num_scheduled_tokens.sum()), plan=state.num_tokens,
+            rows=rows, graph=desc.num_tokens, mode=desc.cg_mode.name,
+            eligible=bool(state.decode_graph_eligible), prefill=bool(state.has_prefill)), [])
+        self.mark()
+
+    def mark(self):
+        if self.active is not None:
+            event = torch.cuda.Event(enable_timing=True)
+            event.record()
+            self.active[1].append(event)
+
+    def finish(self, spec):
+        if self.active is not None:
+            self.mark()
+            self.active[0]['draft'] = spec._dl_shape
+            self.pending.append(self.active)
+            self.active = None

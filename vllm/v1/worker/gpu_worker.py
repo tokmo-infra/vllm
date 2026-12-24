@@ -1793,6 +1793,8 @@ class Worker(WorkerBase):
             self._start_weight_update(is_draft=True)
 
     def _start_weight_update(self, is_draft: bool = False) -> None:
+        if getattr(getattr(self.model_runner,'speculator',None),'_glm_d8_trimmed',False):
+            raise RuntimeError('GLM static draft: restart to update weights')
         self._check_weight_transfer_engine()
         assert self.weight_transfer_engine is not None
 

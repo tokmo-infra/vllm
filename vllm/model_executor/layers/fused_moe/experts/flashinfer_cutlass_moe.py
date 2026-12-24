@@ -126,7 +126,17 @@ def _local_apply(ex, x, sf, ids, prob, w13, w2, out):
     if m < 32 or m > 896 or m % 8 or sf is None:
         return False
     fn, ws = ex._local64
-    ids = ids.to(torch.int32)
+    mode = getattr(ex.quant_config, '_moelab', 'off')
+    direct = mode != 'off' and sf.ndim == 3
+    mask = 15
+    if direct and m > 768:
+        from vllm.model_executor.layers.fused_moe.glm53_moelab import wide_check
+        fn, rep_fn, mask = wide_check(ex, mode, x, sf, ids, prob)
+    elif direct:
+        from vllm.model_executor.layers.fused_moe.glm53_moelab import check
+        fn, rep_fn, mask = check(mode, x, sf, ids, prob)
+    else:
+        ids = ids.to(torch.int32)
     values = [
         x,
         sf,
@@ -148,7 +158,9 @@ def _local_apply(ex, x, sf, ids, prob, w13, w2, out):
         or prob.shape != ids.shape
         or out.shape != (m, 4096)
         or x.element_size() != 1
-        or sf.numel() * sf.element_size() < ((m + 127) // 128) * 128 * 256
+        or (sf.numel() * sf.element_size() != m * 256
+            if direct and m in (800, 832, 864)
+            else sf.numel() * sf.element_size() < ((m + 127) // 128) * 128 * 256)
         or w13.shape != (36, 4096, 2048)
         or w2.shape != (36, 4096, 1024)
         or ex.w1_scale.numel() != 36 * 4096 * 256
@@ -164,13 +176,23 @@ def _local_apply(ex, x, sf, ids, prob, w13, w2, out):
             for v in (ex.g1_alphas, ex.g2_alphas, ex._local_a2)
         )
         or any(
-            not v.is_contiguous() or v.device != x.device or v.data_ptr() % 16
-            for v in values
+            (not v.is_contiguous() and (not direct or idx >= 4)) or v.device != x.device or v.data_ptr() % 16
+            for idx, v in enumerate(values)
         )
     ):
         return False
+    rep = getattr(ex, "_replica", None)
+    if rep is not None and m >= rep[5]:
+        launch, lut, bank, chosen, jobs, _ = rep
+        values[13] = jobs  # larger plan: 1 + 38 + ceil(896*8/64)
+        values.extend((lut, bank, chosen))
+        ptr = (_ct.c_void_p * 21)(*(v.data_ptr() for v in values))
+        rc = (rep_fn if direct else launch)(ptr, m, ex.ep_rank, 0, mask, torch.cuda.current_stream(x.device).cuda_stream)
+        if rc:
+            raise RuntimeError("GLM replica CUDA error " + str(rc))
+        return True
     ptr = (_ct.c_void_p * 18)(*(v.data_ptr() for v in values))
-    rc = fn(ptr, m, ex.ep_rank, 15, torch.cuda.current_stream(x.device).cuda_stream)
+    rc = fn(ptr, m, ex.ep_rank, mask, torch.cuda.current_stream(x.device).cuda_stream)
     if rc:
         raise RuntimeError("GLM local MoE CUDA error " + str(rc))
     return True
@@ -217,6 +239,8 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
 
             bind_native(self, layer)
             _setup_local(self, layer)
+            from vllm.model_executor.layers.fused_moe.glm53_replicas import bind
+            bind(self, layer)
 
     def __init__(
         self,
@@ -522,6 +546,13 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
             )
         ):
             return
+        if (getattr(self.quant_config, '_moelab', 'off') != 'off'
+                and a1q_scale is not None and a1q_scale.ndim == 3):
+            raise RuntimeError('refusing FI fallback for direct scales')
+        rep = getattr(self, "_replica", None)
+        m = hidden_states.shape[0]
+        if rep is not None and rep[5] <= m <= 896 and m % 8 == 0:
+            raise RuntimeError("GLM replica local contract violation; refusing mixed routing")
         _ = flashinfer_cutlass_fused_moe(
             input=hidden_states,
             token_selected_experts=topk_ids.to(torch.int),

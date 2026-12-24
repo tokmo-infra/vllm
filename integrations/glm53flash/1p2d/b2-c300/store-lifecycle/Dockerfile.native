@@ -5,10 +5,10 @@ COPY package/ /usr/local/lib/python3.14/dist-packages/
 COPY native/ /opt/mooncake-abi3/mooncake/
 COPY native/libasio.so /opt/mooncake-abi3/lib/libasio.so
 COPY release/ /opt/glm53-c300/
-# Optional EP8 kernel. Reuse the exact NVFP4 headers already verified in BASE.
+COPY cuda/ /opt/
+COPY build.sh /opt/glm53-c300/build.sh
+ENV GLM_MOELAB=off GLM_MOE_WIDE_ROWS=off
+# Build the complete SM120 set from the same verified NVFP4 headers.
 ARG GLM53_BUILD_LOCAL_MOE=0
-RUN if [ "$GLM53_BUILD_LOCAL_MOE" = 1 ]; then \
-      /usr/local/cuda/bin/nvcc -O3 -std=c++17 --shared -Xcompiler=-fPIC -gencode=arch=compute_120a,code=sm_120a -DFLASHINFER_NVFP4_VECTOR_WEIGHTS=1 -DMOE3_UP_WARPS=8 -DMOE3_DOWN_WARPS=8 -I/usr/local/lib/python3.14/dist-packages/vllm/_glm53_nvfp4/include \
-        /opt/glm53-c300/local_sm120.cu -o /opt/glm53-c300/local_sm120.so; \
-    fi
+RUN if [ "$GLM53_BUILD_LOCAL_MOE" = 1 ]; then sh /opt/glm53-c300/build.sh; fi
 ENTRYPOINT ["python3", "-B", "/opt/glm53-c300/activate.py"]

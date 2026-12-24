@@ -22,6 +22,7 @@ for n in range(1, 33):
                 ctx = types.SimpleNamespace(
                     _max_total_logits=cap,
                     _fair=True,
+                    _draftlab_mix=False,
                     _batch_budget=(
                         {i: 5 for i in range(n)},
                         {i: 1 for i in range(n)},

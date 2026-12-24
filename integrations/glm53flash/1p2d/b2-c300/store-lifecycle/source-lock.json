@@ -10,9 +10,12 @@
     "vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/worker.py": "cf98a35e66953383e2366effe31c088caebb2214584bac3ccd7ec84ebe773388",
     "vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py": "b001c2b619e778c523177fef2c88d3eb9c4c0dc3a705deac27fca454f1cb4007",
     "vllm/envs.py": "9ff8cd113a05d2eb94f28ca140e2bce00911be35913bd7eee657718eb672a97f",
-    "vllm/model_executor/kernels/linear/nvfp4/flashinfer.py": "5e02457eee5def2339b00c26678529ef874990b74b2423585a8e5b72315f9961",
-    "vllm/model_executor/layers/fused_moe/experts/flashinfer_cutlass_moe.py": "ada3bb70f615d46d35e465c74d7bf6ca5a00ab296f98a4df2ae9378886130a46",
+    "vllm/model_executor/kernels/linear/nvfp4/flashinfer.py": "f6eb3d4b0ff8294ea27147ec4b1ec57d6a18b12312ada1a62f037d4694328445",
+    "vllm/model_executor/layers/fused_moe/experts/flashinfer_cutlass_moe.py": "b1cc07b6ef9271fd725f50941a63ba896a158f002b2d3d7c1a90bb173ddb1fbb",
+    "vllm/model_executor/layers/fused_moe/glm53_moelab.py": "d122be9d122c96eb3b90ad415d1288360114b24afeadf80bd5b4c968d2eadc8f",
     "vllm/model_executor/layers/fused_moe/glm53_nvfp4.py": "d6d2bcfee71bc38abd3dfa2d5ae409fb86508d02304b362f99207d222ac63885",
+    "vllm/model_executor/layers/fused_moe/glm53_replicas.py": "4e5ec4365ce7600fd2f264ecc567a089b7bd7a3a9619e743b4b9cdf7d372a636",
+    "vllm/model_executor/layers/fused_moe/prepare_finalize/naive_dp_ep.py": "59d7c2ec84157fe2e9002a414882e8e20b0377dbb1609439b4c41ee0125676ce",
     "vllm/models/kimi_k3/nvidia/ops/recoverssm.py": "aba5a6ea599bd5adfbc9a4b040ca2d9fe2acc0e101cef0231ff3355c295ed94f",
     "vllm/renderers/hf.py": "8b66e8ffbbd0d674a47fdae382eb9e761acdc3ad72443847cbd003044fe0bda2",
     "vllm/renderers/online_renderer.py": "1dca709dcf0431b5a49bd3c745a96372148cc567f46294a1ddc98864d3a93a91",
@@ -22,9 +25,11 @@
     "vllm/v1/attention/backends/mla/flashinfer_mla_sparse.py": "92f04a1fb755518a8c462480d2e96624d379f4940a387d53d2412ed372f64387",
     "vllm/v1/attention/backends/mla/indexer.py": "d75447563d47c7a63a95e556c38d265eaadf516673e110ee43ff6043f6a1949e",
     "vllm/v1/core/sched/scheduler.py": "6083c54b9fdc4f317ebeacd177ed8252b7b8c83663a727d00d995224ccc5c939",
-    "vllm/v1/worker/gpu/model_runner.py": "262ac2a79f2c1bea41f5f379aa5eee47ef18f470b5d885afc9dc035442e96e39",
+    "vllm/v1/worker/gpu/model_runner.py": "92f9928181812f05fb265b15a967a12cd5cc9e011e34f923811d15857e4aceec",
     "vllm/v1/worker/gpu/spec_decode/acceptance_estimator.py": "4d5f7ad9e239acf22142511a054f54e7d8d89bf982a4ba05a84298c27f487227",
-    "vllm/v1/worker/gpu/spec_decode/adaptive_verification.py": "03488d17630416b11036bfe267ceb6ec8ed886e55e776258b9de4b3184cf0d2f"
+    "vllm/v1/worker/gpu/spec_decode/adaptive_verification.py": "f518c46213010ffc27f0ca41db89a5727e4a6d558312ee03d081cc2727727ac0",
+    "vllm/v1/worker/gpu/spec_decode/dflash/speculator.py": "57558ce3f2ec15d9eef28e5ae0635a0ab56a3e1b17f0325707e82e6c656815a0",
+    "vllm/v1/worker/gpu_worker.py": "bad411461f68c9a18695173c6666aa1e43cfe11cc9fb896412ab10df99492378"
   },
   "p": {
     "vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/worker.py": "2108dd3cb62663adc308c61ffe4aa6d1c89cf2e5b6554a8bde58a83f5f05eefa",

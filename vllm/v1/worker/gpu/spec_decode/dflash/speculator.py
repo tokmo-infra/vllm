@@ -641,6 +641,11 @@ class DFlashSpeculator(DraftModelSpeculator):
             parallel_config=self.vllm_config.parallel_config,
         )
         num_tokens_padded = batch_desc.num_tokens
+        if hasattr(self, '_dl_shape') and not dummy_run and not is_profile:
+            _dl_full = batch_desc.cg_mode == CUDAGraphMode.FULL
+            _dl_b = batch_desc.num_reqs if _dl_full else num_reqs
+            self._dl_shape = [batch_desc.cg_mode.name, num_reqs, _dl_b,
+                              num_tokens_padded, _dl_b * self.num_speculative_steps]
         num_tokens_across_dp = (
             batch_sync.num_tokens_across_dp if batch_sync is not None else None
         )

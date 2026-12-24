@@ -276,10 +276,17 @@ class AdaptiveVerificationManager:
         )
         self._glm_draining = False
         self._fair = False
+        self._glm_tail_ease = os.getenv('GLM_TAIL_EASE') == '1'
         self._glm_width = 30
         self._gain = 0.03
         self._glm_smooth = os.getenv("GLM_SMOOTH") == "1"
         self._glm_config_dir = os.getenv("GLM53_VERIFY_POLICY_DIR")
+        self._lab_policy = os.getenv("GLM_LAB_POLICY") if self._glm_adaptive else None
+        self._load_bands = 0
+        if self._lab_policy and self._glm_config_dir:
+            raise ValueError('choose one GLM verification policy source')
+        self._lab_next_read = 0.0
+        self._draftlab_mix = self._glm_adaptive and os.getenv("GLM_DL_MIX") == "1"
         self._glm_next_read = 0.0
         device = req_states.device
         self._copy_stream = new_d2h_stream(device)
@@ -532,10 +539,25 @@ class AdaptiveVerificationManager:
             # Keep all five under low load. Limit aggregate work, not the
             # per-request rank: only DFlash2's GPU confidence kernel picks slots.
             if (scheduled_drafts == 5).all() and (num_non_draft_tokens == 1).all():
+                if self._lab_policy:
+                    self._read_lab_policy()
+                    if self._load_bands:
+                        # Set a row cap directly: rounding via tenths can turn 96
+                        # into 97, forcing every DP peer onto a larger graph.
+                        self._gain = .04 if num_reqs >= 26 else .03
+                        self._glm_tail_ease = False
                 if num_reqs > 8 or num_reqs <= 6:
                     self._glm_draining = num_reqs > 8
                 smooth = num_reqs in (7, 8) and self._glm_draining and self._glm_smooth
-                if num_reqs <= 8 and not smooth:
+                if self._glm_tail_ease and 5 <= num_reqs <= 8:
+                    # Use the same curve for both drain and arrival, no 8->9 cliff.
+                    # Interpolate 4x6=24 to 9x4=36 total rows. At an already
+                    # padded graph boundary glm_fill can still take spare slots.
+                    self._fair = True
+                    right = 9 + (self._glm_width*9 + 5)//10
+                    target = (24 * (9-num_reqs) + right * (num_reqs-4) + 2)//5
+                    draft_budget = min(max_draft_budget,target-num_reqs)
+                elif num_reqs <= 8 and not smooth:
                     draft_budget = max_draft_budget
                 else:
                     if self._glm_config_dir:
@@ -545,6 +567,9 @@ class AdaptiveVerificationManager:
                         max_draft_budget,
                         (max(self._glm_width, 20) * num_reqs + 5) // 10,
                     )
+                    if self._load_bands and num_reqs > 8:
+                        rows = self._glm_banded_rows(num_reqs)
+                        draft_budget = min(max_draft_budget, rows - num_reqs)
                     if smooth:
                         # Flat between the K5 small shape (36 rows) and N=9.
                         next_shape = 9 + (max(20, self._glm_width) * 9 + 5) // 10
@@ -562,6 +587,39 @@ class AdaptiveVerificationManager:
             draft_budget,
         )
         return sum(num_non_draft_tokens_per_req.values()) + draft_budget
+
+
+    def _glm_banded_rows(self, n):
+        # 80 and 96 have fused packet-plan and B12 projections. Respect
+        # minimum two drafts per live request, also on larger future batches.
+        mode = self._load_bands
+        if 30 <= n <= 32 and mode >= 4:
+            if mode == 4:
+                return 96
+            if mode == 5:
+                return 96 if n == 30 else 104
+            if mode == 6:
+                return 100
+            if mode == 7:
+                return 104
+            if mode == 8:
+                return 112
+        cap = 80 if mode >= 3 and n <= 22 else 96
+        return min(4*n, max(cap, (33*n + 5)//10))
+
+    def _read_lab_policy(self):
+        # Atomic replacement; only between waves. No change to graph or KV layout.
+        import time
+        now=time.monotonic()
+        if now < self._lab_next_read: return
+        self._lab_next_read=now+0.5
+        try:
+            with open(self._lab_policy,'rb') as f: data=f.read(49)
+            width,gain,tail=map(int,data.split())
+            if len(data)<=48 and 20<=width<=45 and 0<=gain<=120 and tail in range(9):
+                self._glm_width,self._gain,self._glm_tail_ease=width,gain/1000,tail==1
+                self._load_bands=tail if tail>=2 else 0
+        except (OSError,ValueError): pass
 
     def _refresh_glm_budget(self) -> None:
         import time
@@ -586,6 +644,31 @@ class AdaptiveVerificationManager:
         self._glm_width = read("glm2width", 20, 45)
         self._gain = read("glm2gain", 0, 100) / 1000
 
+
+    def _draftlab_mixed_rows(self, planned, drafts, prefilling):
+        # Called after the runner checked decode eligibility, before DP sync.
+        n = len(drafts)
+        if (not self._glm_skip_stale or not self._lab_policy or n <= 8
+                or self._fair or self._batch_budget is None):
+            return planned
+        counts, base, budget = self._batch_budget
+        if (len(base) != n or planned != n + budget or any(x != 1 for x in base.values())
+                or any(x not in (0, 5) for x in counts.values())):
+            return planned
+        live = sum(x == 5 for x in counts.values())
+        if not 9 <= live < n or (prefilling & (drafts > 0)).any():
+            return planned
+        self._read_lab_policy()
+        if self._load_bands < 2:
+            return planned
+        rows = self._glm_banded_rows(n)
+        if not (2*live <= rows - n < budget <= 5*live):
+            return planned
+        self._fair = True
+        self._gain = .04 if n >= 26 else .03
+        self._batch_budget = counts, base, rows - n
+        return rows
+
     def glm_fill(self, n, planned, padded):
         # Only applies to full five-draft rows from this iteration. No CPU
         # view of GPU-chosen per-request lengths is needed at this point.
@@ -598,6 +681,8 @@ class AdaptiveVerificationManager:
         limit = min(
             padded, self._max_total_logits, n * (self.num_speculative_steps + 1)
         )
+        if self._draftlab_mix:
+            limit = min(limit, n + sum(drafts.values()))
         if limit > planned:
             self._batch_budget = (drafts, base, limit - n)
             return limit

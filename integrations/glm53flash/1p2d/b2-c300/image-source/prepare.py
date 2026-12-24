@@ -19,7 +19,19 @@ PATCH_SHA = '4a407b19617339ba321f547166e579daa5ba5db239fcd706545ef225d607af49'
 LIFECYCLE = PROFILE / 'store-lifecycle'
 CONNECTOR = 'vllm/distributed/kv_transfer/kv_connector/v1/'
 STORE_ROOT = CONNECTOR + 'mooncake_store/'
+MOE = 'vllm/model_executor/layers/fused_moe/'
+NEW_MODULES = {MOE + 'glm53_replicas.py', MOE + 'glm53_moelab.py'}
+GPU_WORKER = 'vllm/v1/worker/gpu_worker.py'
+# Preserve the image's installed list in layer order. gpu_worker is locked
+# in package only; P replaces it with its frozen overlay before import.
+APPENDED = (
+    MOE + 'glm53_replicas.py',
+    MOE + 'prepare_finalize/naive_dp_ep.py',
+    MOE + 'glm53_moelab.py',
+    'vllm/v1/worker/gpu/spec_decode/dflash/speculator.py',
+)
 COMMON_CHANGES = frozenset({
+    GPU_WORKER, *APPENDED,
     'vllm/model_executor/kernels/linear/nvfp4/flashinfer.py',
     'vllm/model_executor/layers/fused_moe/experts/flashinfer_cutlass_moe.py',
     'vllm/model_executor/layers/fused_moe/glm53_nvfp4.py',
@@ -93,6 +105,23 @@ def load_lifecycle():
 NATIVE = {'_store.abi3.so', 'engine.abi3.so', 'libasio.so'}
 
 
+def stage_cuda(destination):
+    root = LIFECYCLE / 'wide1224'
+    pins = json.loads((root / 'cuda-lock.json').read_text())
+    sources = {p.relative_to(root).as_posix() for p in root.rglob('*')
+               if p.suffix in ('.cu', '.cuh')}
+    if len(pins) != 10 or sources != pins.keys():
+        raise ValueError('unexpected wide1224 CUDA inventory')
+    for name, sha in pins.items():
+        src = root / name
+        target = destination / 'cuda' / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, target)
+        if src.is_symlink() or digest(target) != sha:
+            raise ValueError(f'wide1224 CUDA source drift: {name}')
+    shutil.copyfile(root / 'build.sh', destination / 'build.sh')
+
+
 def native_inputs(directory):
     # Pins come from the release checkout, not the artifact directory.
     pins = json.loads((LIFECYCLE / 'native-lock.json').read_text())
@@ -137,9 +166,10 @@ def main():
     if lifecycle:
         candidate = load_lifecycle()
         common, role_updates = candidate['common'], candidate['p']
-        if not common.keys() <= hashes.keys():
+        if common.keys() - hashes.keys() != NEW_MODULES:
             raise ValueError('lifecycle source outside base manifest')
-        if (common.keys() & lock['roles']['p'].keys()) != role_updates.keys() or (
+        p_shadows = role_updates.keys() | {GPU_WORKER}
+        if (common.keys() & lock['roles']['p'].keys()) != p_shadows or (
             common.keys() & lock['roles']['d'].keys()
         ):
             raise ValueError('lifecycle candidate shadows a frozen role')
@@ -178,6 +208,7 @@ def main():
         if digest(kernel) != 'd9d85a6babe248471413214c6d93e131e09725556fae0797ccf58d53b4617e1f':
             raise ValueError('GLM SM120 kernel source drift')
         shutil.copyfile(kernel, payload / kernel.name)
+        stage_cuda(args.destination)
         native_dest = args.destination / 'native'
         native_dest.mkdir()
         for name, sha in pins.items():
@@ -188,9 +219,10 @@ def main():
     shutil.copyfile(dockerfile, args.destination / 'Dockerfile')
     (payload / 'lock.json').write_text(json.dumps({
         'base': lock['engine_image_id'], 'roles': lock['roles'], 'package': hashes,
-        'installed': sorted(common), 'offline_qa_only': args.lifecycle_qa,
+        'installed': sorted(common.keys() - {GPU_WORKER, *APPENDED}) + list(APPENDED),
+        'offline_qa_only': args.lifecycle_qa,
         **({'native': pins, 'base_native': load_base_native()} if pins is not None else {}),
-    }, sort_keys=True, indent=2) + '\n')
+    }, sort_keys=True))
     print(f'Git package verified ({len(hashes)} files); P={len(lock["roles"]["p"])} '
           f'D={len(lock["roles"]["d"])} overlays')
 
