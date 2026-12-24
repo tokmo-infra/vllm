@@ -1120,6 +1120,70 @@ def test_get_mooncake_bootstrap_addr_rejects_invalid_external_address(address):
         get_mooncake_bootstrap_addr(config)
 
 
+@pytest.mark.parametrize(
+    "opt_in,status,blocks,expect_identity",
+    [
+        (True, RequestStatus.FINISHED_LENGTH_CAPPED, [10], True),
+        (False, RequestStatus.FINISHED_LENGTH_CAPPED, [10], False),
+        (True, RequestStatus.FINISHED_LENGTH_CAPPED, [], False),
+        (True, RequestStatus.FINISHED_ABORTED, [10], False),
+        (True, RequestStatus.FINISHED_STOPPED, [10], False),
+    ],
+)
+def test_mooncake_producer_identity(opt_in, status, blocks, expect_identity):
+    """Only a negotiated transfer with retained KV can name a producer."""
+    config = create_vllm_config(kv_connector="MooncakeConnector", kv_role="kv_producer")
+    connector = create_scheduler(config).get_kv_connector()
+    request = create_request(request_id=1, do_remote_decode=True)
+    request.kv_transfer_params["transfer_id"] = "xfer-unique"
+    if opt_in:
+        request.kv_transfer_params["return_mooncake_producer"] = True
+    request.status = status
+    delayed, reply = connector.request_finished(request, block_ids=blocks)
+    assert delayed == (bool(blocks) and status == RequestStatus.FINISHED_LENGTH_CAPPED)
+    if expect_identity:
+        assert reply == {
+            "mooncake_producer": {
+                "engine_id": config.kv_transfer_config.engine_id,
+                "dp_rank": 0,
+                "transfer_id": "xfer-unique",
+            }
+        }
+    else:
+        assert reply is None
+
+
+@pytest.mark.parametrize("local,expected_rank", [(False, 5), (True, 1)])
+def test_mooncake_multi_connector_identity(local, expected_rank):
+    """The handoff uses the same rank namespace as the worker's bootstrap."""
+    config = create_vllm_config(
+        kv_connector="MultiConnector",
+        kv_role="kv_producer",
+        kv_connector_extra_config={
+            "connectors": [
+                {"kv_connector": "MooncakeConnector", "kv_role": "kv_producer"}
+            ]
+        },
+    )
+    parallel = config.parallel_config
+    parallel.data_parallel_index = 5
+    parallel.data_parallel_rank_local = 1
+    parallel.data_parallel_external_lb = local
+    connector = create_scheduler(config).get_kv_connector()
+    request = create_request(request_id=1, do_remote_decode=True)
+    request.kv_transfer_params.update(
+        transfer_id="xfer-multi", return_mooncake_producer=True
+    )
+    request.status = RequestStatus.FINISHED_LENGTH_CAPPED
+    delayed, reply = connector.request_finished_all_groups(request, ([10],))
+    assert delayed
+    assert reply["mooncake_producer"] == {
+        "engine_id": config.kv_transfer_config.engine_id,
+        "dp_rank": expected_rank,
+        "transfer_id": "xfer-multi",
+    }
+
+
 def test_scheduler_request_finished():
     """Tests the scheduler-side logic when a request finishes.
 

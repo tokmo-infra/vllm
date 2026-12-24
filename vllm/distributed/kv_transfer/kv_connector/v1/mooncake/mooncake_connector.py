@@ -999,6 +999,14 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
         )
 
 
+def _bootstrap_rank(config: VllmConfig) -> int | None:
+    """Use the same DP namespace on the scheduler and the registered worker."""
+    parallel = config.parallel_config
+    if parallel.local_engines_only:
+        return parallel.data_parallel_rank_local
+    return parallel.data_parallel_index
+
+
 class MooncakeConnectorScheduler:
     """Implementation of Scheduler side methods."""
 
@@ -1019,6 +1027,7 @@ class MooncakeConnectorScheduler:
         self.is_kv_consumer: bool = (
             vllm_config.kv_transfer_config.kv_role == "kv_consumer"
         )
+        self.engine_id = engine_id
         logger.info("Initializing Mooncake Transfer Engine Scheduler %s", engine_id)
 
         self._is_hma_required = (
@@ -1350,6 +1359,18 @@ class MooncakeConnectorScheduler:
                 request,
                 self.get_sw_clipped_blocks(block_ids),
             )
+            # Only acknowledge retained KV. Use the local connector's identity
+            # and the transfer ID that the sender will actually publish.
+            if self.is_kv_producer and params.get("return_mooncake_producer") is True:
+                rank = _bootstrap_rank(self.vllm_config)
+                if rank is not None:
+                    return True, {
+                        "mooncake_producer": {
+                            "engine_id": self.engine_id,
+                            "dp_rank": rank,
+                            "transfer_id": params["transfer_id"],
+                        }
+                    }
 
         return delay_free_blocks, None
 
@@ -1463,10 +1484,7 @@ class MooncakeConnectorWorker:
         # Decode side: worker addresses that echoed the current layout_id.
         self._acked_layout_peers: set[str] = set()
 
-        assert (parallel_config := vllm_config.parallel_config)
-        dp_rank = parallel_config.data_parallel_index
-        dp_local_rank = parallel_config.data_parallel_rank_local
-        self.dp_rank = dp_local_rank if parallel_config.local_engines_only else dp_rank
+        self.dp_rank = _bootstrap_rank(vllm_config)
         self.pp_size = vllm_config.parallel_config.pipeline_parallel_size
         self.pp_rank = get_pp_group().rank_in_group
 
