@@ -12,7 +12,7 @@
 
 两台 D 组成**一个** TP1 DP16 EP16 实例。每卡 64 序列，batch 512，显存比例 0.98，K4 自适应，FULL_DECODE_ONLY 上限 320。主模型单次 224 行，草稿 320 行。实际验证行数看本卡当前批量。静态权重映射只用于 1214，关闭 EPLB 和权重热替换，不加 eager。服务名 `deepseek-v4.1-flash-1214`，最大上下文 1,048,576。配置上限不代表已做百万上下文压测。
 
-旧镜像 dfb62ed 不含 Cake。使用本分支重新构建，以下 local 指你的构建输出。本轮分支保留 D 侧 64/320 配置；第 27 轮实验环境为 72/360，另含调度和草稿内核改动，不应只改序列数。
+旧镜像 dfb62ed 不含 Cake。使用本分支重新构建。本轮分支保留 D 侧 64/320 配置；第 27 轮实验环境为 72/360，另含调度和草稿内核改动，不应只改序列数。
 
 ## 2. 构建或分发统一镜像
 
@@ -20,10 +20,9 @@
 
 ```bash
 git switch ds1214-1219
-git cat-file -e 62ff14d72015883b4718576dce9025cb34f6223a
 # 在有 Rust 工具链、protoc 及依赖的 Linux 环境构建；也可直接复用下述已验二进制。
 (cd rust && cargo build --locked --release -p vllm-cmd --bin vllm-rs --features native-tls-vendored)
-export IMAGE=tokmo/vllm:ds1214-1219-local
+export IMAGE=tokmo/vllm:ds1214-1219-pd-mixed-1225
 CTX=$(mktemp -d)
 bash tools/ds1214/context.sh "$CTX" "$PWD/rust/target/release/vllm-rs"
 docker build --network none --build-arg BASE_IMAGE=d17:nosync2 -t "$IMAGE" "$CTX"
@@ -31,17 +30,17 @@ docker image inspect "$IMAGE" --format '{{.Id}}'
 docker run --rm --network none "$IMAGE" --help
 ```
 
-本次复用与 `fa55188` 中 runtime 改动一致的 Linux 二进制，SHA-256 为 `6737881bbca853d15b4afdc167efecebd254fcd3ae8508566ab0cab5da0dfa31`。第二个路径必填，防止误用底图旧 Rust 入口。构建脚本从基准提交与 HEAD 之差提取源码，必须有这两个提交。补丁应用失败应检查底图，不能跳过。镜像约 41.2 GB；优先在内网仓库按摘要分发，或在构建机执行：
+本次复用与 `fa55188` 中 runtime 改动一致的 Linux 二进制，SHA-256 为 `6737881bbca853d15b4afdc167efecebd254fcd3ae8508566ab0cab5da0dfa31`。第二个路径必填，防止误用底图旧 Rust 入口。构建脚本从 HEAD 提取全部 vLLM Python 源码、角色配置、联合专家表、入口和补丁。EP16 默认采用 Coding 优先、兼顾数学的混合专家排列。补丁应用失败应检查底图，不能跳过。镜像约 41.2 GB；优先在内网仓库按摘要分发，或在构建机执行：
 
 ```bash
-export IMAGE=tokmo/vllm:ds1214-1219-local
+export IMAGE=tokmo/vllm:ds1214-1219-pd-mixed-1225
 # PEER 是预先确认的内网 SSH 目标，每台缺少镜像的节点执行一次。
 set -o pipefail
 docker save "$IMAGE" | ssh "$PEER" docker load
 ssh "$PEER" docker image inspect "$IMAGE" --format '{{.Id}}'
 ```
 
-三端核对本地 ID 及权重文件清单。重新构建产生不同 ID 时，从同一构建机分发。每台只读挂载同一套 safetensors 和索引到 `/model`，给编译缓存独立可写目录。不要把老的模型进程和新进程同时放在同一组 GPU 上。
+三端核对本地 ID 及权重文件清单。重新构建产生不同 ID 时，从同一构建机分发。每台只读挂载同一套 safetensors 和索引到 `/model`，编译缓存使用容器内部可写层。不要把老的模型进程和新进程同时放在同一组 GPU 上。
 
 ## 3. 先启动发现和缓存
 
@@ -71,7 +70,7 @@ MC_TE_FILTERS="$HCA" MC_MAX_MR_SIZE=4294967296 MC_GID_INDEX=3 MC_IB_TC=106 moonc
 
 |角色|NET_IF|HCAS|KV_HCA|额外变量|
 |---|---|---|---|---|
-|p|enp243s0f0np0|mlx5_4:1,mlx5_5:1,mlx5_6:1,mlx5_7:1|mlx5_6:1|P_GPUS=3,4,5,6，STORE_FILE 为绝对路径|
+|p|enp243s0f0np0|mlx5_4:1,mlx5_5:1,mlx5_6:1,mlx5_7:1|mlx5_6:1|P_GPUS=3,4,5,6|
 |d0|ens72np0|mlx5_4:1,mlx5_5:1,mlx5_3:1,mlx5_2:1|mlx5_3:1|LOCAL_IP=D0_IP|
 |d1|enp243s0f0np0|mlx5_4:1,mlx5_5:1,mlx5_6:1,mlx5_7:1|mlx5_6:1|LOCAL_IP 为从机地址，D0_IP 指主机|
 
@@ -79,28 +78,24 @@ MC_TE_FILTERS="$HCA" MC_MAX_MR_SIZE=4294967296 MC_GID_INDEX=3 MC_IB_TC=106 moonc
 # 先在各机设置 P_IP、D0_IP、LOCAL_IP、NET_IF、HCAS、KV_HCA、ROLE。
 export P_IP D0_IP LOCAL_IP NET_IF HCAS KV_HCA ROLE
 export MODEL_DIR=/data/models/DeepSeek-V4.1-Flash-1214
-export IMAGE=tokmo/vllm:ds1214-1219-local
-export CACHE_DIR="/data/ds1214/cache-$ROLE"
-mkdir -p "$CACHE_DIR"
+export IMAGE=tokmo/vllm:ds1214-1219-pd-mixed-1225
 if [ "$ROLE" = p ]; then
   # 仅在确认四卡全部支持互访后使用 all_lsa；其他拓扑默认 all_gin。
   export DS1214_CAKE_TRANSPORT=all_lsa DS1214_FUSED_STAGE=1
-  export P_GPUS=3,4,5,6 STORE_FILE="$CACHE_DIR/store.json"
-  cat > "$STORE_FILE" <<EOF
-{"metadata_server":"P2PHANDSHAKE","mode":"standalone-store",
-"master_server_address":"$P_IP:58617","protocol":"rdma",
-"global_segment_size":0,"local_buffer_size":1073741824,
-"device_name":"mlx5_6","enable_offload":false}
-EOF
+  export P_GPUS=3,4,5,6
 fi
+docker run --rm --network none -e P_IP -e LOCAL_IP -e D0_IP -e NET_IF -e HCAS -e KV_HCA \
+  -e DS1214_CAKE_TRANSPORT -e DS1214_FUSED_STAGE "$IMAGE" "$ROLE" --dry-run
 python3 launch.py "$ROLE"          # 仅预览
 python3 launch.py "$ROLE" --run    # 创建容器
 docker logs --tail 80 "ds1214-$ROLE"
 ```
 
-P 若更换网卡，配置中 `device_name` 也要调整。P 可独立启动。D0 与 D1 紧接着启动，不要等 D0 就绪才启动 D1。每个模型容器内存 384 GiB、共享内存 64 GiB，不绑 CPU；D 每机必须恰好可见八卡。首启需编译五个 JIT 模块。D1 无独立 HTTP；在 P、D0 检查本机 `27417/health`、gRPC 27517，DP RPC 27617，NIXL 从 28700 起，P KV 事件回放 26817。检查全部 20 个 rank 已完成初始化。
+仅只读挂载模型权重。P 在容器内生成私有 L2 配置，master 为 P_IP:58617，设备名由 KV_HCA 去掉端口得到。无需外挂 store.json、代码补丁或编译缓存。P 可独立启动。D0 与 D1 紧接着启动，不要等 D0 就绪才启动 D1。每个模型容器内存 384 GiB、共享内存 64 GiB，不绑 CPU；D 每机必须恰好可见八卡。首启需编译五个 JIT 模块。D1 无独立 HTTP；在 P、D0 检查本机 `27417/health`、gRPC 27517，DP RPC 27617，NIXL 从 28700 起，P KV 事件回放 26817。检查全部 20 个 rank 已完成初始化。
 
 `--kv-cache-dtype fp8` 是外层设置；`DS1214_KV_LAYOUT=fp4` 将主模型历史记录设为 288 B，滑窗与草稿保持紧凑 FP8，索引另存。NIXL push 使用 CUDA 直传、UCX，租约 120 秒。P 同时接 Mooncake。两端 `ds_kv21_abi` 和 P 的 `cache_prefix` 使用 `ds1214lab17-kv21-v1-fp4`，存储另加布局摘要。不要仅改一侧或删除布局检查。部署脚本用的是新变量名，不要继续依赖旧环境文件。
+
+12 月 25 日构建：`tokmo/vllm:ds1214-1219-pd-mixed-1225`，镜像 ID `sha256:22721b72eb51caab3d572be871c05f87270135dfa99c74f675ad52f485b63dd7`。复用上文 Rust 二进制；检查角色参数使用 --dry-run，不代表已跑完整集群压测。
 
 ## 5. 侧车和 Router
 
