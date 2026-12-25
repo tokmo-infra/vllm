@@ -74,6 +74,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.tp_mapping import (
     _is_attention_spec,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import get_base_request_id
+from vllm.distributed.nixl_utils import nixlRemoteDisconnectError
 from vllm.logger import init_logger
 
 if TYPE_CHECKING:
@@ -951,7 +952,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             # via the lease / watchdog.
             with self._sending_transfers_lock:
                 self._send_failures.add(request_id)
-            if not self._handle_failed_transfer(request_id, handle):
+            if not self._handle_failed_transfer(request_id, handle, error=e):
                 return handle
             return None
 
@@ -1018,6 +1019,30 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             with self._sending_transfers_lock:
                 return super().get_kv_connector_stats()
         return super().get_kv_connector_stats()
+
+    def _handle_failed_transfer(
+        self,
+        req_id: str,
+        handle: int | None,
+        failed_req_ids: set[str] | None = None,
+        record_failed_transfer: bool = True,
+        error: BaseException | None = None,
+    ) -> bool:
+        # Only the reliable producer with writer-side polling owns admission,
+        # submission and completion on one thread. Preserve other modes.
+        if (
+            self._poll_writes_on_writer
+            and record_failed_transfer
+            and nixlRemoteDisconnectError is not None
+            and isinstance(error, nixlRemoteDisconnectError)
+            and (peer := self._inflight_pushes.get(req_id)) is not None
+            and peer in self._remote_agents
+            and peer not in self._invalid_remote_engines
+        ):
+            self._mark_remote_engine_invalid(peer, time.perf_counter())
+        return super()._handle_failed_transfer(
+            req_id, handle, failed_req_ids, record_failed_transfer, error
+        )
 
     def _poll_push_writes_locked(self) -> set[str]:
         """Report terminal state only after every sibling handle is released."""
@@ -1126,8 +1151,26 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             return False
         if registration["decode_tp_size"] != 1:
             raise PushControlError("Reliable peer must have TP=1")
+        peer = registration["decode_engine_id"]
+        if self._poll_writes_on_writer and peer in self._invalid_remote_engines:
+            # Return WAIT before reserving blocks. Never retry an issued WRITE.
+            # The engine keeps each lease pinned until all handles are released
+            # and the completion has been consumed, even after a failed send.
+            with self._sending_transfers_lock:
+                if (
+                    time.perf_counter()
+                    < self._invalid_engine_backoff.get(peer, (0.0, 0.0))[1]
+                    or peer in self._engines_with_inflight_transfers()
+                ):
+                    return False
+                # This producer's writer is the sole handshake initiator.
+                # Do not remove native metadata while a handshake is running.
+                with self._handshake_lock:
+                    if self._handshake_futures:
+                        return False
+                self._cleanup_remote_engine(peer, log_eviction=False)
         future = self._ensure_handshake(
-            registration["decode_engine_id"],
+            peer,
             registration["decode_host"],
             registration["decode_port"],
             1,

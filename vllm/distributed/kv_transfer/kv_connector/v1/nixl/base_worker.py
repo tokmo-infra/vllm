@@ -4438,11 +4438,11 @@ class NixlBaseConnectorWorker:
             )
 
     def _mark_remote_engine_invalid(self, engine_id: EngineId, now: float) -> None:
-        """Schedule release of an engine whose local NIXL metadata is gone.
+        """Schedule release after a disconnect or loss of local NIXL metadata.
 
-        The first invalidation is released as soon as reads drain. Repeats
+        The first invalidation is released as soon as transfers drain. Repeats
         before the peer has stayed healthy for the max backoff double the
-        delay, during which reads fail fast instead of re-handshaking.
+        delay before allowing a fresh handshake.
         """
         # Forget engines that have stayed healthy long enough.
         for eid, (_, release_at) in list(self._invalid_engine_backoff.items()):
@@ -4458,8 +4458,8 @@ class NixlBaseConnectorWorker:
         self._invalid_engine_backoff[engine_id] = (backoff, now + backoff)
         self._invalid_remote_engines.add(engine_id)
         logger.warning(
-            "Local NIXL metadata for remote engine %s was invalidated; "
-            "re-handshaking after reads drain%s.",
+            "NIXL state for remote engine %s was invalidated; "
+            "re-handshaking after transfers drain%s.",
             engine_id,
             f" and a {backoff:.0f}s backoff" if backoff else "",
         )
