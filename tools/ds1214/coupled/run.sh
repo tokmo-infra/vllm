@@ -6,12 +6,12 @@ h=$1
 ip -o addr show enp243s0f0np0 | grep -F "11.3.0.$h/24"
 img=d17:pd27b
 case $2 in
-probe|serve) img=${COUPLED_IMAGE:-tokmo/vllm:ds1214-ep16-coupled-1225};;
+probe|serve) img=${COUPLED_IMAGE:-tokmo/vllm:ds1214-ep16-mixed-1225};;
 master|owner) [[ $(docker image inspect "$img" --format '{{.Id}}') = sha256:6e0e3e3ab905e523fcc4259a03551779a3966e071b338ba508cbdf7064484031 ]];;
 *) exit 64;;
 esac
 if [[ $img != d17:pd27b ]]; then
- [[ $(docker image inspect "$img" --format '{{.Id}}') = "${COUPLED_ID:-sha256:9121ad2431ec21bb83dfe1f5c1447f05873fd572b67afc9119923f98240052a1}" ]]
+ [[ $(docker image inspect "$img" --format '{{.Id}}') = "${COUPLED_ID:-sha256:ce730fe6cb5227b40aeed2fd7690439ff74e81a4ac447c40c7b57e4e2774b6ed}" ]]
 fi
 base=(--cap-add SYS_NICE --network host --ulimit memlock=-1:-1 --device=/dev/infiniband --log-opt max-size=100m --log-opt max-file=4)
 case $2 in

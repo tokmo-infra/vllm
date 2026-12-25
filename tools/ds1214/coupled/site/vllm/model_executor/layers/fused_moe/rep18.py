@@ -4,7 +4,7 @@ from functools import lru_cache
 import torch.distributed as dist
 @lru_cache(None)
 def plan():
- b=Path('/lab/planE.json').read_bytes();assert hashlib.sha256(b).hexdigest()=='7d1aea635a317cad895d575754c08972b66eb1928b12332fe7df1ed708204ac2'
+ b=Path('/lab/planE.json').read_bytes();assert hashlib.sha256(b).hexdigest()=='9bca70f825dec4bf472ee13b6432b6a300216a7f0d8eec918b228a9f61e3aa08'
  return json.loads(b)
 class Replica:
  def __init__(self,layer,group,device,k):
