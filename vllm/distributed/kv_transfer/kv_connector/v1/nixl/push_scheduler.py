@@ -380,6 +380,14 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
         super().update_connector_output(connector_output)
         for req_id in connector_output.finished_sending or ():
             self._finished_request_blocks.pop(req_id, None)
+        # Stop polling abandoned writes when otherwise idle. A late proof
+        # is still collected on the next engine step.
+        meta = connector_output.kv_connector_worker_meta
+        if meta is not None:
+            for rid in getattr(meta, "quarantined_recving", ()):
+                self._push_registration_deadlines.pop(rid, None)
+                self._push_cancellations.discard(rid)
+                self._push_active_receives.discard(rid)
         # On D side, finished_recving means the push completed; clear the
         # watchdog so we don't trip an expiration on a fulfilled request.
         for req_id in connector_output.finished_recving or ():

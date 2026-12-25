@@ -529,6 +529,9 @@ class Scheduler(SchedulerInterface):
         )
         self._kv_fetch_counts: dict[str, int] = dict.fromkeys(KV_FETCH_STAGES, 0)
         self._aborted_kv_loads: set[str] = set()
+        # Finished requests with unproven remote WRITEs own their original
+        # blocks but do not occupy admission slots or force idle steps.
+        self._quarantined_kv_loads: set[str] = set()
         # Requests with an async KV load in progress or blocks held for a send.
         # Workers poll for finished transfers while it is non-empty.
         self._kv_transfer_req_ids: set[str] = set()
@@ -2743,6 +2746,9 @@ class Scheduler(SchedulerInterface):
             # retryable: re-issuing the request re-runs the encode.
             error_req_ids.update(self.ec_connector.take_unavailable_requests())
 
+        if kv_connector_output and kv_connector_output.kv_connector_worker_meta:
+            error_req_ids.update(self._quarantine_kv_loads(kv_connector_output))
+
         if error_req_ids:
             error_reqs = self.finish_requests(
                 error_req_ids, RequestStatus.FINISHED_ERROR
@@ -3304,7 +3310,10 @@ class Scheduler(SchedulerInterface):
 
             request.status = finished_status
             self._free_request(request, delay_free_blocks=delay_free_blocks)
-            if delay_free_blocks:
+            if (
+                delay_free_blocks
+                and request.request_id not in self._quarantined_kv_loads
+            ):
                 self._aborted_kv_loads.add(request.request_id)
 
         return valid_requests
@@ -3447,7 +3456,9 @@ class Scheduler(SchedulerInterface):
         # Finished requests waiting on delayed connector cleanup remain in
         # self.requests after they have been removed from scheduling queues.
         num_running, num_waiting = self.get_request_counts()
-        return len(self.requests) > (num_running + num_waiting)
+        return len(self.requests) > (
+            num_running + num_waiting + len(self._quarantined_kv_loads)
+        )
 
     def _needs_no_more_steps(self, request: Request) -> bool:
         return (
@@ -3893,6 +3904,38 @@ class Scheduler(SchedulerInterface):
 
         return True
 
+    def _quarantine_kv_loads(self, output: KVConnectorOutput) -> set[str]:
+        """Fail only affected requests without releasing a DMA destination.
+
+        finish_requests already keeps blocks pinned for unfinished async loads.
+        A late terminal result follows the normal all-rank completion path.
+        """
+        failed: set[str] = set()
+        for rid in getattr(output.kv_connector_worker_meta, "quarantined_recving", ()):
+            if (
+                rid in (output.finished_recving or ())
+                or rid in self.finished_recving_kv_req_ids
+                or rid in self._quarantined_kv_loads
+            ):
+                continue
+            if rid in self._aborted_kv_loads:
+                self._aborted_kv_loads.discard(rid)
+            elif (
+                (req := self.requests.get(rid)) is not None
+                and req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+                and rid not in self.deferred_loads
+            ):
+                failed.add(rid)
+            else:
+                continue
+            self._quarantined_kv_loads.add(rid)
+            logger.warning(
+                "Quarantined KV receive %s pending WRITE drain (%d held)",
+                rid,
+                len(self._quarantined_kv_loads),
+            )
+        return failed
+
     def _update_from_kv_xfer_finished(self, kv_connector_output: KVConnectorOutput):
         """KV Connector: update the scheduler state based on the output.
 
@@ -3917,6 +3960,7 @@ class Scheduler(SchedulerInterface):
             else:
                 assert RequestStatus.is_finished(req.status)
                 self._aborted_kv_loads.discard(req_id)
+                self._quarantined_kv_loads.discard(req_id)
                 self._free_blocks(self.requests[req_id])
         for req_id in kv_connector_output.finished_sending or ():
             logger.debug("Finished sending KV transfer for request %s", req_id)

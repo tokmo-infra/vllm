@@ -13,6 +13,7 @@ import time
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from queue import Empty, SimpleQueue
 from typing import Any
 
 import msgspec
@@ -72,7 +73,7 @@ class PushControl:
             submitting its WRITE. False means retry later, with no WRITE made.
         receive_done: Called once, only after P proves every WRITE quiescent.
         timeout: Seconds before asking P to cancel an incomplete receive.
-        cancel_timeout: Seconds to wait for proof before failing closed.
+        cancel_timeout: Seconds to wait for proof before isolating these blocks.
         retry: Status retry interval; terminal results are also sent immediately.
         max_records: Backpressure bound, including out-of-order tombstones.
 
@@ -103,6 +104,12 @@ class PushControl:
         self.clock = clock
         self.counters: Counter[str] = Counter()
         self.receives: dict[str, Receive] = {}
+        # A lost producer can leave DMA outstanding. Never manufacture a
+        # completion. The scheduler fails the request but retains its blocks.
+        self.quarantined: dict[str, Receive] = {}
+        self._blocked: Counter[str] = Counter()
+        self._quarantine_events: SimpleQueue[str] = SimpleQueue()
+        self._next_probe = 0.0
         self.peers: dict[bytes, SenderPeer] = {}
         self.owners: dict[str, tuple[bytes, int]] = {}
         self.clients: dict[str, zmq.Socket] = {}
@@ -123,12 +130,18 @@ class PushControl:
         self.context.term()
 
     def add_receive(self, request_id: str, registration: dict[str, Any]) -> None:
-        if request_id in self.receives:
+        if request_id in self.receives or request_id in self.quarantined:
             raise PushControlError("Duplicate local receive")
         if not registration.get("remote_request_id"):
             raise PushControlError("Reliable push requires the exact P request ID")
-        if len(self.receives) >= self.max_records:
-            raise PushControlError("Unacknowledged push control backlog exceeded")
+        # No block addresses have been sent for a new admission yet.
+        if (
+            self._blocked[registration["remote_engine_id"]]
+            or len(self.receives) + len(self.quarantined) >= self.max_records
+        ):
+            self.counters["rejected_before_registration"] += 1
+            self.receive_done(request_id, False)
+            return
         self.receives[request_id] = Receive(
             registration=registration, deadline=self.clock() + self.timeout
         )
@@ -192,8 +205,13 @@ class PushControl:
         version, target, sequence, operation, registration = msgspec.msgpack.decode(
             body
         )
-        if version != PROTOCOL or target != self.engine_id or sequence < 1:
-            raise PushControlError("Stale or incompatible control message")
+        if version != PROTOCOL or sequence < 1:
+            raise PushControlError("Incompatible control message")
+        if target != self.engine_id:
+            # An ephemeral endpoint can be reused after P restarts. A new
+            # incarnation cannot acknowledge a WRITE issued by the old one.
+            self.counters["stale_target"] += 1
+            return
         peer = self.peers.setdefault(identity, SenderPeer())
         if peer.is_released(sequence):
             state = "CANCELLED" if operation == "CANCEL" else "RELEASED"
@@ -254,7 +272,19 @@ class PushControl:
         request_id = self.by_sequence.get((endpoint, sequence))
         if request_id is None:
             return
-        receive = self.receives[request_id]
+        receive = self.receives.get(request_id)
+        if receive is None:
+            # A late terminal reply from the original P is the only proof
+            # permitting normal failure completion and block reclamation.
+            if state not in TERMINAL:
+                return
+            receive = self.quarantined.pop(request_id)
+            self.receives[request_id] = receive
+            peer = receive.registration["remote_engine_id"]
+            self._blocked[peer] -= 1
+            if not self._blocked[peer]:
+                del self._blocked[peer]
+            self.counters["quarantine_drained"] += 1
         if receive.releasing:
             if state == "RELEASED":
                 del self.by_sequence[endpoint, sequence]
@@ -267,6 +297,26 @@ class PushControl:
             self.counters["receive_" + state.lower()] += 1
         elif state not in ("WAIT", "ACTIVE"):
             raise PushControlError("Unproven receive completion")
+
+    def take_quarantined(self) -> set[str] | None:
+        """Report uncertain receives to the engine without claiming DMA stopped."""
+        if self._quarantine_events.empty():
+            return None
+        result: set[str] = set()
+        try:
+            while True:
+                result.add(self._quarantine_events.get_nowait())
+        except Empty:
+            return result
+
+    def _probe_quarantined(self, now: float) -> None:
+        # Keep old state off the normal per-step retry path. Retry CANCEL
+        # only. No registration can be replayed after quarantine.
+        if not self.quarantined or now < self._next_probe:
+            return
+        self._next_probe = now + max(5.0, self.retry)
+        for receive in self.quarantined.values():
+            self._send_status(receive, now)
 
     def tick(self) -> None:
         """Drain available messages and retry without blocking the model thread."""
@@ -284,6 +334,7 @@ class PushControl:
                     break
                 self._response(endpoint, body)
         now = self.clock()
+        self._probe_quarantined(now)
         for request_id, receive in list(self.receives.items()):
             if not receive.releasing:
                 if now >= receive.deadline and not receive.cancelling:
@@ -292,28 +343,33 @@ class PushControl:
                     if request_id not in self.receives:
                         continue
                 if receive.cancelling and now >= receive.cancel_deadline:
-                    raise PushControlError(
-                        f"No quiescence proof for {request_id}; blocks remain pinned"
-                    )
+                    self.quarantined[request_id] = self.receives.pop(request_id)
+                    self._blocked[receive.registration["remote_engine_id"]] += 1
+                    self._quarantine_events.put(request_id)
+                    self.counters["quarantined"] += 1
+                    continue
             if not receive.endpoint or now < receive.next_send:
                 continue
-            operation = (
-                "RELEASE"
-                if receive.releasing
-                else ("CANCEL" if receive.cancelling else "REGISTER")
+            self._send_status(receive, now)
+
+    def _send_status(self, receive: Receive, now: float) -> None:
+        operation = (
+            "RELEASE"
+            if receive.releasing
+            else ("CANCEL" if receive.cancelling else "REGISTER")
+        )
+        message = (
+            PROTOCOL,
+            receive.registration["remote_engine_id"],
+            receive.sequence,
+            operation,
+            receive.registration if operation == "REGISTER" else None,
+        )
+        try:
+            self.clients[receive.endpoint].send(
+                msgspec.msgpack.encode(message), flags=zmq.NOBLOCK
             )
-            message = (
-                PROTOCOL,
-                receive.registration["remote_engine_id"],
-                receive.sequence,
-                operation,
-                receive.registration if operation == "REGISTER" else None,
-            )
-            try:
-                self.clients[receive.endpoint].send(
-                    msgspec.msgpack.encode(message), flags=zmq.NOBLOCK
-                )
-            except zmq.Again:
-                self.counters["connection_retry"] += 1
-            self.counters["sent_" + operation.lower()] += 1
-            receive.next_send = now + self.retry
+        except zmq.Again:
+            self.counters["connection_retry"] += 1
+        self.counters["sent_" + operation.lower()] += 1
+        receive.next_send = now + self.retry

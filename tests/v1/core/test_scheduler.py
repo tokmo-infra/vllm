@@ -8753,6 +8753,78 @@ def test_async_load_admission_reads_parked_reservations_from_cache(monkeypatch):
     assert scheduler._parked_reserved_blocks == sum(map(remaining, parked)) > 0
 
 
+@pytest.mark.parametrize("aborted", [False, True])
+def test_unconfirmed_write_keeps_destination_out_of_reuse(tmp_path, aborted):
+    """A quarantined D load cannot stall scheduling or recycle a writable block."""
+    import json
+
+    from tests.v1.kv_connector.unit.utils import create_model_runner_output
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.connector import (
+        QuarantinedReceives,
+    )
+
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["LlamaForCausalLM"],
+                "model_type": "llama",
+                "hidden_size": 64,
+                "intermediate_size": 128,
+                "num_attention_heads": 4,
+                "num_hidden_layers": 1,
+                "vocab_size": 128,
+                "max_position_embeddings": 512,
+            }
+        )
+    )
+    scheduler = create_scheduler(
+        model=str(tmp_path),
+        num_blocks=32,
+        max_model_len=512,
+        max_num_batched_tokens=512,
+        skip_tokenizer_init=True,
+        use_kv_connector=mock_kv(matched_tokens=96, is_async=True),
+    )
+    lost, good = create_requests(2, num_tokens=160, req_ids=["lost", "healthy"])
+    pool = scheduler.kv_cache_manager.block_pool
+    free = pool.get_num_free_blocks()
+    scheduler.add_request(lost)
+    output = scheduler.schedule()
+    assert lost.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    before = pool.get_num_free_blocks()
+    assert before < free
+    if aborted:
+        scheduler.finish_requests({lost.request_id}, RequestStatus.FINISHED_ABORTED)
+    ids = {lost.request_id}
+    scheduler.update_from_output(
+        output,
+        create_model_runner_output(
+            [], kv_connector_worker_meta=QuarantinedReceives(ids)
+        ),
+    )
+    assert lost.is_finished()
+    assert pool.get_num_free_blocks() == before
+    scheduler.update_from_output(scheduler.schedule(), create_model_runner_output([]))
+    assert not scheduler.has_requests()
+    scheduler.add_request(good)
+    output = scheduler.schedule()
+    assert good.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert pool.get_num_free_blocks() < before
+    scheduler.update_from_output(
+        output, create_model_runner_output([], finished_recving={good.request_id})
+    )
+    output = scheduler.schedule()
+    assert good.status == RequestStatus.RUNNING
+    # A real late completion can now release the lost request's blocks once.
+    scheduler.update_from_output(
+        output,
+        create_model_runner_output([good], finished_recving=ids, failed_recving=ids),
+    )
+    assert lost.request_id not in scheduler.requests
+    scheduler.finish_requests({good.request_id}, RequestStatus.FINISHED_ABORTED)
+    assert pool.get_num_free_blocks() == free
+
+
 def test_failed_load_reservation_keeps_new_async_loads_out():
     """Promotion frees a failed load's blocks, but it still needs its full sequence.
     A stale reservation would admit a new load into them and overcommit the pool."""

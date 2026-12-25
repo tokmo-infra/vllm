@@ -12,6 +12,7 @@ and worker classes; the connector classes here only forward calls.
 * `NixlConnector` – backward-compatible alias for `NixlPullConnector`.
 """
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -28,6 +29,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
     KVConnectorRole,
     KVConnectorTransferResults,
+    KVConnectorWorkerMetadata,
     SupportsHMA,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
@@ -421,6 +423,18 @@ class NixlPullConnector(NixlBaseConnector):
         self.connector_worker.start_load_kv(self._connector_metadata)
 
 
+@dataclass
+class QuarantinedReceives(KVConnectorWorkerMetadata):
+    """Fail on any unconfirmed rank. Reclamation still requires all ranks."""
+
+    quarantined_recving: set[str]
+
+    def aggregate(self, other: KVConnectorWorkerMetadata) -> "QuarantinedReceives":
+        assert isinstance(other, QuarantinedReceives)
+        self.quarantined_recving.update(other.quarantined_recving)
+        return self
+
+
 class NixlPushConnector(NixlBaseConnector):
     """Push-based (WRITE) NIXL KV transfer connector."""
 
@@ -447,6 +461,13 @@ class NixlPushConnector(NixlBaseConnector):
             )
         else:
             raise ValueError(f"Unsupported KVConnectorRole: {role}")
+
+    def build_connector_worker_meta(self) -> KVConnectorWorkerMetadata | None:
+        assert self.connector_worker is not None
+        control = self.connector_worker._control
+        if control is not None and (ids := control.take_quarantined()):
+            return QuarantinedReceives(ids)
+        return None
 
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         """Drive push processing on the worker.

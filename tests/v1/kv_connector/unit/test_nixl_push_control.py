@@ -8,7 +8,6 @@ from contextlib import contextmanager
 import msgspec
 import pytest
 import zmq
-
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_control import (
     PROTOCOL,
     PushControl,
@@ -196,17 +195,128 @@ def test_timeout_cancels_and_reclaims_after_acknowledged_drain():
         assert consumer.counters["receive_timeout"] == 1
 
 
-def test_unreachable_producer_fails_closed_without_faking_receive_completion():
+def test_unreachable_producer_pins_only_its_blocks_until_late_proof():
     with connected(timeout=0.1, cancel_timeout=0.1) as pair:
         producer, consumer, wire, writes, results = pair
         reg = registration()
         consumer.add_receive(reg["request_id"], reg)
         consumer.connect_receive(reg["request_id"], wire.endpoint)
         drive(producer, consumer, wire, lambda: len(writes) == 1)
-        with pytest.raises(PushControlError, match="blocks remain pinned"):
-            drive(producer, consumer, wire, lambda: False)
+        drive(
+            producer,
+            consumer,
+            wire,
+            lambda: (
+                producer.counters["write_started"] == 1
+                and consumer.counters["quarantined"] == 1
+            ),
+        )
         assert results == []
-        assert reg["request_id"] in consumer.receives
+        assert consumer.take_quarantined() == {reg["request_id"]}
+        assert not consumer.take_quarantined()
+        assert reg["request_id"] in consumer.quarantined
+        assert not consumer.receives
+        # A new receive for the failed incarnation never advertises blocks.
+        rejected = registration(1)
+        consumer.add_receive(rejected["request_id"], rejected)
+        assert results == [(rejected["request_id"], False)]
+        # The original WRITE cannot be reported successful after cancellation.
+        producer.complete_send(reg["remote_request_id"], True)
+        drive(
+            producer,
+            consumer,
+            wire,
+            lambda: not consumer.quarantined and not consumer.receives,
+        )
+        assert results[-1] == (reg["request_id"], False)
+        assert len(results) == 2
+        assert len(writes) == 1
+        # The peer can be admitted again after proving quiescence.
+        fresh = registration(2)
+        consumer.add_receive(fresh["request_id"], fresh)
+        consumer.connect_receive(fresh["request_id"], wire.endpoint)
+        drive(producer, consumer, wire, lambda: len(writes) == 2)
+        producer.complete_send(fresh["remote_request_id"], True)
+        drive(producer, consumer, wire, lambda: not consumer.receives)
+        assert results[-1] == (fresh["request_id"], True)
+
+
+def test_two_decoders_survive_producer_loss_and_complete_on_other_producer():
+    """Kill one peer with real TCP registrations pending on two decoders."""
+    writes = []
+    done = []
+
+    def start(reg):
+        writes.append(reg["remote_request_id"])
+        return True
+
+    lost = PushControl("prefill", "127.0.0.1", start, lambda *_: None)
+    good = PushControl("healthy", "127.0.0.1", start, lambda *_: None)
+    consumers = [
+        PushControl(
+            f"decode-{idx}",
+            "127.0.0.1",
+            lambda _: False,
+            lambda rid, ok: done.append((rid, ok)),
+            timeout=1,
+            cancel_timeout=0.1,
+            retry=0.01,
+        )
+        for idx in range(2)
+    ]
+
+    def pump_until(condition, *servers):
+        deadline = time.monotonic() + 4
+        while not condition():
+            assert time.monotonic() < deadline
+            for peer in [*consumers, *servers]:
+                peer.tick()
+            good.server.poll(1)
+
+    try:
+        for idx, d in enumerate(consumers):
+            reg = dict(registration(idx), decode_engine_id=d.engine_id)
+            d.add_receive(reg["request_id"], reg)
+            d.connect_receive(reg["request_id"], lost.endpoint)
+        pump_until(lambda: len(writes) == 2, lost)
+        lost.close()
+        for idx, d in enumerate(consumers):
+            d.cancel(registration(idx)["request_id"])
+        pump_until(lambda: all(d.counters["quarantined"] == 1 for d in consumers))
+        assert done == []
+        for idx, d in enumerate(consumers):
+            reg = dict(
+                registration(idx + 2),
+                decode_engine_id=d.engine_id,
+                remote_engine_id="healthy",
+            )
+            d.add_receive(reg["request_id"], reg)
+            d.connect_receive(reg["request_id"], good.endpoint)
+        pump_until(lambda: len(writes) == 4, good)
+        for rid in writes[2:]:
+            good.complete_send(rid, True)
+        pump_until(lambda: all(not d.receives for d in consumers), good)
+        assert sorted(done) == [("decode-2", True), ("decode-3", True)]
+        for idx, d in enumerate(consumers):
+            assert d.take_quarantined() == {registration(idx)["request_id"]}
+            assert len(d.quarantined) == 1
+    finally:
+        for d in consumers:
+            d.close()
+        if not lost.server.closed:
+            lost.close()
+        good.close()
+
+
+def test_stale_cancel_cannot_supply_proof_from_replacement_producer():
+    with connected() as pair:
+        producer, consumer, wire, writes, results = pair
+        wire.back.send(
+            msgspec.msgpack.encode((PROTOCOL, "previous", 1, "CANCEL", None))
+        )
+        drive(producer, consumer, wire, lambda: producer.counters["stale_target"] == 1)
+        assert not producer.peers
+        assert not writes and not results
 
 
 def test_missing_exact_producer_id_is_rejected_before_any_registration():
