@@ -15,7 +15,7 @@ def plan():
     b = Path("/opt/ds1214/experts.json").read_bytes()
     assert (
         hashlib.sha256(b).hexdigest()
-        == "d2829fc3c751dec8d408d3ca2c416860c113e9f9611541971ab0608254974b1d"
+        == "67b71cc0c598b4e686de8b37e36db2afa249386bd86fb8c5ba3891c3b2231147"
     )
     return json.loads(b)
 
