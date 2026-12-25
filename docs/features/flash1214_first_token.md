@@ -15,3 +15,9 @@ For a deployment check, send `只回复：OK` with seed 5 and an output cap of
 128. Test both streaming and ordinary Chat with thinking on and off.
 Verify the final answer, finish reason and reasoning usage. Use an isolated
 decoder with the guard enabled when comparing against the original behavior.
+
+The R14 Rust frontend retains the public alias at the HTTP layer while
+the Python engine reports the weight path as its served name. Only the
+dedicated 1214 decode image may set
+TOKMO_FLASH1214_DECODE_MODEL=deepseek-v4.1-flash-1214 to opt in for
+the /model mount. Any other alias or KV role remains ineligible.

@@ -130,6 +130,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
 from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.ec_connector import get_ec_connector
 from vllm.v1.worker.gpu.eplb_utils import EPLBController, step_eplb_after
+from vllm.v1.worker.gpu.flash1214 import enabled as flash1214_enabled
 from vllm.v1.worker.gpu.flash1214 import for_sampler
 from vllm.v1.worker.gpu.input_batch import (
     InputBatch,
@@ -1363,10 +1364,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if self.is_last_pp_rank and new_req_data.sampling_params is not None:
                 assert self.sampler is not None
                 params = new_req_data.sampling_params
-                if (
-                    self.model_config.served_model_name == "deepseek-v4.1-flash-1214"
-                    and self.vllm_config.kv_transfer_config is not None
-                    and self.vllm_config.kv_transfer_config.kv_role == "kv_consumer"
+                kv = self.vllm_config.kv_transfer_config
+                if flash1214_enabled(
+                    self.model_config.served_model_name, kv.kv_role if kv else None
                 ):
                     params = for_sampler(new_req_data.prompt_token_ids, params)
                 self.sampler.add_request(req_index, params)

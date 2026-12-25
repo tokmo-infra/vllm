@@ -1,15 +1,38 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 from unittest import TestCase, main
+from unittest.mock import patch
 
 from vllm.sampling_params import SamplingParams
-from vllm.v1.worker.gpu.flash1214 import ASSISTANT, CLOSE, OPEN, for_sampler
+from vllm.v1.worker.gpu.flash1214 import (
+    ASSISTANT,
+    CLOSE,
+    MODEL_ID,
+    OPEN,
+    enabled,
+    for_sampler,
+)
 
 ON = [ASSISTANT, OPEN]
 
 
 class FirstToken(TestCase):
+    def test_model_alias_requires_explicit_identity(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertTrue(enabled(MODEL_ID, "kv_consumer"))
+            self.assertFalse(enabled("/model", "kv_consumer"))
+            os.environ["TOKMO_FLASH1214_DECODE_MODEL"] = "other"
+            self.assertFalse(enabled("/model", "kv_consumer"))
+            os.environ["TOKMO_FLASH1214_DECODE_MODEL"] = MODEL_ID
+            self.assertTrue(enabled("/model", "kv_consumer"))
+            self.assertFalse(enabled("other", "kv_consumer"))
+            for role in (None, "kv_producer", "kv_both"):
+                self.assertFalse(enabled("/model", role))
+                self.assertFalse(enabled(MODEL_ID, role))
+
+
     def test_only_the_first_position_masks_close(self):
         p = SamplingParams(max_tokens=64, stop_token_ids=[7])
         result = for_sampler(ON, p)

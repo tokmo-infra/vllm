@@ -3,6 +3,7 @@
 
 """First-token guard for the Flash 1214 V2 decode worker only."""
 
+import os
 from copy import copy
 
 from vllm.sampling_params import SamplingParams
@@ -11,6 +12,17 @@ from vllm.v1.worker.gpu.sample.logit_bias import MAX_NUM_STOP_TOKEN_IDS
 ASSISTANT = 128804
 OPEN = 128821
 CLOSE = 128822
+MODEL_ID = "deepseek-v4.1-flash-1214"
+
+
+def enabled(served_name: object, kv_role: str | None) -> bool:
+    """The Rust frontend can leave the Python engine with its mount path."""
+    if kv_role != "kv_consumer":
+        return False
+    return served_name == MODEL_ID or (
+        served_name == "/model"
+        and os.getenv("TOKMO_FLASH1214_DECODE_MODEL") == MODEL_ID
+    )
 
 
 def for_sampler(prompt: list[int] | None, params: SamplingParams) -> SamplingParams:
