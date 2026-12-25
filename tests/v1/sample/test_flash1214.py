@@ -27,11 +27,13 @@ class FirstToken(TestCase):
             self.assertFalse(enabled("/model", "kv_consumer"))
             os.environ["TOKMO_FLASH1214_DECODE_MODEL"] = MODEL_ID
             self.assertTrue(enabled("/model", "kv_consumer"))
+            first = for_sampler(ON, SamplingParams(seed=5, max_tokens=96))
+            self.assertEqual(first.min_tokens, 1)
+            self.assertEqual(first.all_stop_token_ids, {CLOSE})
             self.assertFalse(enabled("other", "kv_consumer"))
             for role in (None, "kv_producer", "kv_both"):
                 self.assertFalse(enabled("/model", role))
                 self.assertFalse(enabled(MODEL_ID, role))
-
 
     def test_only_the_first_position_masks_close(self):
         p = SamplingParams(max_tokens=64, stop_token_ids=[7])
