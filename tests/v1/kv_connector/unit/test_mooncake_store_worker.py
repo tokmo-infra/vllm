@@ -2658,7 +2658,7 @@ def test_recv_thread_uses_single_batch_when_no_disk_offload_budget(monkeypatch):
     store.batch_get_replica_desc.assert_not_called()
 
 
-def test_recv_thread_keys_chunk_by_lookup_selected_boundary():
+def test_recv_thread_rejects_tail_key_from_different_chunk():
     store = MagicMock()
     store.batch_get_into_multi_buffers.return_value = [256, 256]
     thread = _make_store_recving_thread(store)
@@ -2674,11 +2674,8 @@ def test_recv_thread_keys_chunk_by_lookup_selected_boundary():
 
     thread._handle_request(req)
 
-    keys = store.batch_get_into_multi_buffers.call_args.args[0]
-    assert keys == [
-        "test-model@tp_rank:0@pcp0@dcp0@layers:0-2@group:0@6130",
-        "test-model@tp_rank:0@pcp0@dcp0@layers:0-2@group:0@6132",
-    ]
+    store.batch_get_into_multi_buffers.assert_not_called()
+    assert thread.get_and_clear_failed_requests() == {"req-a"}
 
 
 def test_recv_thread_logs_tier_summary_when_enabled(monkeypatch, caplog_vllm):
@@ -2891,7 +2888,7 @@ def test_recv_thread_reports_unsplittable_key_larger_than_budget():
 def test_recv_thread_partial_load_failure_reports_block_ids_without_hma():
     store = MagicMock()
     # First key fails, second succeeds.
-    store.batch_get_into_multi_buffers.return_value = [-1, 0]
+    store.batch_get_into_multi_buffers.return_value = [-1, 256]
     thread = _make_store_recving_thread(store)
 
     thread._handle_request(_make_load_req("req-a", [b"h0", b"h1"], token_len=32))
@@ -2903,7 +2900,7 @@ def test_recv_thread_partial_load_failure_reports_block_ids_without_hma():
 
 def test_recv_thread_partial_load_failure_reports_request_with_hma():
     store = MagicMock()
-    store.batch_get_into_multi_buffers.return_value = [-1, 0]
+    store.batch_get_into_multi_buffers.return_value = [-1, 256]
     thread = _make_store_recving_thread(store, is_hma_required=True)
 
     thread._handle_request(_make_load_req("req-a", [b"h0", b"h1"], token_len=32))
@@ -4892,6 +4889,7 @@ def _make_bare_worker(
     MooncakeDistributedStore.
     """
     worker = object.__new__(mooncake_store_worker.MooncakeStoreWorker)
+    worker._close_lock = threading.Lock()
     worker.cache_config = MagicMock()
     worker.cache_config.num_gpu_blocks = num_gpu_blocks
     worker.store = MagicMock()
@@ -6647,6 +6645,16 @@ def test_lookup_records_results_and_failure_status(results):
     assert stats.data["lookup_exists"][0]["num_keys"] == 2
 
 
+def test_store_worker_partial_registration_failure_releases_store(monkeypatch):
+    w = _make_bare_worker()
+    store = w.store
+    monkeypatch.setattr(w, "_register_kv_caches", MagicMock(side_effect=ValueError("bad region")))
+    with pytest.raises(ValueError, match="bad region"):
+        w.register_kv_caches({})
+    store.close.assert_called_once()
+    assert w.store is None
+
+
 def test_store_worker_close_releases_store():
     worker = _make_bare_worker()
     store = worker.store
@@ -6668,14 +6676,46 @@ def test_store_worker_close_is_idempotent():
     store.close.assert_called_once_with()
 
 
-def test_store_worker_close_swallows_store_errors():
+def test_store_worker_close_failure_is_terminal():
     worker = _make_bare_worker()
-    worker.store.close.side_effect = RuntimeError("boom")
+    worker.store.close.return_value = -1
+    with pytest.raises(RuntimeError, match="close failed"):
+        worker.close()
+    with pytest.raises(RuntimeError, match="not confirmed"):
+        worker.close()
+    worker.store.close.assert_called_once()
 
-    # A failure tearing down the store must not propagate out of close().
-    worker.close()
 
-    assert worker.store is None
+def test_close_waits_for_native_call_before_releasing_buffers():
+    w = _make_bare_worker()
+    started, release = threading.Event(), threading.Event()
+    q = w.store_service.load_queue
+    t = mooncake_store_worker.KVTransferThread(
+        w.store, [], 16, 0, threading.Event(), "slow-get", request_queue=q
+    )
+
+    def handle(_):
+        started.set()
+        release.wait(10)
+        q.task_done()
+
+    t._handle_request = handle
+    w.kv_recv_threads = [t]
+    store = w.store
+    t.start()
+    q.put(object())
+    assert started.wait(2)
+    closer = threading.Thread(target=w.close)
+    closer.start()
+    try:
+        closer.join(0.1)
+        assert closer.is_alive()
+        store.close.assert_not_called()
+    finally:
+        release.set()
+        closer.join(5)
+    assert not t.is_alive() and not closer.is_alive()
+    store.close.assert_called_once()
 
 
 def test_blob_block_hashes_wire_roundtrip():

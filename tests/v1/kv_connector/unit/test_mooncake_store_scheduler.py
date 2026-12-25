@@ -96,6 +96,9 @@ def _make_bare_scheduler(
     scheduler._unfinished_request_ids = {"req-0"}
     scheduler._unfinished_requests = {}
     scheduler._load_failed_req_ids = set()
+    scheduler._inflight_loads = {}
+    scheduler._retry_prefix = {}
+    scheduler._retry_missing_prefix = False
     scheduler._request_trackers = {}
     scheduler._finished_partial_tail_metas = {}
     scheduler._finished_lookahead_metas = {}
@@ -1299,6 +1302,7 @@ def test_failed_load_skips_store_lookup_until_finished():
     scheduler.client = lookup_client
     request = _make_admission_request()
     assert scheduler.get_num_new_matched_tokens(request, 0) == (32, True)
+    scheduler._inflight_loads[request.request_id] = (0, 32)
     scheduler.update_connector_output(
         KVConnectorOutput(failed_recving={request.request_id})
     )
@@ -1312,6 +1316,38 @@ def test_failed_load_skips_store_lookup_until_finished():
     finished_output.finished_req_ids = {request.request_id}
     scheduler.build_connector_meta(finished_output)
     assert scheduler._load_failed_req_ids == set()
+
+
+def test_store_retry_rechecks_only_one_shorter_prefix():
+    s = _make_bare_scheduler()
+    s._retry_missing_prefix = s.load_async = True
+    req = _make_admission_request()
+    rid = req.request_id
+    req.has_failed_kv_load = True
+    s._unfinished_requests[rid] = (req, ())
+    s._inflight_loads[rid] = (0, 48)
+    s.client = _StubLookupClient(32)
+    output = KVConnectorOutput(
+        failed_recving={rid}, finished_recving={rid},
+        kv_connector_worker_meta=MooncakeStoreWorkerMetadata(missing_at={rid: 32}),
+    )
+    s.update_connector_output(output)
+    assert not req.has_failed_kv_load
+    assert s.get_num_new_matched_tokens(req, 16) == (16, True)
+    assert s.client.num_tokens == [33]
+    req.has_failed_kv_load = True
+    s._inflight_loads[rid] = (0, 32)
+    output.kv_connector_worker_meta.missing_at[rid] = 16
+    s.update_connector_output(output)
+    assert req.has_failed_kv_load
+    assert s.get_num_new_matched_tokens(req, 0) == (0, False)
+    assert s.client.num_tokens == [33]
+
+
+def test_other_connector_failure_does_not_poison_store():
+    s = _make_bare_scheduler()
+    s.update_connector_output(KVConnectorOutput(failed_recving={"req-0"}))
+    assert not s._load_failed_req_ids
 
 
 def test_failed_load_of_aborted_request_is_not_tracked():

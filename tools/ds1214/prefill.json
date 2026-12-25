@@ -90,6 +90,7 @@
           "kv_connector_extra_config": {
             "cache_prefix": "ds1214lab17-kv21-v1-fp4",
             "lookup_async": true,
+            "retry_missing_prefix": true,
             "lookup_timeout_s": 15.0
           }
         }

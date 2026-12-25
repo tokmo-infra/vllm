@@ -194,6 +194,13 @@ class MooncakeStoreScheduler:
         # hit while the GET keeps failing, so they skip the store from then on
         # and recompute locally instead of reloading in a loop.
         self._load_failed_req_ids: set[str] = set()
+        self._inflight_loads: dict[str, tuple[int, int]] = {}
+        self._retry_prefix: dict[str, int] = {}
+        self._retry_missing_prefix = bool(
+            kvc_extra_config.get("retry_missing_prefix", False)
+            and self._num_workers == 1
+            and self.load_async
+        )
         self._finished_partial_tail_metas: dict[str, ReqMeta] = {}
         self._finished_lookahead_metas: dict[str, ReqMeta] = {}
 
@@ -213,6 +220,7 @@ class MooncakeStoreScheduler:
         if (
             not self.enable_lookup
             or not self.lookup_async
+            or request.request_id in self._load_failed_req_ids
             or request.skip_reading_external_kv
             or request.num_tokens < self._lookup_align()
             or not request.block_hashes
@@ -242,9 +250,14 @@ class MooncakeStoreScheduler:
         if request.num_tokens < self._lookup_align():
             return 0, False
 
+        # A concurrent eviction may have removed just the tail. Reconcile
+        # all groups again; a shorter prefix has different window masks.
+        limit = self._retry_prefix.get(request.request_id)
+        if limit is not None and limit <= num_computed_tokens:
+            return 0, False
         lookup_result = self.client.lookup(
             request.request_id,
-            request.num_tokens,
+            request.num_tokens if limit is None else limit + 1,
             request.block_hashes,
             non_block=self.lookup_async,
         )
@@ -252,6 +265,8 @@ class MooncakeStoreScheduler:
             # Lookup not ready yet; scheduler will retry on a later step.
             return None, False
         num_external_hit_tokens = lookup_result.hit_length
+        if limit is not None and num_external_hit_tokens > limit:
+            return 0, False
 
         if num_external_hit_tokens < num_computed_tokens:
             need_to_allocate = 0
@@ -331,6 +346,8 @@ class MooncakeStoreScheduler:
             self._unfinished_requests.pop(finished_req_id, None)
             self._unfinished_request_ids.discard(finished_req_id)
             self._load_failed_req_ids.discard(finished_req_id)
+            self._inflight_loads.pop(finished_req_id, None)
+            self._retry_prefix.pop(finished_req_id, None)
 
         preempted_ids = scheduler_output.preempted_req_ids or set()
         for req_id in preempted_ids:
@@ -341,6 +358,7 @@ class MooncakeStoreScheduler:
             self.load_specs.pop(req_id, None)
             self._request_trackers.pop(req_id, None)
             self._unfinished_requests.pop(req_id, None)
+            self._inflight_loads.pop(req_id, None)
 
         meta = MooncakeStoreConnectorMetadata(
             self._unfinished_request_ids,
@@ -509,6 +527,12 @@ class MooncakeStoreScheduler:
             meta.add_request(req_meta)
         self._finished_lookahead_metas.clear()
 
+        for item in meta.requests:
+            spec = item.load_spec
+            if spec is not None and spec.can_load:
+                self._inflight_loads[item.req_id] = (
+                    spec.vllm_cached_tokens, spec.kvpool_cached_tokens
+                )
         if not self._capacity_only:
             self._reference_save_blocks(meta.requests)
         return meta
@@ -786,11 +810,32 @@ class MooncakeStoreScheduler:
         # block-level invalid_block_ids are not needed here. A request aborted
         # mid-load is cleaned up before its failure arrives; skip it so the
         # entry is not leaked.
-        self._load_failed_req_ids |= (
-            connector_output.failed_recving & self._unfinished_request_ids
-        )
-
         meta = connector_output.kv_connector_worker_meta
+        for rid in connector_output.failed_recving:
+            bounds = self._inflight_loads.pop(rid, None)
+            if bounds is None or rid not in self._unfinished_request_ids:
+                continue  # Another child of MultiConnector, or already aborted.
+            self._load_failed_req_ids.add(rid)
+            if (
+                self._retry_missing_prefix
+                and rid not in self._retry_prefix
+                and isinstance(meta, MooncakeStoreWorkerMetadata)
+                and rid in meta.missing_at
+                and rid in (connector_output.finished_recving or ())
+            ):
+                local, target = bounds
+                cap = meta.missing_at[rid] // self._block_size * self._block_size
+                request = self._unfinished_requests[rid][0]
+                if local < cap < target and request.has_failed_kv_load:
+                    # Engine has already invalidated the failed allocation. The
+                    # next admission re-probes local KV and reads into fresh pages.
+                    self._retry_prefix[rid] = cap
+                    self._load_failed_req_ids.discard(rid)
+                    request.has_failed_kv_load = False
+                    logger.info("Rechecking Mooncake prefix up to %d tokens", cap)
+        for rid in connector_output.finished_recving or ():
+            self._inflight_loads.pop(rid, None)
+
         if not isinstance(meta, MooncakeStoreWorkerMetadata):
             return
         kv_cache_manager = self._kv_cache_manager

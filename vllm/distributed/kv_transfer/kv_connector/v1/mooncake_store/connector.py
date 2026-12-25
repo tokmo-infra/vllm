@@ -235,8 +235,11 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         the store created is released with that handle. An engine borrowed from
         MooncakeConnector stays owned by that connector. Invoked from the
         engine's explicit shutdown path and as a backstop from `__del__`;
-        a no-op on the scheduler role, which holds no store handle.
+        the scheduler also drains its asynchronous lookup client.
         """
+        scheduler = getattr(self, "connector_scheduler", None)
+        if scheduler is not None:
+            scheduler.client.close()
         worker = getattr(self, "connector_worker", None)
         if worker is not None:
             worker.close()
