@@ -1,1 +1,0 @@
-{"metadata_server":"P2PHANDSHAKE","mode":"standalone-store","master_server_address":"11.3.0.81:58617","protocol":"rdma","global_segment_size":0,"local_buffer_size":1073741824,"device_name":"mlx5_6","enable_offload":false}
