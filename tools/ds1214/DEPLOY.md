@@ -44,6 +44,8 @@ ssh "$PEER" docker image inspect "$IMAGE" --format '{{.Id}}'
 
 ## 3. 先启动发现和缓存
 
+使用水位、L3 回读和 RDMA 修复前，先按 [Mooncake 原生构建与验证](mooncake/README.md) 更新配套组件。旧版 0.3.14 底图不含这些原生补丁。
+
 1. 确认 GPU 空闲、内存足够、容器可访问 `/dev/infiniband`，用 `nvidia-smi topo -m`、`ibdev2netdev` 和 `show_gids` 确认网卡、RoCE v2 的 GID 3 和 TC 106 适配当前网络。确认双向 RDMA、内网 RPC、回包地址及动态端口可达。不能把一台机器上的 mlx5 编号直接复制到另一台。
 2. P 上复用已验收的私网 etcd，或用独立数据目录启动单节点，监听 P 内网地址 52717，peer 仅回环 52718。检查 `etcdctl --endpoints="$ETCD_ENDPOINTS" endpoint health`。为本套服务指定唯一发现域。不要和未排空的服务共用注册名。
 3. 在 P 启动独立 master。P 和 D0 分别启动四个存储客户端，逐个绑定本机对应 HCA 的 RDMA 地址。若复用现有八段，先核对目标 master 和容量，不重复启动。L2 共 1,424 GiB，无 L3。

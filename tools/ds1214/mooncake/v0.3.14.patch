@@ -1,0 +1,2385 @@
+diff --git a/mooncake-store/include/allocator.h b/mooncake-store/include/allocator.h
+index 007e4846b88329d8597ff50441ffd632beb41822..1c802c9e8b463578e5de141a75ba676231ace053 100644
+--- a/mooncake-store/include/allocator.h
++++ b/mooncake-store/include/allocator.h
+@@ -393,7 +393,11 @@ class OffsetBufferAllocator
+     void deallocate(AllocatedBuffer* handle) override;
+
+     size_t capacity() const override { return total_size_; }
+-    size_t size() const override { return GetUsageBytes(); }
++    size_t size() const override {
++        return replica_type_ == ReplicaType::MEMORY
++                   ? payload_bytes_.load(std::memory_order_relaxed)
++                   : GetUsageBytes();
++    }
+     uintptr_t base() const override { return base_; }
+     std::string getSegmentName() const override { return segment_name_; }
+     std::string getTransportEndpoint() const override {
+@@ -421,6 +425,9 @@ class OffsetBufferAllocator
+
+     // offset allocator implementation
+     std::shared_ptr<offset_allocator::OffsetAllocator> offset_allocator_;
++    // DRAM watermarks charge occupied bins via BufferAllocatorBase. Keep
++    // requested bytes separate for size(), descriptors and segment metrics.
++    std::atomic_size_t payload_bytes_{0};
+ };
+
+ struct RestoredOffsetBufferAllocator {
+diff --git a/mooncake-store/include/file_storage.h b/mooncake-store/include/file_storage.h
+index 2f79806f94d5d183fb66a007ce2a23e4cd6f6f73..ec158be6c3a619d89fb7416bc47b74dd60705d40 100644
+--- a/mooncake-store/include/file_storage.h
++++ b/mooncake-store/include/file_storage.h
+@@ -101,7 +101,7 @@ class FileStorage {
+
+     // Allocate request-scoped staging from the fixed-capacity accelerator-
+     // pinned restore arena. The returned handle releases its sub-allocation
+-    // back to the arena; FileStorage retains ownership of the backing memory.
++    // back to the arena and keeps its backing memory alive until release.
+     [[nodiscard]] std::optional<BufferHandle> AllocatePinnedStagingBuffer(
+         size_t size) {
+         if (!pinned_restore_arena_allocator_) return std::nullopt;
+@@ -295,6 +295,9 @@ class FileStorage {
+         const std::vector<std::string>& keys, const std::vector<int64_t>& sizes,
+         bool prefer_pinned);
+
++    BatchGetResult PublishBatch(std::shared_ptr<AllocatedBatch> batch);
++    void InitRestoreArena(PinnedBufferPool::Buffer buffer,
++                          const std::string& protocol);
+     void ClientBufferGCThreadFunc();
+
+     /**
+@@ -309,7 +312,6 @@ class FileStorage {
+     std::string local_rpc_addr_;
+     // Pinned memory for GPU staging and SSD-to-GPU restores.
+     std::unique_ptr<PinnedBufferPool> pinned_buffer_pool_;
+-    PinnedBufferPool::Buffer pinned_restore_arena_;
+     std::shared_ptr<ClientBufferAllocator> pinned_restore_arena_allocator_;
+     std::shared_ptr<StorageBackendInterface> storage_backend_;
+     std::shared_ptr<ClientBufferAllocator> client_buffer_allocator_;
+diff --git a/mooncake-store/include/local_ssd/manager.h b/mooncake-store/include/local_ssd/manager.h
+index df6a5576f89c072d92408be6431fe28c12db64e0..d0185a16bc4c6fdbb38883e321605a3af039fcde 100644
+--- a/mooncake-store/include/local_ssd/manager.h
++++ b/mooncake-store/include/local_ssd/manager.h
+@@ -23,6 +23,9 @@ class LocalSsdTaskMailbox {
+
+     ErrorCode EnqueueOffload(OffloadTaskItem task, size_t limit);
+     std::vector<OffloadTaskItem> SetOffloadingAndTakePending(bool enabled);
++    // Leave unclaimed tasks in the mailbox, still cancellable and deduplicated.
++    std::vector<OffloadTaskItem> SetOffloadingAndTakePending(bool enabled,
++                                                            size_t max_items);
+     bool RemoveOffload(const TenantId& tenant_id, std::string_view key);
+
+     ErrorCode EnqueuePromotion(PromotionTaskItem task);
+@@ -85,6 +88,9 @@ class LocalSsdManager {
+                              size_t limit);
+     tl::expected<std::vector<OffloadTaskItem>, ErrorCode>
+     SetOffloadingAndTakePending(const UUID& client_id, bool enabled);
++    tl::expected<std::vector<OffloadTaskItem>, ErrorCode>
++    SetOffloadingAndTakePending(const UUID& client_id, bool enabled,
++                                size_t max_items);
+     bool RemoveOffload(const UUID& client_id, const TenantId& tenant_id,
+                        std::string_view key);
+     size_t RemoveOffloadFromAll(const TenantId& tenant_id,
+diff --git a/mooncake-store/include/master_service.h b/mooncake-store/include/master_service.h
+index 1ad87b83f90381435614ad43017449cd0bd62ec1..a13bb4a1f1d8f4ed406d1abf165b52630494a89c 100644
+--- a/mooncake-store/include/master_service.h
++++ b/mooncake-store/include/master_service.h
+@@ -80,6 +80,26 @@ class MasterServiceTestPeer;
+ class PrefetchTaskMasterTest;
+ }  // namespace test
+
++namespace eviction {
++
++struct MemoryFitConfig {
++    size_t request_bytes{0};  // Opt in with MC_EVICTION_FIT_REQUEST_BYTES.
++    uint64_t min_slots{64};
++    std::chrono::milliseconds interval{1000};
++
++    static MemoryFitConfig FromEnvironment();
++};
++
++class MemoryScanBackoff {
++   public:
++    std::chrono::milliseconds Update(StorageUsage before, StorageUsage after);
++
++   private:
++    unsigned stalled_rounds_{0};
++};
++
++}  // namespace eviction
++
+ /*
+  * @brief MasterService is the main class for the master server.
+  * Lock order: To avoid deadlocks, the following lock order should be followed:
+diff --git a/mooncake-store/include/offload_read_recovery.h b/mooncake-store/include/offload_read_recovery.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..4a0d9bf505d922bf22d07c125468040625fda0c0
+--- /dev/null
++++ b/mooncake-store/include/offload_read_recovery.h
+@@ -0,0 +1,75 @@
++#pragma once
++
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <utility>
++#include "types.h"
++
++namespace mooncake::detail {
++// Only an owner staging RPC may be replayed. It takes keys and sizes,
++// never the requester's destination addresses. Never replay a DMA error.
++struct RestoreAttempt {
++    ErrorCode status;
++    bool before_transfer;
++};
++
++template <class Objects, class Read, class Finish>
++void ReadOffloadBatch(Objects& objects, Read read, Finish finish) {
++    using Clock = std::chrono::steady_clock;
++    const auto started = Clock::now();
++    auto first = read(objects);
++    if (!first.before_transfer || objects.empty()) {
++        finish(objects, first.status);
++        return;
++    }
++    const auto missing = [](ErrorCode code) {
++        return code == ErrorCode::INVALID_KEY ||
++               code == ErrorCode::BUCKET_NOT_FOUND ||
++               code == ErrorCode::OBJECT_NOT_FOUND;
++    };
++    if (first.status == ErrorCode::RPC_TIMEOUT && objects.size() <= 8 &&
++        Clock::now() - started < std::chrono::milliseconds(2500)) {
++        uint64_t budget = 128ULL << 20;
++        for (const auto& [key, slices] : objects) {
++            for (const auto& slice : slices) {
++                if (slice.size > budget) {
++                    finish(objects, first.status);
++                    return;
++                }
++                budget -= slice.size;
++            }
++        }
++        // A late reply can leave an owner reservation until its normal TTL.
++        // Throttle a failing endpoint instead of doubling the offered load.
++        static std::atomic<int64_t> next_ms{0};
++        auto old = next_ms.load(std::memory_order_relaxed);
++        auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
++                       Clock::now().time_since_epoch()).count();
++        if (now >= old && next_ms.compare_exchange_strong(old, now + 5000)) {
++            first = read(objects);
++        }
++        finish(objects, first.status);
++        return;
++    }
++    // Bucket lookup rejects the whole endpoint batch on a single missing key.
++    // Bisect only a proven pre-transfer miss. Never revisit successful subsets.
++    int remaining = 16;
++    auto resolve = [&](auto&& self, Objects& group, RestoreAttempt result) -> void {
++        if (!result.before_transfer || !missing(result.status) ||
++            group.size() == 1 || remaining < 2 ||
++            Clock::now() - started >= std::chrono::milliseconds(250)) {
++            finish(group, result.before_transfer && missing(result.status)
++                              ? ErrorCode::OBJECT_NOT_FOUND : result.status);
++            return;
++        }
++        remaining -= 2;
++        Objects left;
++        const auto half = group.size() / 2;
++        while (left.size() < half) left.insert(group.extract(group.begin()));
++        self(self, left, read(left));
++        self(self, group, read(group));
++    };
++    resolve(resolve, objects, first);
++}
++}  // namespace mooncake::detail
+diff --git a/mooncake-store/include/offset_allocator/offset_allocator.h b/mooncake-store/include/offset_allocator/offset_allocator.h
+index 268de7523264133aba3bfc3c75a03a4353281d1d..02942b0ec59fc34adfd2eb30d872247f0a0bd09b 100644
+--- a/mooncake-store/include/offset_allocator/offset_allocator.h
++++ b/mooncake-store/include/offset_allocator/offset_allocator.h
+@@ -54,6 +54,12 @@ struct OffsetAllocStorageReport {
+     uint64_t largestFreeRegion;
+ };
+
++struct FitReport {
++    uint64_t slots = 0;
++    uint64_t empty_slots = 0;
++    uint64_t free_bytes = 0;
++};
++
+ struct OffsetAllocStorageReportFull {
+     struct Region {
+         uint64_t size;
+@@ -171,6 +177,10 @@ class OffsetAllocator : public std::enable_shared_from_this<OffsetAllocator> {
+     // the request cannot be represented by this allocator.
+     [[nodiscard]] uint64_t normalizedAllocationSize(size_t size) const;
+
++    // Conservative free-bin estimate; visit at most limit fitting nodes.
++    [[nodiscard]] std::optional<FitReport> fitReport(size_t request_bytes,
++                                                     uint64_t limit) const;
++
+     // Returns a mutex-free atomic upper-bound hint for the largest allocatable
+     // free region. The hint may be larger than the current value after a
+     // successful allocation, is tightened on a locked allocation failure, and
+@@ -253,6 +263,7 @@ class __Allocator {
+     uint32 free(OffsetAllocation allocation);
+
+     uint32 allocationSize(OffsetAllocation allocation) const;
++    uint64_t fitSlots(uint32 normalized, uint64_t limit) const;
+     OffsetAllocStorageReport storageReport() const;
+     OffsetAllocStorageReportFull storageReportFull() const;
+
+diff --git a/mooncake-store/include/real_client.h b/mooncake-store/include/real_client.h
+index bfa896994ef97a1396f8d77a62db2c0f8ebeff9c..83762f10218093414507f72aa22f37fb36000284 100644
+--- a/mooncake-store/include/real_client.h
++++ b/mooncake-store/include/real_client.h
+@@ -983,7 +983,7 @@ class RealClient : public PyClient {
+     tl::expected<void, ErrorCode> batch_get_into_offload_object_internal(
+         const std::string &target_rpc_service_addr,
+         std::unordered_map<std::string, std::vector<Slice>> &objects,
+-        const OffloadReadRange *read_range = nullptr);
++        const OffloadReadRange *read_range = nullptr, bool *before_transfer = nullptr);
+
+     // Owner restore for LOCAL_DISK: RPC batch_get_offload_object or
+     // BatchGetLocal. Callers copy out of the restored arena (sequential
+diff --git a/mooncake-store/include/segment.h b/mooncake-store/include/segment.h
+index cec1cc40e77ac9d0d15895fc2c8afbac637eed3b..7e620a7c53cdcc264e7291dca46a462c313cbe05 100644
+--- a/mooncake-store/include/segment.h
++++ b/mooncake-store/include/segment.h
+@@ -383,8 +383,14 @@ class SegmentManager {
+      */
+     [[nodiscard]] StorageUsageSnapshot GetMemoryUsageSnapshot() const;
+
++    // Estimate how many requests fit in contiguous DRAM regions, capped at
++    // limit. No estimate for empty, unsupported or incomplete allocator sets.
++    [[nodiscard]] std::optional<offset_allocator::FitReport> GetMemoryFit(
++        size_t request_bytes, uint64_t limit) const;
++
+     /**
+      * @brief Return aggregate DRAM usage in O(1) without segment_mutex_.
++     * Includes Offset bin rounding, unlike the payload metrics snapshot.
+      *
+      * Best-effort: used/capacity may tear briefly across mount/unmount,
+      * matching the previous metric-gauge watermark reads. An unmounted
+diff --git a/mooncake-store/include/storage_backend.h b/mooncake-store/include/storage_backend.h
+index a439bc79ba4252e183b4253e34a29151d548f25a..f8dae33de1390d2bcd796dd2eb8972bd5054dd9c 100644
+--- a/mooncake-store/include/storage_backend.h
++++ b/mooncake-store/include/storage_backend.h
+@@ -1081,14 +1081,23 @@ class BucketStorageBackend : public StorageBackendInterface {
+      * emptyDir sizeLimit — so it captures bucket files that linger after their
+      * objects are logically evicted (which the in-memory total_size_ misses).
+      * Result is cached for bucket_backend_config_.disk_scan_cache_ms to bound
+-     * the scan cost regardless of offload rate. Caller must hold mutex_.
++     * the scan cost regardless of offload rate. Never walk the filesystem
++     * while holding the metadata lock needed by BatchLoad.
+      */
+-    int64_t ActualDiskBytesUsedLocked() const;
++    int64_t ActualDiskBytesUsedLocked() const
++        REQUIRES(disk_usage_mutex_) EXCLUDES(mutex_);
+
+-    // Cached result of ActualDiskBytesUsedLocked() and when it was taken.
+-    mutable int64_t cached_disk_bytes_ GUARDED_BY(mutex_) = -1;
++    // Serialize quota snapshots with write reservations, publication and
++    // invalidation. Readers take only mutex_; never acquire these in reverse.
++    mutable Mutex disk_usage_mutex_ ACQUIRED_BEFORE(mutex_);
++    mutable int64_t cached_disk_bytes_ GUARDED_BY(disk_usage_mutex_) = -1;
+     mutable std::chrono::steady_clock::time_point cached_disk_bytes_at_
+-        GUARDED_BY(mutex_);
++        GUARDED_BY(disk_usage_mutex_);
++
++    friend struct BucketPhysicalScanTestPeer;
++    // Installed by tests before any concurrent operations.
++    std::function<void()> after_physical_scan_for_test_;
++    std::function<void()> before_bucket_write_for_test_;
+
+     /**
+      * @brief Phase 2 of eviction: delete persisted metadata for each evicted
+diff --git a/mooncake-store/include/transfer_task.h b/mooncake-store/include/transfer_task.h
+index bb80eb975fecb8dd4d4f059cad12b4ef9dc151a2..925ca07a1b26d27eae5ba6c318ca8c9f862027fc 100644
+--- a/mooncake-store/include/transfer_task.h
++++ b/mooncake-store/include/transfer_task.h
+@@ -1,6 +1,7 @@
+ #pragma once
+
+ #include <atomic>
++#include <chrono>
+ #include <condition_variable>
+ #include <cstdint>
+ #include <cstring>
+@@ -247,13 +248,17 @@ class FilereadOperationState : public OperationState {
+  */
+ class TransferEngineOperationState : public OperationState {
+    public:
+-    TransferEngineOperationState(TransferEngine& engine, BatchID batch_id,
+-                                 size_t batch_size)
++    using Clock = std::chrono::steady_clock;
++    static constexpr auto kTimeout = std::chrono::seconds(60);
++
++    TransferEngineOperationState(
++        TransferEngine& engine, BatchID batch_id, size_t batch_size,
++        Clock::time_point deadline = Clock::now() + kTimeout)
+         : engine_(engine),
+           tent_engine_(engine.getTentEngine().get()),
+           batch_id_(batch_id),
+           batch_size_(batch_size),
+-          start_ts_(getCurrentTimeInMilli()) {}
++          deadline_(deadline) {}
+
+     ~TransferEngineOperationState();
+
+@@ -266,20 +271,21 @@ class TransferEngineOperationState : public OperationState {
+     }
+
+    private:
+-    /**
+-     * @brief Check the current completion status of the task, make sure to lock
+-     * the mutex before calling this function.
+-     * Updates the internal state and returns true if the task is completed.
+-     */
+-    void check_task_status();
++    // Caller holds mutex_. Pollers must leave an unretired failure pending.
++    void check_task_status(bool wait_for_drain);
+
+-    void set_result_internal(ErrorCode error_code);
++    void set_result_internal(ErrorCode error_code, bool wait_for_drain);
++
++    friend class TransferSubmitter;
++    bool drain_classic_rdma(bool wait);
+
+     TransferEngine& engine_;
+     mooncake::tent::TransferEngine* tent_engine_;
+     BatchID batch_id_;
+     size_t batch_size_;
+-    const int64_t start_ts_;
++    Clock::time_point deadline_;
++    // Also latches a failure across nonblocking polls until it can be exposed.
++    std::optional<Clock::time_point> drain_deadline_;
+ };
+
+ /**
+diff --git a/mooncake-store/src/allocator.cpp b/mooncake-store/src/allocator.cpp
+index 9f51d9f181e537cda6c66bc8b324c98a36b85205..e5b5c2a2bc7bc3c78160eddc79e1092f7a8f3316 100644
+--- a/mooncake-store/src/allocator.cpp
++++ b/mooncake-store/src/allocator.cpp
+@@ -439,7 +439,12 @@ std::unique_ptr<AllocatedBuffer> OffsetBufferAllocator::allocate(size_t size) {
+         return nullptr;
+     }
+
+-    RecordAllocation(size);
++    if (replica_type_ == ReplicaType::MEMORY) {
++        payload_bytes_.fetch_add(size, std::memory_order_relaxed);
++        RecordAllocation(offset_allocator_->normalizedAllocationSize(size));
++    } else {
++        RecordAllocation(size);
++    }
+     if (replica_type_ == ReplicaType::MEMORY) {
+         MasterMetricManager::instance().inc_allocated_mem_size(segment_name_,
+                                                                size);
+@@ -456,7 +461,13 @@ void OffsetBufferAllocator::deallocate(AllocatedBuffer* handle) {
+         // when the OffsetAllocationHandle goes out of scope
+         size_t freed_size = handle->size();
+         handle->offset_handle_.reset();
+-        RecordDeallocation(freed_size);
++        if (replica_type_ == ReplicaType::MEMORY) {
++            payload_bytes_.fetch_sub(freed_size, std::memory_order_relaxed);
++            RecordDeallocation(
++                offset_allocator_->normalizedAllocationSize(freed_size));
++        } else {
++            RecordDeallocation(freed_size);
++        }
+         if (replica_type_ == ReplicaType::MEMORY) {
+             MasterMetricManager::instance().dec_allocated_mem_size(
+                 segment_name_, freed_size);
+diff --git a/mooncake-store/src/file_storage.cpp b/mooncake-store/src/file_storage.cpp
+index e1f53b00d81a0fbc74de74063ad783fba4932935..dbbfeaf49da589023ca7019b1b2ab484178ae364 100644
+--- a/mooncake-store/src/file_storage.cpp
++++ b/mooncake-store/src/file_storage.cpp
+@@ -64,12 +64,7 @@ FileStorage::FileStorage(const FileStorageConfig& config,
+             auto buffer = PinnedBufferPool::AllocatePinned(
+                 static_cast<size_t>(config.pinned_restore_arena_size));
+             if (buffer.pinned_host.addr) {
+-                pinned_restore_arena_ = std::move(buffer);
+-                pinned_restore_arena_allocator_ = ClientBufferAllocator::create(
+-                    pinned_restore_arena_.data, pinned_restore_arena_.capacity,
+-                    client->GetProtocol());
+-                LOG(INFO) << "Initialized pinned SSD restore arena, size="
+-                          << pinned_restore_arena_.capacity;
++                InitRestoreArena(std::move(buffer), client->GetProtocol());
+             } else {
+                 LOG(WARNING) << "Failed to allocate pinned SSD restore arena";
+             }
+@@ -115,12 +110,32 @@ FileStorage::FileStorage(const FileStorageConfig& config,
+ #endif
+ }
+
++void FileStorage::InitRestoreArena(PinnedBufferPool::Buffer buffer,
++                                   const std::string& protocol) {
++    // BufferHandle retains its allocator through shared_from_this(). Make
++    // that same owner retain the external allocation, even after shutdown.
++    struct RestoreArena final : ClientBufferAllocator {
++        RestoreArena(PinnedBufferPool::Buffer backing, const std::string& proto)
++            : ClientBufferAllocator(backing.data, backing.capacity, proto),
++              storage(std::move(backing)) {}
++        PinnedBufferPool::Buffer storage;
++    };
++    pinned_restore_arena_allocator_ =
++        std::make_shared<RestoreArena>(std::move(buffer), protocol);
++    LOG(INFO) << "Initialized pinned SSD restore arena, size="
++              << pinned_restore_arena_allocator_->size();
++}
++
+ FileStorage::~FileStorage() {
+     LOG(INFO) << "Shutdown FileStorage...";
++    draining_.store(true);
+     heartbeat_running_ = false;
+     if (heartbeat_thread_.joinable()) {
+         heartbeat_thread_.join();
+     }
++    // The heartbeat may have launched a rescan capturing this. Join it
++    // before the flags it uses are destroyed (they follow the future).
++    if (rescan_future_.valid()) rescan_future_.wait();
+     client_buffer_gc_running_ = false;
+     if (client_buffer_gc_thread_.joinable()) {
+         client_buffer_gc_thread_.join();
+@@ -326,25 +341,35 @@ FileStorage::LoadRanges(const std::vector<std::string>& keys,
+     return allocated_batch;
+ }
+
++FileStorage::BatchGetResult FileStorage::PublishBatch(
++    std::shared_ptr<AllocatedBatch> batch) {
++    BatchGetResult result{batch->batch_id, std::move(batch->pointers)};
++    // Only the handles back the published addresses. Don't retain request
++    // keys or slice metadata for the duration of the remote lease.
++    batch->slices.clear();
++    MutexLocker locker(&client_buffer_mutex_);
++    // A slow SSD read must not consume the lease advertised to the peer.
++    batch->lease_timeout =
++        std::chrono::steady_clock::now() +
++        std::chrono::milliseconds(config_.client_buffer_gc_ttl_ms);
++    client_buffer_allocated_batches_.emplace(result.batch_id, std::move(batch));
++    return result;
++}
++
+ tl::expected<FileStorage::BatchGetResult, ErrorCode> FileStorage::BatchGet(
+     const std::vector<std::string>& keys, const std::vector<int64_t>& sizes) {
+     auto start_time = std::chrono::steady_clock::now();
+     auto load_result = LoadBatch(keys, sizes, false);
+     if (!load_result) return tl::make_unexpected(load_result.error());
+
+-    auto allocated_batch = std::move(load_result.value());
+-    uint64_t batch_id = allocated_batch->batch_id;
+-    BatchGetResult batch_result{batch_id, allocated_batch->pointers};
+-
+-    MutexLocker locker(&client_buffer_mutex_);
+-    client_buffer_allocated_batches_.emplace(batch_id,
+-                                             std::move(allocated_batch));
++    auto batch_result = PublishBatch(std::move(*load_result));
+     auto end_time = std::chrono::steady_clock::now();
+     auto elapsed_time = std::chrono::duration_cast<std::chrono::microseconds>(
+                             end_time - start_time)
+                             .count();
+     VLOG(1) << "Time taken for FileStorage::BatchGet: " << elapsed_time
+-            << "us, key size: " << keys.size() << ", batch_id: " << batch_id;
++            << "us, key size: " << keys.size()
++            << ", batch_id: " << batch_result.batch_id;
+     return batch_result;
+ }
+
+@@ -419,13 +444,7 @@ FileStorage::BatchGetRanges(const std::vector<std::string>& keys,
+     auto load_result = LoadRanges(keys, offsets, lengths, object_sizes, false);
+     if (!load_result) return tl::make_unexpected(load_result.error());
+
+-    auto allocated_batch = std::move(load_result.value());
+-    uint64_t batch_id = allocated_batch->batch_id;
+-    BatchGetResult batch_result{batch_id, allocated_batch->pointers};
+-    MutexLocker locker(&client_buffer_mutex_);
+-    client_buffer_allocated_batches_.emplace(batch_id,
+-                                             std::move(allocated_batch));
+-    return batch_result;
++    return PublishBatch(std::move(*load_result));
+ }
+
+ tl::expected<FileStorage::LocalBatchResult, ErrorCode>
+@@ -1428,10 +1447,6 @@ FileStorage::AllocateBatch(const std::vector<std::string>& keys,
+     }
+     auto result = std::make_shared<AllocatedBatch>();
+     result->batch_id = next_batch_id_.fetch_add(1, std::memory_order_relaxed);
+-    std::chrono::steady_clock::time_point now =
+-        std::chrono::steady_clock::now();
+-    auto lease_timeout =
+-        now + std::chrono::milliseconds(config_.client_buffer_gc_ttl_ms);
+     static constexpr size_t kDirectIOAlignment = 4096;
+
+     u_int64_t total_size = 0;
+@@ -1488,7 +1503,6 @@ FileStorage::AllocateBatch(const std::vector<std::string>& keys,
+         // correction)
+         result->pointers.emplace_back(reinterpret_cast<uintptr_t>(data_ptr));
+         result->handles.emplace_back(std::move(alloc_result.value()));
+-        result->lease_timeout = lease_timeout;
+     }
+     result->total_size = total_size;
+     return result;
+diff --git a/mooncake-store/src/local_ssd/manager.cpp b/mooncake-store/src/local_ssd/manager.cpp
+index add47977c82ae6d622f52e60fc19eb876428ae20..32f715343bc86bfce36b80e77a4ad320ae268c2a 100644
+--- a/mooncake-store/src/local_ssd/manager.cpp
++++ b/mooncake-store/src/local_ssd/manager.cpp
+@@ -2,6 +2,7 @@
+
+ #include <algorithm>
+ #include <iterator>
++#include <limits>
+ #include <mutex>
+ #include <utility>
+
+@@ -28,14 +29,35 @@ ErrorCode LocalSsdTaskMailbox::EnqueueOffload(OffloadTaskItem task,
+
+ std::vector<OffloadTaskItem> LocalSsdTaskMailbox::SetOffloadingAndTakePending(
+     bool enabled) {
+-    MutexLocker lock(&mutex_);
+-    enable_offloading_ = enabled;
++    return SetOffloadingAndTakePending(enabled,
++                                        std::numeric_limits<size_t>::max());
++}
++
++std::vector<OffloadTaskItem> LocalSsdTaskMailbox::SetOffloadingAndTakePending(
++    bool enabled, size_t max_items) {
+     std::vector<OffloadTaskItem> tasks;
+-    tasks.reserve(pending_offloads_.size());
+-    for (auto& [_, task] : pending_offloads_) {
++    decltype(pending_offloads_) drained;
++    {
++        MutexLocker lock(&mutex_);
++        enable_offloading_ = enabled;
++        const size_t count = std::min(max_items, pending_offloads_.size());
++        if (count == 0) return tasks;
++        tasks.reserve(count);
++        if (count < pending_offloads_.size()) {
++            auto it = pending_offloads_.begin();
++            while (tasks.size() < count) {
++                tasks.push_back(std::move(it->second));
++                it = pending_offloads_.erase(it);
++            }
++            return tasks;
++        }
++        // Detach the whole batch atomically with respect to cancellation.
++        // Move the tasks and free the old key table outside the mailbox lock.
++        drained.swap(pending_offloads_);
++    }
++    for (auto& [_, task] : drained) {
+         tasks.push_back(std::move(task));
+     }
+-    pending_offloads_.clear();
+     return tasks;
+ }
+
+@@ -229,11 +251,19 @@ ErrorCode LocalSsdManager::EnqueueOffload(const UUID& client_id,
+ tl::expected<std::vector<OffloadTaskItem>, ErrorCode>
+ LocalSsdManager::SetOffloadingAndTakePending(const UUID& client_id,
+                                              bool enabled) {
++    return SetOffloadingAndTakePending(client_id, enabled,
++                                        std::numeric_limits<size_t>::max());
++}
++
++tl::expected<std::vector<OffloadTaskItem>, ErrorCode>
++LocalSsdManager::SetOffloadingAndTakePending(const UUID& client_id,
++                                             bool enabled, size_t max_items) {
+     auto client = FindClient(client_id);
+     if (!client) {
+         return tl::unexpected(ErrorCode::SEGMENT_NOT_FOUND);
+     }
+-    return client->record->mailbox.SetOffloadingAndTakePending(enabled);
++    return client->record->mailbox.SetOffloadingAndTakePending(enabled,
++                                                               max_items);
+ }
+
+ bool LocalSsdManager::RemoveOffload(const UUID& client_id,
+diff --git a/mooncake-store/src/master_service.cpp b/mooncake-store/src/master_service.cpp
+index 4167f5224f4b2cc168be02daefe6549ea005a08f..f6f02f50cc674b698a16b8181bfaec82f37dba27 100644
+--- a/mooncake-store/src/master_service.cpp
++++ b/mooncake-store/src/master_service.cpp
+@@ -35,6 +35,7 @@
+ #include "config/dfs_enablement_config.h"
+ #include "config/master_metadata_config.h"
+ #include "environ.h"
++#include "integer_parser.h"
+ #include "segment.h"
+ #include "segment/region_driver.h"
+ // nof_runtime.h is compiled unconditionally (returns a null initiator in
+@@ -8336,8 +8337,14 @@ auto MasterService::OffloadObjectHeartbeat(const UUID& client_id,
+         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+     }
+     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
++    // Bound each RPC while leaving the backlog in the cancellable mailbox.
++    // At the default 50k queue limit this takes at most 13 batches without
++    // new arrivals. Disabling must release every queued source ref below.
++    constexpr size_t kMaxOffloadsPerHeartbeat = 4096;
+     auto pending = local_ssd_manager_.SetOffloadingAndTakePending(
+-        client_id, enable_offloading);
++        client_id, enable_offloading,
++        enable_offloading ? kMaxOffloadsPerHeartbeat
++                          : std::numeric_limits<size_t>::max());
+     if (!pending) {
+         LOG(ERROR) << "Local disk segment not found with client id = "
+                    << client_id;
+@@ -9649,9 +9656,48 @@ auto MasterService::NotifyPromotionFailure(const UUID& client_id,
+     return {};
+ }
+
++eviction::MemoryFitConfig eviction::MemoryFitConfig::FromEnvironment() {
++    const auto& env = Environ::Process();
++    const auto request = env.Get("MC_EVICTION_FIT_REQUEST_BYTES");
++    if (!request) return {};
++    const auto bytes = TryParseInteger<size_t>(*request);
++    if (bytes && *bytes == 0) return {};
++    const auto slots = TryParseInteger<uint64_t>(
++        env.Get("MC_EVICTION_FIT_MIN_SLOTS").value_or("64"));
++    const auto ms = TryParseInteger<int64_t>(
++        env.Get("MC_EVICTION_FIT_CHECK_MS").value_or("1000"));
++    if (!bytes || !slots || !*slots || *slots > 1024 || !ms || *ms < 1000 ||
++        *ms > 86400000) {
++        LOG(WARNING) << "[EVICT-FIT] invalid configuration; disabled";
++        return {};
++    }
++    return {*bytes, *slots, std::chrono::milliseconds(*ms)};
++}
++
++std::chrono::milliseconds eviction::MemoryScanBackoff::Update(
++    StorageUsage before, StorageUsage after) {
++    // Newly queued offloads and concurrent writers can leave no net space
++    // even when the eviction policy reports progress.
++    const auto released = before.used_bytes > after.used_bytes
++                              ? before.used_bytes - after.used_bytes
++                              : 0;
++    if (before.capacity_bytes != after.capacity_bytes ||
++        released > before.capacity_bytes / 1000) {
++        stalled_rounds_ = 0;
++        return std::chrono::milliseconds::zero();
++    }
++    stalled_rounds_ = std::min(5u, stalled_rounds_ + 1);
++    return std::chrono::milliseconds(16u << stalled_rounds_);
++}
++
+ void MasterService::EvictionThreadFunc() {
+     VLOG(1) << "action=eviction_thread_started";
+
++    using Clock = std::chrono::steady_clock;
++    const auto fit = eviction::MemoryFitConfig::FromEnvironment();
++    auto next_fit_check = Clock::now() + fit.interval;
++    auto next_scan = Clock::time_point::min();
++    eviction::MemoryScanBackoff backoff;
+     auto last_discard_time = std::chrono::system_clock::now();
+     auto next_dfs_eviction_time = std::chrono::steady_clock::now();
+     while (eviction_running_) {
+@@ -9666,21 +9712,46 @@ void MasterService::EvictionThreadFunc() {
+         }
+
+         const auto now = std::chrono::system_clock::now();
+-        double used_ratio = segment_manager_.GetMemoryUsage().used_ratio();
+-        if (used_ratio > eviction_high_watermark_ratio_ ||
+-            (need_mem_eviction_ && eviction_ratio_ > 0.0)) {
++        const auto before = segment_manager_.GetMemoryUsage();
++        const double used_ratio = before.used_ratio();
++        const auto scan_time = Clock::now();
++        const bool can_scan = scan_time >= next_scan;
++        const bool pressure = used_ratio > eviction_high_watermark_ratio_ ||
++                              (need_mem_eviction_ && eviction_ratio_ > 0.0);
++        bool fit_pressure = false;
++        if (can_scan && !pressure && fit.request_bytes &&
++            eviction_ratio_ > 0.0 && scan_time >= next_fit_check) {
++            const auto sample = segment_manager_.GetMemoryFit(
++                fit.request_bytes, fit.min_slots);
++            fit_pressure = sample && sample->free_bytes &&
++                           sample->slots < fit.min_slots;
++            LOG(INFO) << "[EVICT-FIT] available=" << sample.has_value()
++                      << " pressure=" << fit_pressure
++                      << " slots_capped=" << (sample ? sample->slots : 0)
++                      << " free_bytes=" << (sample ? sample->free_bytes : 0)
++                      << " request=" << fit.request_bytes
++                      << " min_slots=" << fit.min_slots;
++            next_fit_check = Clock::now() + fit.interval;
++        }
++        if (can_scan && (pressure || fit_pressure)) {
+             LOG(INFO) << "[EVICT-TRIGGER] memory_ratio=" << used_ratio
+                       << " high_watermark=" << eviction_high_watermark_ratio_
+                       << " need_mem_eviction=" << need_mem_eviction_
+                       << " eviction_ratio=" << eviction_ratio_;
+-            double evict_ratio_target = std::max(
+-                eviction_ratio_,
+-                used_ratio - eviction_high_watermark_ratio_ + eviction_ratio_);
+-            double evict_ratio_lowerbound =
+-                std::max(evict_ratio_target * 0.5,
+-                         used_ratio - eviction_high_watermark_ratio_);
+-            BatchEvict(evict_ratio_target, evict_ratio_lowerbound);
+-            LOG(INFO) << "[EVICT-DONE] BatchEvict execution completed.";
++            const double excess =
++                std::max(0.0, used_ratio - eviction_high_watermark_ratio_);
++            const double target = fit_pressure ? std::min(0.05, eviction_ratio_)
++                                               : eviction_ratio_ + excess;
++            BatchEvict(target, std::max(target * 0.5, excess));
++            const auto after = segment_manager_.GetMemoryUsage();
++            const auto delay = backoff.Update(before, after);
++            const auto end = Clock::now();
++            // Pace only L2 scans; other maintenance keeps its normal cadence.
++            next_scan = end + delay;
++            next_fit_check = end + fit.interval;
++            LOG(INFO) << "[EVICT-DONE] used_before=" << before.used_bytes
++                      << " used_after=" << after.used_bytes
++                      << " backoff_ms=" << delay.count();
+             last_discard_time = now;
+         } else if (now - last_discard_time > put_start_release_timeout_sec_) {
+             // Try discarding expired processing keys and ongoing replication
+diff --git a/mooncake-store/src/offset_allocator.cpp b/mooncake-store/src/offset_allocator.cpp
+index cfe526e3ad866a4455597123e93be2cc697a5224..a17c379ec1a1dea9de7b63b5a2407678563367a5 100644
+--- a/mooncake-store/src/offset_allocator.cpp
++++ b/mooncake-store/src/offset_allocator.cpp
+@@ -468,6 +468,22 @@ OffsetAllocStorageReport __Allocator::storageReport() const {
+             .largestFreeRegion = largestFreeRegion};
+ }
+
++uint64_t __Allocator::fitSlots(uint32 normalized, uint64_t limit) const {
++    if (!normalized || !limit || m_freeOffset >= m_max_capacity) return 0;
++    uint64_t slots = 0;
++    for (uint32 i = NUM_LEAF_BINS; i-- > 0;) {
++        if (m_binIndices[i] == Node::unused) continue;
++        const uint32 per_region = SmallFloat::floatToUint(i) / normalized;
++        if (!per_region) break;
++        for (auto node = m_binIndices[i]; node != Node::unused;
++             node = m_nodes[node].binListNext) {
++            if (per_region >= limit - slots) return limit;
++            slots += per_region;
++        }
++    }
++    return slots;
++}
++
+ OffsetAllocStorageReportFull __Allocator::storageReportFull() const {
+     OffsetAllocStorageReportFull report;
+     for (uint32 i = 0; i < NUM_LEAF_BINS; i++) {
+@@ -637,9 +653,30 @@ uint64_t OffsetAllocator::normalizedAllocationSize(size_t size) const {
+     if (fake_size > SmallFloat::MAX_BIN_SIZE) {
+         return 0;
+     }
++#ifdef OFFSET_ALLOCATOR_NOT_ROUND_UP
++    return fake_size << m_multiplier_bits;
++#else
+     return static_cast<uint64_t>(SmallFloat::floatToUint(
+                SmallFloat::uintToFloatRoundUp(static_cast<uint32>(fake_size))))
+            << m_multiplier_bits;
++#endif
++}
++
++std::optional<FitReport> OffsetAllocator::fitReport(size_t request_bytes,
++                                                   uint64_t limit) const {
++    const auto normalized = normalizedAllocationSize(request_bytes);
++    if (!normalized || !limit) return std::nullopt;
++    const auto units = static_cast<uint32>(normalized >> m_multiplier_bits);
++    MutexLocker guard(&m_mutex);
++    if (!m_allocator) return std::nullopt;
++    // Compare against the same conservative bin estimate for an empty pool.
++    const auto empty_bin =
++        SmallFloat::uintToFloatRoundDown(m_allocator->m_size);
++    return FitReport{
++        .slots = m_allocator->fitSlots(units, limit),
++        .empty_slots = SmallFloat::floatToUint(empty_bin) / units,
++        .free_bytes = m_allocator->storageReport().totalFreeSpace
++                      << m_multiplier_bits};
+ }
+
+ OffsetAllocStorageReport OffsetAllocator::storageReport() const {
+diff --git a/mooncake-store/src/real_client.cpp b/mooncake-store/src/real_client.cpp
+index 456ad6560f0820c2a8e899efbd2853a78211ea13..f484557a6b5f3ef0df718ac69f9fdba06ef155f7 100644
+--- a/mooncake-store/src/real_client.cpp
++++ b/mooncake-store/src/real_client.cpp
+@@ -1,3 +1,4 @@
++#include "offload_read_recovery.h"
+ #include <unistd.h>
+ #include <fcntl.h>
+ #include <sys/mman.h>
+@@ -8776,34 +8777,29 @@ RealClient::batch_get_into_multi_buffers_internal(
+
+             for (auto &[endpoint, objects] : offload_objects) {
+                 if (objects.empty()) continue;
+-                auto read_result =
+-                    batch_get_into_offload_object_internal(endpoint, objects);
+-                // On success: results[original_index] was already pre-filled
+-                // with total_size when valid_local_disk_ops was built; nothing
+-                // to update. Only overwrite on failure.
+-                if (!read_result) {
+-                    for (auto &[key, slices] : objects) {
+-                        auto disk_it = valid_local_disk_ops.find(key);
+-                        if (disk_it == valid_local_disk_ops.end()) continue;
+-                        LOG(ERROR) << "SSD read failed for key '" << key
+-                                   << "': " << toString(read_result.error());
+-                        results[disk_it->second.original_index] =
+-                            tl::make_unexpected(read_result.error());
+-                    }
+-                    continue;
+-                }
+-                for (auto &[key, slices] : objects) {
+-                    auto disk_it = valid_local_disk_ops.find(key);
+-                    if (disk_it == valid_local_disk_ops.end()) continue;
+-                    auto &op = disk_it->second;
+-                    auto checksum_result = client_->VerifyObjectChecksum(
+-                        key, slices, op.total_size,
+-                        op.query_result.object_checksum);
+-                    if (!checksum_result) {
+-                        results[op.original_index] =
+-                            tl::make_unexpected(checksum_result.error());
+-                    }
+-                }
++                detail::ReadOffloadBatch(
++                    objects,
++                    [&](auto &group) {
++                        bool before_transfer = false;
++                        auto ret = batch_get_into_offload_object_internal(
++                            endpoint, group, nullptr, &before_transfer);
++                        return detail::RestoreAttempt{
++                            ret ? ErrorCode::OK : ret.error(), before_transfer};
++                    },
++                    [&](auto &group, ErrorCode status) {
++                        for (auto &[key, slices] : group) {
++                            auto &op = valid_local_disk_ops.at(key);
++                            if (status != ErrorCode::OK) {
++                                results[op.original_index] = tl::make_unexpected(status);
++                                continue;
++                            }
++                            auto checked = client_->VerifyObjectChecksum(
++                                key, slices, op.total_size, op.query_result.object_checksum);
++                            if (!checked) {
++                                results[op.original_index] = tl::make_unexpected(checked.error());
++                            }
++                        }
++                    });
+             }
+
+             // Fan verified LOCAL_DISK primary bytes out to duplicate
+@@ -9588,7 +9584,7 @@ tl::expected<void, ErrorCode>
+ RealClient::batch_get_into_offload_object_internal(
+     const std::string &target_rpc_service_addr,
+     std::unordered_map<std::string, std::vector<Slice>> &objects,
+-    const OffloadReadRange *read_range) {
++    const OffloadReadRange *read_range, bool *before_transfer) {
+     std::vector<std::string> keys;
+     std::vector<int64_t> sizes;
+     if (read_range && objects.size() != 1) {
+@@ -9637,6 +9633,7 @@ RealClient::batch_get_into_offload_object_internal(
+         restore_offload_objects(target_rpc_service_addr, keys, sizes, objects,
+                                 true, offsets_arg, object_sizes_arg);
+     if (!restored) {
++        if (before_transfer) *before_transfer = true;
+         return tl::unexpected(restored.error());
+     }
+     auto &lease = **restored;
+diff --git a/mooncake-store/src/segment.cpp b/mooncake-store/src/segment.cpp
+index 8a4e8a16934e8b3cdbf35eee95385ba0140eee51..4162966ff76951cc7ca18b967b4432d1899e068f 100644
+--- a/mooncake-store/src/segment.cpp
++++ b/mooncake-store/src/segment.cpp
+@@ -3,6 +3,9 @@
+ #include "master_metric_manager.h"
+
+ #include <functional>
++#include <limits>
++#include <unordered_set>
++
+ namespace mooncake {
+ namespace {
+
+@@ -137,6 +140,45 @@ StorageUsageSnapshot SegmentManager::GetMemoryUsageSnapshot() const {
+     return snapshot;
+ }
+
++std::optional<offset_allocator::FitReport> SegmentManager::GetMemoryFit(
++    size_t request_bytes, uint64_t limit) const {
++    if (!request_bytes || !limit) return std::nullopt;
++    std::vector<std::shared_ptr<offset_allocator::OffsetAllocator>> allocators;
++    {
++        std::shared_lock<std::shared_mutex> lock(segment_mutex_);
++        if (cxl_global_allocator_) return std::nullopt;
++        for (const auto& [id, mounted] : mounted_segments_) {
++            if (mounted.status != SegmentStatus::OK) continue;
++            auto allocator = std::dynamic_pointer_cast<OffsetBufferAllocator>(
++                mounted.buf_allocator);
++            if (!allocator || mounted.segment.protocol == "cxl") {
++                return std::nullopt;
++            }
++            allocators.push_back(allocator->getOffsetAllocator());
++        }
++    }
++
++    // Never nest a per-allocator mutex under the segment lock. A partial
++    // sample must not be interpreted as a shortage of contiguous space.
++    std::unordered_set<const offset_allocator::OffsetAllocator*> seen;
++    offset_allocator::FitReport total;
++    for (const auto& allocator : allocators) {
++        if (!allocator) return std::nullopt;
++        if (!seen.insert(allocator.get()).second) continue;
++        const auto report = allocator->fitReport(request_bytes, limit);
++        if (!report) return std::nullopt;
++        total.empty_slots +=
++            std::min(limit - total.empty_slots, report->empty_slots);
++        total.slots += std::min(limit - total.slots, report->slots);
++        total.free_bytes += std::min(
++            std::numeric_limits<uint64_t>::max() - total.free_bytes,
++            report->free_bytes);
++    }
++    // An unattainable reserve would cause perpetual eviction even when empty.
++    if (total.empty_slots < limit) return std::nullopt;
++    return total;
++}
++
+ void SegmentManager::AttachMountedUsageTrackers() {
+     std::unordered_set<const BufferAllocatorBase*> attached_allocators;
+     if (cxl_global_allocator_) {
+diff --git a/mooncake-store/src/storage_backend.cpp b/mooncake-store/src/storage_backend.cpp
+index c496f4b3a93e776ede0f34e1cf55d5671e3b4882..c003a02efb8def29593fdfbaae806b39d7b93952 100644
+--- a/mooncake-store/src/storage_backend.cpp
++++ b/mooncake-store/src/storage_backend.cpp
+@@ -1585,7 +1585,8 @@ BucketStorageBackend::BucketStorageBackend(
+     : StorageBackendInterface(file_storage_config_),
+       storage_path_(file_storage_config_.storage_filepath),
+       bucket_backend_config_(bucket_backend_config_) {
+-    // Allocate aligned buffer for O_DIRECT I/O operations
++    // POSIX reads and writes never use the aligned staging buffer.
++    if (!file_storage_config_.use_uring) return;
+     void* buf = nullptr;
+     int ret = posix_memalign(&buf, kDirectIOAlignment, kAlignedBufferSize);
+     if (ret != 0) {
+@@ -1593,8 +1594,6 @@ BucketStorageBackend::BucketStorageBackend(
+             << "BucketStorageBackend: Failed to allocate aligned buffer: "
+             << strerror(ret);
+     } else {
+-        aligned_io_buffer_.reset(buf);
+-        // Update the deleter to use free
+         aligned_io_buffer_ = std::unique_ptr<void, void (*)(void*)>(
+             buf, [](void* p) { free(p); });
+         LOG(INFO) << "BucketStorageBackend: Allocated " << kAlignedBufferSize
+@@ -1655,6 +1654,7 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffload(
+         return tl::make_unexpected(prepare_result.error());
+     }
+     PendingEviction pending = std::move(prepare_result.value());
++    if (pending.write_keys.empty()) return bucket_id;  // All duplicates.
+
+     // Notify master about evicted keys BEFORE touching the files.
+     if (eviction_handler && !pending.keys.empty()) {
+@@ -1676,6 +1676,7 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffload(
+             << finalize_result.error();
+     }
+
++    if (before_bucket_write_for_test_) before_bucket_write_for_test_();
+     auto write_bucket_result = WriteBucket(bucket_id, bucket, iovs);
+     if (!write_bucket_result) {
+         LOG(ERROR) << "Failed to write bucket with id: " << bucket_id;
+@@ -1697,6 +1698,8 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffload(
+     // Even if complete_handler fails later, the read path is correct —
+     // RollbackCommittedBucket will undo the commit safely.
+     {
++        // Order publication with quota scans, not file I/O or callbacks.
++        MutexLocker disk_lock(&disk_usage_mutex_);
+         SharedMutexLocker lock(&mutex_);
+
+         ReleasePreparedWriteLocked(pending);
+@@ -1731,6 +1734,7 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffload(
+             // Every key was already persisted: nothing new to commit or
+             // notify, the written bucket file is redundant.
+             lock.unlock();
++            disk_lock.unlock();
+             CleanupOrphanedBucket(bucket_id);
+             return bucket_id;
+         }
+@@ -2958,16 +2962,7 @@ int64_t BucketStorageBackend::ActualDiskBytesUsedLocked() const {
+                      << ", failing closed";
+         return bucket_backend_config_.max_physical_bytes;
+     }
+-    for (; it != end; it.increment(ec)) {
+-        if (ec) {
+-            // Iteration errored partway. Returning the partial total would
+-            // under-count and silently open the cap; fail closed and skip
+-            // caching so the next call re-scans.
+-            LOG(WARNING) << "[Bucket] physcap disk scan error under "
+-                         << storage_path_ << ": " << ec.message()
+-                         << ", failing closed";
+-            return bucket_backend_config_.max_physical_bytes;
+-        }
++    while (it != end) {
+         struct stat st;
+         // st_blocks counts 512-byte blocks actually allocated on disk — the
+         // same basis as du / kubelet's emptyDir accounting (handles block
+@@ -2977,7 +2972,19 @@ int64_t BucketStorageBackend::ActualDiskBytesUsedLocked() const {
+         if (::stat(it->path().c_str(), &st) == 0) {
+             total += static_cast<int64_t>(st.st_blocks) * 512;
+         }
++        // An increment error can also set it == end. Check immediately.
++        it.increment(ec);
++        if (ec) {
++            // Iteration errored partway. Returning the partial total would
++            // under-count and silently open the cap; fail closed and skip
++            // caching so the next call re-scans.
++            LOG(WARNING) << "[Bucket] physcap disk scan error under "
++                         << storage_path_ << ": " << ec.message()
++                         << ", failing closed";
++            return bucket_backend_config_.max_physical_bytes;
++        }
+     }
++    if (after_physical_scan_for_test_) after_physical_scan_for_test_();
+     cached_disk_bytes_ = total;
+     cached_disk_bytes_at_ = now;
+     return total;
+@@ -2987,37 +2994,32 @@ tl::expected<BucketStorageBackend::PendingEviction, ErrorCode>
+ BucketStorageBackend::PrepareEviction(
+     int64_t required_size, const std::vector<std::string>& write_keys) {
+     PendingEviction result;
+-    SharedMutexLocker lock(&mutex_);
+-
+-    if (!write_keys.empty()) {
++    const bool eviction_enabled =
++        bucket_backend_config_.eviction_policy != BucketEvictionPolicy::NONE;
++    // An entirely duplicate batch is an idempotent no-op. Avoid queueing it
++    // behind a scan or evicting its own source to make room for a retry.
++    if (eviction_enabled && !write_keys.empty()) {
++        SharedMutexLocker lock(&mutex_, shared_lock);
++        bool all_duplicates = true;
+         for (const auto& key : write_keys) {
+-            if (object_bucket_map_.find(key) != object_bucket_map_.end() ||
+-                pending_write_keys_.find(key) != pending_write_keys_.end()) {
+-                // Already persisted, or being persisted by a concurrent
+-                // offload: re-offloading is an idempotent no-op (Put
+-                // semantics), skip it instead of failing the whole batch.
+-                result.skipped_keys.push_back(key);
+-                continue;
+-            }
+-            if (pending_eviction_keys_.find(key) !=
+-                pending_eviction_keys_.end()) {
+-                // About to be evicted: the old copy is on its way out, so a
+-                // skip could lose the only replica. Fail loudly here.
++            if (pending_eviction_keys_.count(key)) {
+                 return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
+             }
+-            result.write_keys.push_back(key);
+-        }
+-        if (!result.write_keys.empty()) {
+-            result.write_size = required_size;
+-            pending_write_size_ += required_size;
+-            pending_write_keys_.insert(result.write_keys.begin(),
+-                                       result.write_keys.end());
++            if (!object_bucket_map_.count(key) &&
++                !pending_write_keys_.count(key)) {
++                all_duplicates = false;
++            }
+         }
++        if (all_duplicates) return result;
+     }
+
+-    if (bucket_backend_config_.eviction_policy == BucketEvictionPolicy::NONE) {
+-        return result;
+-    }
++    // Drop the shared lock before joining the writer queue. No bucket can
++    // publish between the physical snapshot and the reservation below.
++    MutexLocker disk_lock(&disk_usage_mutex_);
++    const int64_t physical_used_start =
++        eviction_enabled && bucket_backend_config_.max_physical_bytes > 0
++            ? ActualDiskBytesUsedLocked()
++            : 0;
+
+     // Check actual disk space once before the loop. PrepareEviction only
+     // removes metadata -- files are deleted later in FinalizeEviction -- so
+@@ -3030,7 +3032,7 @@ BucketStorageBackend::PrepareEviction(
+     // meta_size, so this is a safe lower bound -- we will not under-evict.
+     bool initial_disk_full = false;
+     uint64_t deficit = 0;
+-    {
++    if (eviction_enabled) {
+         namespace fs = std::filesystem;
+         std::error_code ec;
+         auto space_info = fs::space(storage_path_, ec);
+@@ -3040,7 +3042,7 @@ BucketStorageBackend::PrepareEviction(
+             // Watermark eviction passes a synthetic required_size to drive
+             // quota-based cleanup. It is not a real incoming write, so it
+             // should not be counted as physical disk free-space demand.
+-            uint64_t req_sz = (!result.write_keys.empty() && required_size > 0)
++            uint64_t req_sz = (!write_keys.empty() && required_size > 0)
+                                   ? static_cast<uint64_t>(required_size)
+                                   : 0;
+             initial_disk_full = actual_available < req_sz + kMinFreeSpace;
+@@ -3057,6 +3059,37 @@ BucketStorageBackend::PrepareEviction(
+         }
+     }
+
++    // Recheck after the scan: another writer may have reserved or published
++    // a key since the fast path, or a pending eviction may have rolled back.
++    SharedMutexLocker lock(&mutex_);
++
++    if (!write_keys.empty()) {
++        for (const auto& key : write_keys) {
++            if (object_bucket_map_.find(key) != object_bucket_map_.end() ||
++                pending_write_keys_.find(key) != pending_write_keys_.end()) {
++                // Already persisted, or being persisted by a concurrent
++                // offload: re-offloading is an idempotent no-op (Put
++                // semantics), skip it instead of failing the whole batch.
++                result.skipped_keys.push_back(key);
++                continue;
++            }
++            if (pending_eviction_keys_.find(key) !=
++                pending_eviction_keys_.end()) {
++                // About to be evicted: the old copy is on its way out, so a
++                // skip could lose the only replica. Fail loudly here.
++                return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
++            }
++            result.write_keys.push_back(key);
++        }
++        if (result.write_keys.empty()) return result;
++
++        result.write_size = required_size;
++        pending_write_size_ += required_size;
++        pending_write_keys_.insert(result.write_keys.begin(),
++                                   result.write_keys.end());
++    }
++    if (!eviction_enabled) return result;
++
+     size_t evict_count = 0;
+     constexpr size_t kMaxEvictionBuckets = 1000;
+     uint64_t accumulated_freed_space = 0;
+@@ -3068,16 +3101,6 @@ BucketStorageBackend::PrepareEviction(
+     // enough to bring current usage back under the cap.
+     const int64_t incoming_physical_size =
+         write_keys.empty() ? 0 : required_size;
+-
+-    // Ground-truth physical usage of the offload directory (cached),
+-    // snapshotted once. As buckets are selected for eviction their files get
+-    // deleted in the later FinalizeEviction, so (physical_used_start -
+-    // accumulated_freed_space) projects the physical bytes that will remain
+-    // after this round.
+-    const int64_t physical_used_start =
+-        bucket_backend_config_.max_physical_bytes > 0
+-            ? ActualDiskBytesUsedLocked()
+-            : 0;
+     // True when the projected physical usage after this round — real disk usage
+     // minus what we free here, plus the incoming write — would still exceed the
+     // physical cap. Shared by the in-loop "keep evicting" test and the
+@@ -3339,7 +3362,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::FinalizeEviction(
+         // Files were just deleted; force the next physical-usage query to
+         // rescan rather than return the now-stale (higher) cached value.
+         {
+-            SharedMutexLocker lock(&mutex_);
++            MutexLocker lock(&disk_usage_mutex_);
+             cached_disk_bytes_ = -1;
+         }
+     }
+diff --git a/mooncake-store/src/transfer_task.cpp b/mooncake-store/src/transfer_task.cpp
+index 6ab8ac65bb94c078a614c6beb9f120730219efb1..7eb00224bc497d0a3d98ba1e8b7306f41ec8741d 100644
+--- a/mooncake-store/src/transfer_task.cpp
++++ b/mooncake-store/src/transfer_task.cpp
+@@ -12,6 +12,7 @@
+ #include <limits>
+ #include <sstream>
+ #include <string>
++#include <utility>
+ #include <vector>
+ #include "config/transfer_submitter_config.h"
+ #include "config/nof_debug_config.h"
+@@ -823,7 +824,72 @@ void MemcpyWorkerPool::workerThread() {
+ // TransferEngineOperationState Implementation
+ // ============================================================================
+
++namespace {
++
++[[noreturn]] void StopUnsafeStoreTransfer(BatchID id, const char* reason) {
++    LOG(ERROR) << "Cannot retire classic RDMA Store batch " << id << ": "
++               << reason << "; stopping before caller buffers can be reused";
++    std::_Exit(EXIT_FAILURE);
++}
++
++bool HasClassicRdma(TransferEngine& engine, const Transport::BatchDesc& batch) {
++    auto* rdma = engine.getTransport("rdma");
++    // The two-sided control channel inherits the same one-sided data path.
++    if (!rdma) rdma = engine.getTransport("rdma_twosided");
++    return rdma && std::any_of(batch.task_list.begin(), batch.task_list.end(),
++                               [rdma](const auto& task) {
++                                   return task.transport_ == rdma;
++                               });
++}
++
++}  // namespace
++
++bool TransferEngineOperationState::drain_classic_rdma(bool wait) {
++    if (engine_.isUsingTent()) return true;
++    auto& batch = Transport::toBatchDesc(batch_id_);
++    if (!drain_deadline_) {
++        if (!HasClassicRdma(engine_, batch)) return true;
++        drain_deadline_ = Clock::now() + std::chrono::seconds(5);
++    }
++
++    // Store owns a single submission. After submit returns, the sealed count
++    // covers even a prefix posted before a later request was rejected.
++    auto retry = [&](const char* reason) {
++        if (Clock::now() >= *drain_deadline_) {
++            StopUnsafeStoreTransfer(batch_id_, reason);
++        }
++        if (!wait) return false;
++        std::this_thread::sleep_for(std::chrono::milliseconds(1));
++        return true;
++    };
++    for (const auto& task : batch.task_list) {
++        if (!task.transport_ ||
++            !task.transport_->supportsBatchCompletionCounter()) {
++            StopUnsafeStoreTransfer(batch_id_, "unverifiable mixed transport");
++        }
++        const auto count = __atomic_load_n(&task.slice_count, __ATOMIC_ACQUIRE);
++        const auto terminal = Transport::Slice::kCompletionSealBit | count;
++        while (__atomic_load_n(&task.completion_state, __ATOMIC_ACQUIRE) !=
++               terminal) {
++            if (!retry("outstanding slices")) return false;
++        }
++    }
++    // Callbacks pin before publishing completion. No new pin can appear
++    // once all slices have published and submission has been sealed.
++    while (batch.active_completion_callbacks.load(std::memory_order_acquire)) {
++        if (!retry("active completion callbacks")) return false;
++    }
++    // A failed status query must not prevent freeing a proven retired batch.
++    for (auto& task : batch.task_list) {
++        __atomic_store_n(&task.is_finished, true, __ATOMIC_RELEASE);
++    }
++    return true;
++}
++
+ TransferEngineOperationState::~TransferEngineOperationState() {
++    if (batch_id_ == INVALID_BATCH_ID) return;
++    // Covers a rejected submission, an abandoned future and exception unwind.
++    if (!result_.has_value()) drain_classic_rdma(/*wait=*/true);
+ #ifdef USE_TENT
+     if (tent_engine_)
+         tent_engine_->freeBatch(batch_id_);
+@@ -833,16 +899,18 @@ TransferEngineOperationState::~TransferEngineOperationState() {
+ }
+
+ bool TransferEngineOperationState::is_completed() {
+-    std::lock_guard<std::mutex> lock(mutex_);
+-    if (result_.has_value()) {
+-        return true;
+-    }
+-
+-    check_task_status();
++    std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
++    if (!lock.owns_lock()) return false;
++    if (!result_) check_task_status(/*wait_for_drain=*/false);
+     return result_.has_value();
+ }
+
+-void TransferEngineOperationState::check_task_status() {
++void TransferEngineOperationState::check_task_status(bool wait_for_drain) {
++    // Once a failure is observed, a late successful CQ cannot make it a hit.
++    if (drain_deadline_) {
++        set_result_internal(ErrorCode::TRANSFER_FAIL, wait_for_drain);
++        return;
++    }
+     // Check all transfers in the batch.
+     // Wait for ALL tasks to reach a terminal state before setting the result,
+     // even if some have already failed. This prevents the caller from seeing
+@@ -863,7 +931,7 @@ void TransferEngineOperationState::check_task_status() {
+                 LOG(ERROR) << "Failed to get transfer status for batch "
+                            << batch_id_ << " task " << i << " with error "
+                            << tent_s.message();
+-                set_result_internal(ErrorCode::TRANSFER_FAIL);
++                set_result_internal(ErrorCode::TRANSFER_FAIL, wait_for_drain);
+                 return;
+             }
+             auto classic_status = ToClassicTransferStatus(tent_status.s);
+@@ -871,7 +939,7 @@ void TransferEngineOperationState::check_task_status() {
+                 LOG(ERROR) << "Unknown TENT transfer status for batch "
+                            << batch_id_ << " task " << i << " with status "
+                            << static_cast<int>(tent_status.s);
+-                set_result_internal(ErrorCode::TRANSFER_FAIL);
++                set_result_internal(ErrorCode::TRANSFER_FAIL, wait_for_drain);
+                 return;
+             }
+             status.s = *classic_status;
+@@ -885,7 +953,7 @@ void TransferEngineOperationState::check_task_status() {
+                 LOG(ERROR) << "Failed to get transfer status for batch "
+                            << batch_id_ << " task " << i << " with error "
+                            << s.message();
+-                set_result_internal(ErrorCode::TRANSFER_FAIL);
++                set_result_internal(ErrorCode::TRANSFER_FAIL, wait_for_drain);
+                 return;
+             }
+         }
+@@ -894,6 +962,18 @@ void TransferEngineOperationState::check_task_status() {
+             case TransferStatusEnum::COMPLETED:
+                 // This transfer is done successfully
+                 break;
++            case TransferStatusEnum::TIMEOUT:
++                // A classic slice timeout can be reported while the WR is
++                // still live. Preserve the failure even if its CQ arrives.
++                if (!engine_.isUsingTent() &&
++                    HasClassicRdma(engine_,
++                                   Transport::toBatchDesc(batch_id_))) {
++                    set_result_internal(ErrorCode::TRANSFER_FAIL,
++                                        wait_for_drain);
++                    return;
++                }
++                all_terminated = false;
++                break;
+             case TransferStatusEnum::FAILED:
+             case TransferStatusEnum::CANCELED:
+             case TransferStatusEnum::INVALID:
+@@ -930,31 +1010,27 @@ void TransferEngineOperationState::check_task_status() {
+         ec = ErrorCode::TRANSFER_FAIL;
+     }
+
+-    set_result_internal(ec);
++    set_result_internal(ec, wait_for_drain);
+ }
+
+-void TransferEngineOperationState::set_result_internal(ErrorCode error_code) {
+-    if (result_.has_value()) {
+-        LOG(ERROR) << "Attempting to set result multiple times for batch "
+-                   << batch_id_
+-                   << ". Previous result: " << static_cast<int>(result_.value())
+-                   << ", attempted new result: " << static_cast<int>(error_code)
+-                   << ". This indicates a race condition or logic error.";
+-        return;  // Don't crash, just return early
++void TransferEngineOperationState::set_result_internal(ErrorCode error_code,
++                                                       bool wait_for_drain) {
++    assert(!result_);
++    // A shared future may expose the result long before its last destructor.
++    if (error_code != ErrorCode::OK && !drain_classic_rdma(wait_for_drain)) {
++        return;
+     }
+-
+     VLOG(1) << "Setting transfer result for batch " << batch_id_ << " to "
+             << static_cast<int>(error_code);
+     result_.emplace(error_code);
+ }
+
+ void TransferEngineOperationState::wait_for_completion() {
+-    if (is_completed()) {
+-        return;
+-    }
+-
+-    // 60 seconds
+-    constexpr int64_t timeout_milliseconds = 60 * 1000;
++    // Serialize shared waiters. CQ callbacks only acquire completion_mutex.
++    std::lock_guard<std::mutex> state_lock(mutex_);
++    if (result_) return;
++    check_task_status(/*wait_for_drain=*/true);
++    if (result_) return;
+
+ #ifdef USE_EVENT_DRIVEN_COMPLETION
+     // TENT batches do not use the classic transport BatchDesc layout.
+@@ -977,19 +1053,12 @@ void TransferEngineOperationState::wait_for_completion() {
+             // lock. Under the mutex, relaxed is sufficient; the mutex acquire
+             // orders prior writes.
+             std::unique_lock<std::mutex> lock(batch_desc.completion_mutex);
+-            const int64_t elapsed_milliseconds =
+-                getCurrentTimeInMilli() - start_ts_;
+-            if (elapsed_milliseconds < timeout_milliseconds) {
+-                completed = batch_desc.completion_cv.wait_for(
+-                    lock,
+-                    std::chrono::milliseconds(timeout_milliseconds -
+-                                              elapsed_milliseconds),
+-                    [&batch_desc] {
+-                        return batch_desc.is_finished.load(
+-                            std::memory_order_relaxed);
+-                    });
+-            }
+-        }  // Explicitly release completion_mutex before acquiring mutex_
++            completed = batch_desc.completion_cv.wait_until(
++                lock, deadline_, [&batch_desc] {
++                    return batch_desc.is_finished.load(
++                        std::memory_order_relaxed);
++                });
++        }  // Release completion_mutex before draining late callbacks.
+
+         // Once completion is observed, read failure flag.
+         if (completed) {
+@@ -998,18 +1067,13 @@ void TransferEngineOperationState::wait_for_completion() {
+         ErrorCode error_code =
+             completed ? (failed ? ErrorCode::TRANSFER_FAIL : ErrorCode::OK)
+                       : ErrorCode::TRANSFER_FAIL;
+-        {
+-            std::lock_guard<std::mutex> lock(mutex_);
+-            set_result_internal(error_code);
+-        }
++        set_result_internal(error_code, /*wait_for_drain=*/true);
+         if (completed) {
+             VLOG(1) << "Transfer engine operation completed for batch "
+                     << batch_id_
+                     << " with result: " << static_cast<int>(error_code);
+         } else {
+-            LOG(ERROR) << "Failed to complete transfers after "
+-                       << timeout_milliseconds << " milliseconds for batch "
+-                       << batch_id_;
++            LOG(ERROR) << "Transfer deadline expired for batch " << batch_id_;
+         }
+         return;
+     }
+@@ -1017,16 +1081,14 @@ void TransferEngineOperationState::wait_for_completion() {
+     VLOG(1) << "Starting transfer engine polling for batch " << batch_id_;
+
+     while (true) {
+-        if (getCurrentTimeInMilli() - start_ts_ > timeout_milliseconds) {
+-            LOG(ERROR) << "Failed to complete transfers after "
+-                       << timeout_milliseconds << " milliseconds for batch "
+-                       << batch_id_;
+-            set_result_internal(ErrorCode::TRANSFER_FAIL);
++        if (Clock::now() >= deadline_) {
++            LOG(ERROR) << "Transfer deadline expired for batch " << batch_id_;
++            set_result_internal(ErrorCode::TRANSFER_FAIL,
++                                /*wait_for_drain=*/true);
+             return;
+         }
+
+-        std::unique_lock<std::mutex> lock(mutex_);
+-        check_task_status();
++        check_task_status(/*wait_for_drain=*/true);
+         if (result_.has_value()) {
+             VLOG(1) << "Transfer engine operation completed for batch "
+                     << batch_id_
+@@ -1751,12 +1813,9 @@ std::optional<TransferFuture> TransferSubmitter::submitTransfer(
+     std::vector<TransferRequest>& requests, TransferIntent intent) {
+     const size_t batch_size = requests.size();
+
+-    BatchID batch_id = INVALID_BATCH_ID;
+-    Status s;
+-
+ #ifdef USE_TENT
+     if (tent_engine_) {
+-        batch_id = tent_engine_->allocateBatch(batch_size);
++        auto batch_id = tent_engine_->allocateBatch(batch_size);
+         if (batch_id == 0) {
+             LOG(ERROR) << "Failed to allocate batch ID";
+             return std::nullopt;
+@@ -1796,27 +1855,44 @@ std::optional<TransferFuture> TransferSubmitter::submitTransfer(
+             tent_engine_->freeBatch(batch_id);
+             return std::nullopt;
+         }
+-    } else
++        return TransferFuture(std::make_shared<TransferEngineOperationState>(
++            engine_, batch_id, batch_size));
++    }
+ #endif
+-    {
+-        batch_id = engine_.allocateBatchID(batch_size);
+-        if (batch_id == INVALID_BATCH_ID) {
+-            LOG(ERROR) << "Failed to allocate batch ID";
+-            return std::nullopt;
+-        }
+-        s = engine_.submitTransfer(batch_id, requests);
+-        if (!s.ok()) {
+-            LOG(ERROR) << "Failed to submit all transfers, error code is "
+-                       << s.code();
+-            engine_.freeBatchID(batch_id);
+-            return std::nullopt;
+-        }
++    if (engine_.isUsingTent()) {
++        LOG(ERROR) << "Cannot submit a TENT batch without a native TENT engine";
++        return std::nullopt;
+     }
+
+-    auto state = std::make_shared<TransferEngineOperationState>(
+-        engine_, batch_id, batch_size);
+-
+-    return TransferFuture(state);
++    // Establish ownership before any classic transport can post work.
++    using State = TransferEngineOperationState;
++    auto state = std::make_shared<State>(engine_, INVALID_BATCH_ID, batch_size,
++                                         State::Clock::time_point::max());
++    auto batch_id = engine_.allocateBatchID(batch_size);
++    if (batch_id == INVALID_BATCH_ID || batch_id == 0) {
++        LOG(ERROR) << "Failed to allocate batch ID";
++        return std::nullopt;
++    }
++    state->batch_id_ = batch_id;
++    auto& batch = Transport::toBatchDesc(batch_id);
++    batch.store_requests = std::move(requests);
++    Status status;
++    try {
++        status = engine_.submitTransfer(batch_id, batch.store_requests);
++    } catch (...) {
++        // A throwing submit never guaranteed publication of all slices.
++        if (HasClassicRdma(engine_, batch)) {
++            StopUnsafeStoreTransfer(batch_id, "exception during submit");
++        }
++        throw;
++    }
++    if (!status.ok()) {
++        LOG(ERROR) << "Failed to submit all transfers, error code is "
++                   << status.code();
++        return std::nullopt;
++    }
++    state->deadline_ = State::Clock::now() + State::kTimeout;
++    return TransferFuture(std::move(state));
+ }
+
+ std::optional<TransferFuture> TransferSubmitter::submitTransferEngineOperation(
+diff --git a/mooncake-store/tests/buffer_allocator_test.cpp b/mooncake-store/tests/buffer_allocator_test.cpp
+index 4871384ccd7a1be40198f41e12610f3ccc59b21b..93f4ed8e3d8b298d77cfc384d423f6ac9a40d9bd 100644
+--- a/mooncake-store/tests/buffer_allocator_test.cpp
++++ b/mooncake-store/tests/buffer_allocator_test.cpp
+@@ -165,6 +165,31 @@ TEST_F(BufferAllocatorTest, OffsetLargestFreeRegionRemainsExact) {
+     EXPECT_EQ(allocator->getLargestFreeRegion(), CAPACITY);
+ }
+
++TEST_F(BufferAllocatorTest, OffsetWatermarkChargesBinsOnlyForMemory) {
++    constexpr size_t kCapacity = 8ULL << 30;  // Nontrivial offset multiplier.
++    for (auto type : {ReplicaType::MEMORY, ReplicaType::NOF_SSD}) {
++        auto allocator = std::make_shared<OffsetBufferAllocator>(
++            "usage", 0x100000000ULL, kCapacity, "usage", type);
++        auto tracker = std::make_shared<StorageUsageTracker>();
++        allocator->AttachUsageTracker(tracker);
++        auto first = allocator->allocate(5003);
++        auto second = allocator->allocate(777);
++        ASSERT_TRUE(first && second);
++        EXPECT_EQ(first->get_descriptor().size_, 5003u);
++        EXPECT_EQ(allocator->size(), 5780u);
++        const auto report = allocator->getOffsetAllocator()->storageReport();
++        const auto occupied = kCapacity - report.totalFreeSpace;
++        EXPECT_GT(occupied, allocator->size());
++        EXPECT_EQ(tracker->GetUsage().used_bytes,
++                  type == ReplicaType::MEMORY ? occupied : allocator->size());
++        EXPECT_FALSE(allocator->allocate(kCapacity));
++        first.reset();
++        second.reset();
++        EXPECT_EQ(allocator->size(), 0u);
++        EXPECT_EQ(tracker->GetUsage().used_bytes, 0u);
++    }
++}
++
+ TEST_F(BufferAllocatorTest, ImportOffsetAllocationsAtOriginalAddresses) {
+     constexpr uintptr_t kBase = 0x180000000ULL;
+     constexpr size_t kCapacity = 16 * 1024 * 1024;
+@@ -192,6 +217,11 @@ TEST_F(BufferAllocatorTest, ImportOffsetAllocationsAtOriginalAddresses) {
+                                                 endpoint, allocations);
+     ASSERT_TRUE(restored.has_value());
+     ASSERT_EQ(restored->buffers.size(), descriptors.size());
++    auto tracker = std::make_shared<StorageUsageTracker>();
++    restored->allocator->AttachUsageTracker(tracker);
++    const auto report = original->getOffsetAllocator()->storageReport();
++    EXPECT_EQ(tracker->GetUsage().used_bytes,
++              kCapacity - report.totalFreeSpace);
+     EXPECT_EQ(restored->allocator->size(),
+               descriptors[0].size_ + descriptors[1].size_);
+     EXPECT_EQ(restored->buffers[0]->get_descriptor().buffer_address_,
+@@ -203,6 +233,9 @@ TEST_F(BufferAllocatorTest, ImportOffsetAllocationsAtOriginalAddresses) {
+     ASSERT_NE(new_buffer, nullptr);
+     EXPECT_EQ(reinterpret_cast<uintptr_t>(new_buffer->data()),
+               removed_descriptor.buffer_address_);
++    restored->allocator.reset();
++    EXPECT_EQ(tracker->GetUsage().capacity_bytes, 0u);
++    EXPECT_EQ(tracker->GetUsage().used_bytes, 0u);
+ }
+
+ TEST_F(BufferAllocatorTest, ImportOffsetAllocationsValidatesRangesAndOrder) {
+diff --git a/mooncake-store/tests/file_storage_test.cpp b/mooncake-store/tests/file_storage_test.cpp
+index d98d2f628b7e28ad2bfceb3e19755f4c096c409e..0c3c67193afea1626e55953e97deed9a00da8572 100644
+--- a/mooncake-store/tests/file_storage_test.cpp
++++ b/mooncake-store/tests/file_storage_test.cpp
+@@ -1,3 +1,5 @@
++#include "offload_read_recovery.h"
++#include <unordered_map>
+ #include <glog/logging.h>
+ #include <gtest/gtest.h>
+ #include <sys/stat.h>
+@@ -606,6 +608,39 @@ class FileStorageTest : public ::testing::Test {
+                                          *fileStorage.client_buffer_allocator_);
+     }
+
++    static void InstallRestoreArena(FileStorage& storage, PinnedHostBuffer buf) {
++        storage.InitRestoreArena(PinnedBufferPool::Buffer(std::move(buf)), "");
++    }
++
++    struct TimedReadBackend : BucketStorageBackend {
++        using BucketStorageBackend::BucketStorageBackend;
++        std::chrono::steady_clock::time_point read_finished;
++
++        tl::expected<void, ErrorCode> BatchLoad(
++            std::unordered_map<std::string, Slice>& slices) override {
++            auto result = BucketStorageBackend::BatchLoad(slices);
++            read_finished = std::chrono::steady_clock::now();
++            return result;
++        }
++
++        tl::expected<void, ErrorCode> BatchLoadSpans(
++            std::unordered_map<std::string, StorageValueSpan>& spans) override {
++            auto result = BucketStorageBackend::BatchLoadSpans(spans);
++            read_finished = std::chrono::steady_clock::now();
++            return result;
++        }
++    };
++
++    static void InstallBackend(FileStorage& storage,
++                               std::shared_ptr<TimedReadBackend> backend) {
++        storage.storage_backend_ = std::move(backend);
++    }
++
++    static auto LeaseDeadline(FileStorage& storage, uint64_t id) {
++        MutexLocker lock(&storage.client_buffer_mutex_);
++        return storage.client_buffer_allocated_batches_.at(id)->lease_timeout;
++    }
++
+     void SetPinnedRestoreArena(FileStorage& fileStorage, void* address,
+                                size_t size) {
+         fileStorage.pinned_restore_arena_allocator_ =
+@@ -1157,6 +1192,57 @@ TEST_F(FileStorageTest, DistributedBackendSelectsControlPlaneFromStorageMode) {
+     }
+ }
+
++TEST_F(FileStorageTest, RemoteLeaseStartsAfterFullAndRangeReads) {
++    FileStorageConfig config;
++    config.storage_filepath = data_path;
++    config.local_buffer_size = 64 * 1024;
++    FileStorage storage(config, nullptr, "localhost:9003");
++    auto backend =
++        std::make_shared<TimedReadBackend>(config, BucketBackendConfig{});
++    InstallBackend(storage, backend);
++    ASSERT_TRUE(backend->Init());
++    std::string data(1024, 'v');
++    data[19] = 'r';
++    ASSERT_TRUE(backend->BatchOffload(
++        {{"k", {Slice{data.data(), data.size()}}}}, nullptr));
++    const auto ttl = std::chrono::milliseconds(config.client_buffer_gc_ttl_ms);
++    auto whole = storage.BatchGet({"k"}, {1024});
++    ASSERT_TRUE(whole);
++    EXPECT_GE(LeaseDeadline(storage, whole->batch_id),
++              backend->read_finished + ttl);
++    auto range = storage.BatchGetRanges({"k"}, {19}, {1}, {1024});
++    ASSERT_TRUE(range);
++    EXPECT_GE(LeaseDeadline(storage, range->batch_id),
++              backend->read_finished + ttl);
++    EXPECT_TRUE(storage.ReleaseBuffer(whole->batch_id));
++    EXPECT_EQ(*reinterpret_cast<char*>(range->pointers.at(0)), 'r');
++    EXPECT_TRUE(storage.ReleaseBuffer(range->batch_id));
++    EXPECT_FALSE(storage.ReleaseBuffer(range->batch_id));
++}
++
++TEST_F(FileStorageTest, StagingHandleKeepsRestoreArenaAlive) {
++    struct Arena {
++        alignas(4096) char bytes[64 * 1024];
++        bool released = false;
++    } arena;
++    std::optional<BufferHandle> handle;
++    {
++        FileStorageConfig config;
++        config.storage_filepath = data_path;
++        config.local_buffer_size = 64 * 1024;
++        FileStorage storage(config, nullptr, "localhost:9003");
++        PinnedHostBuffer backing(&arena, sizeof(arena.bytes), [](void* p) {
++            static_cast<Arena*>(p)->released = true;
++        });
++        InstallRestoreArena(storage, std::move(backing));
++        handle = storage.AllocatePinnedStagingBuffer(4096);
++        ASSERT_TRUE(handle);
++    }
++    EXPECT_FALSE(arena.released);
++    handle.reset();
++    EXPECT_TRUE(arena.released);
++}
++
+ TEST_F(FileStorageTest, BatchGetUsesPinnedArenaAndFallsBackWhenFull) {
+     std::vector<std::string> keys;
+     std::vector<int64_t> sizes;
+@@ -2066,3 +2152,44 @@ TEST_F(FileStorageTest,
+ }
+
+ }  // namespace mooncake
++
++namespace mooncake {
++namespace {
++struct TestSlice { size_t size; };
++using Batch = std::unordered_map<int, std::vector<TestSlice>>;
++TEST(OffloadRecovery, SingleMissDoesNotPoisonNeighbors) {
++    Batch batch;
++    for (int i = 0; i < 16; ++i) batch[i] = {{4096}};
++    std::unordered_map<int, ErrorCode> seen;
++    int calls = 0;
++    detail::ReadOffloadBatch(batch, [&](Batch& part) {
++        ++calls;
++        if (part.count(9)) return detail::RestoreAttempt{ErrorCode::INVALID_KEY, true};
++        return detail::RestoreAttempt{ErrorCode::OK, false};
++    }, [&](Batch& part, ErrorCode code) {
++        for (auto& [key, value] : part) EXPECT_TRUE(seen.emplace(key, code).second);
++    });
++    EXPECT_EQ(calls, 9);
++    ASSERT_EQ(seen.size(), 16u);
++    for (auto& [k,v] : seen)
++        EXPECT_EQ(v, k == 9 ? ErrorCode::OBJECT_NOT_FOUND : ErrorCode::OK);
++}
++TEST(OffloadRecovery, TimeoutBeforeTransferOnlyAndThrottle) {
++    Batch batch{{1, {{4096}}}};
++    int calls = 0;
++    bool staging = false;
++    auto read = [&](Batch&) {
++        ++calls;
++        return detail::RestoreAttempt{ErrorCode::RPC_TIMEOUT, staging};
++    };
++    auto done = [](Batch&, ErrorCode e) { EXPECT_EQ(e, ErrorCode::RPC_TIMEOUT); };
++    detail::ReadOffloadBatch(batch, read, done);
++    EXPECT_EQ(calls, 1);
++    staging = true;
++    detail::ReadOffloadBatch(batch, read, done);
++    EXPECT_EQ(calls, 3);
++    detail::ReadOffloadBatch(batch, read, done);
++    EXPECT_EQ(calls, 4);
++}
++}  // namespace
++}  // namespace mooncake
+diff --git a/mooncake-store/tests/local_ssd/local_ssd_test.cpp b/mooncake-store/tests/local_ssd/local_ssd_test.cpp
+index afb496df95b48bec3fa601e694bb77e88e12c048..f139858e26441482d32b5d52ca7adedd4d107090 100644
+--- a/mooncake-store/tests/local_ssd/local_ssd_test.cpp
++++ b/mooncake-store/tests/local_ssd/local_ssd_test.cpp
+@@ -181,6 +181,34 @@ TEST(LocalSsdManagerTest, UnregisterSerializesWithConcurrentOperations) {
+     EXPECT_FALSE(manager.GetUsage(client).has_value());
+ }
+
++TEST(LocalSsdManagerTest, BoundedDrainLeavesUnclaimedTasksCancellable) {
++    LocalSsdManager manager;
++    const UUID client{8, 9};
++    ASSERT_TRUE(manager.RegisterClient(client, true) == ErrorCode::OK);
++    for (const char* key : {"a", "b", "c"}) {
++        ASSERT_TRUE(manager.EnqueueOffload(client, Offload("t", key, 1), 3) ==
++                    ErrorCode::OK);
++    }
++    auto none = manager.SetOffloadingAndTakePending(client, true, 0);
++    ASSERT_TRUE(none.has_value());
++    EXPECT_TRUE(none->empty());
++    auto one = manager.SetOffloadingAndTakePending(client, true, 1);
++    ASSERT_TRUE(one.has_value());
++    ASSERT_EQ(one->size(), 1u);
++    const auto& claimed = one->front().key;
++    EXPECT_FALSE(manager.RemoveOffload(client, TenantId("t"), claimed));
++    const std::string cancel = claimed == "a" ? "b" : "a";
++    EXPECT_TRUE(manager.CancelOffloadsIfAllPending({client}, TenantId("t"),
++                                                   cancel));
++    auto rest = manager.SetOffloadingAndTakePending(client, false);
++    ASSERT_TRUE(rest.has_value());
++    ASSERT_EQ(rest->size(), 1u);
++    EXPECT_NE(rest->front().key, claimed);
++    EXPECT_NE(rest->front().key, cancel);
++    EXPECT_TRUE(manager.EnqueueOffload(client, Offload("t", "d", 1), 3) ==
++                ErrorCode::UNABLE_OFFLOADING);
++}
++
+ TEST(LocalSsdManagerTest, CancelsOffloadMirrorsOnlyWhenAllArePending) {
+     LocalSsdManager manager;
+     UUID client_a{10, 11};
+diff --git a/mooncake-store/tests/master_service_test.cpp b/mooncake-store/tests/master_service_test.cpp
+index 511b34f2eb1ba670df6c01331df5f73c5f4ed470..dd9c341d456c955a115fcbd3bb73de9304e1a8ec 100644
+--- a/mooncake-store/tests/master_service_test.cpp
++++ b/mooncake-store/tests/master_service_test.cpp
+@@ -78,6 +78,41 @@ class ScopedEnvVar {
+     std::optional<std::string> previous_value_;
+ };
+
++TEST(MemoryEvictionPressureTest, FitRequiresExplicitValidConfiguration) {
++    using eviction::MemoryFitConfig;
++    ScopedEnvVar clear_request("MC_EVICTION_FIT_REQUEST_BYTES");
++    ScopedEnvVar clear_slots("MC_EVICTION_FIT_MIN_SLOTS");
++    ScopedEnvVar clear_interval("MC_EVICTION_FIT_CHECK_MS");
++    EXPECT_EQ(MemoryFitConfig::FromEnvironment().request_bytes, 0u);
++    ScopedEnvVar request("MC_EVICTION_FIT_REQUEST_BYTES", "31457280");
++    const auto config = MemoryFitConfig::FromEnvironment();
++    EXPECT_EQ(config.request_bytes, 31457280u);
++    EXPECT_EQ(config.min_slots, 64u);
++    EXPECT_EQ(config.interval.count(), 1000);
++    {
++        ScopedEnvVar invalid("MC_EVICTION_FIT_MIN_SLOTS", "1025");
++        EXPECT_EQ(MemoryFitConfig::FromEnvironment().request_bytes, 0u);
++    }
++    {
++        ScopedEnvVar invalid("MC_EVICTION_FIT_CHECK_MS", "999");
++        EXPECT_EQ(MemoryFitConfig::FromEnvironment().request_bytes, 0u);
++    }
++    ScopedEnvVar malformed("MC_EVICTION_FIT_REQUEST_BYTES", "30MiB");
++    EXPECT_EQ(MemoryFitConfig::FromEnvironment().request_bytes, 0u);
++}
++
++TEST(MemoryEvictionPressureTest, BackoffUsesNetProgressAndResetsOnResize) {
++    eviction::MemoryScanBackoff backoff;
++    const StorageUsage before{9000, 10000};
++    for (int ms : {32, 64, 128, 256, 512, 512}) {
++        EXPECT_EQ(backoff.Update(before, {8990, 10000}).count(), ms);
++    }
++    EXPECT_EQ(backoff.Update(before, {8989, 10000}).count(), 0);
++    EXPECT_EQ(backoff.Update(before, {9100, 10000}).count(), 32);
++    EXPECT_EQ(backoff.Update(before, {9000, 11000}).count(), 0);
++    EXPECT_EQ(backoff.Update(before, before).count(), 32);
++}
++
+ struct KvcsWatermarkDriverState {
+     std::vector<ObjectKey> deleted_keys;
+     bool fail_delete{false};
+diff --git a/mooncake-store/tests/segment_test.cpp b/mooncake-store/tests/segment_test.cpp
+index 9c2170e5a1467ec3f863c01687e7d7e7c9682ed0..074cf9cec75e73251369c0114c96c09297732faa 100644
+--- a/mooncake-store/tests/segment_test.cpp
++++ b/mooncake-store/tests/segment_test.cpp
+@@ -282,6 +282,57 @@ TEST_F(SegmentTest, MemoryUsageSnapshotTracksMountedAllocatorState) {
+     EXPECT_EQ(usage.capacity_bytes, 0u);
+ }
+
++TEST_F(SegmentTest, FitDistinguishesFragmentationFromFreeCapacity) {
++    constexpr size_t kMiB = 1024 * 1024;
++    SegmentManager manager(BufferAllocatorType::OFFSET);
++    EXPECT_FALSE(manager.GetMemoryFit(6 * kMiB, 2));
++    Segment segment;
++    segment.id = generate_uuid();
++    segment.name = "fragmented";
++    segment.size = 16 * kMiB;
++    segment.base = 0x100000000ULL;
++    std::shared_ptr<BufferAllocatorBase> allocator;
++    {
++        auto access = manager.getSegmentAccess();
++        ASSERT_EQ(
++            access.MountSegment(segment, generate_uuid(), client_liveness_),
++            ErrorCode::OK);
++        allocator = access.GetAllocator(segment.id);
++    }
++    ASSERT_TRUE(allocator);
++    EXPECT_FALSE(manager.GetMemoryFit(6 * kMiB, 3));  // Impossible reserve.
++    auto fit = manager.GetMemoryFit(6 * kMiB, 1);
++    ASSERT_TRUE(fit);
++    EXPECT_EQ(fit->slots, 1u);  // Capped count.
++    auto a = allocator->allocate(4 * kMiB);
++    auto b = allocator->allocate(4 * kMiB);
++    auto c = allocator->allocate(4 * kMiB);
++    ASSERT_TRUE(a && b && c);
++    b.reset();
++    fit = manager.GetMemoryFit(6 * kMiB, 2);
++    ASSERT_TRUE(fit);
++    EXPECT_EQ(fit->slots, 0u);
++    EXPECT_EQ(fit->free_bytes, 8 * kMiB);
++    fit = manager.GetMemoryFit(4 * kMiB, 4);
++    ASSERT_TRUE(fit);
++    EXPECT_EQ(fit->slots, 2u);  // Both holes are in the same free bin.
++    c.reset();
++    fit = manager.GetMemoryFit(6 * kMiB, 2);
++    ASSERT_TRUE(fit);
++    EXPECT_EQ(fit->slots, 2u);
++    auto small = allocator->allocate(5003);
++    ASSERT_TRUE(small);
++    EXPECT_EQ(manager.GetMemoryUsageSnapshot().used_bytes, 4 * kMiB + 5003);
++    fit = manager.GetMemoryFit(6 * kMiB, 2);
++    ASSERT_TRUE(fit);
++    EXPECT_EQ(manager.GetMemoryUsage().used_bytes,
++              segment.size - fit->free_bytes);
++    ASSERT_EQ(manager.getSegmentAccess().SetSegmentStatusByName(
++                  segment.name, SegmentStatus::DRAINING),
++              ErrorCode::OK);
++    EXPECT_FALSE(manager.GetMemoryFit(6 * kMiB, 2));
++}
++
+ TEST_F(SegmentTest, AggregateMemoryUsageDoesNotTakeSegmentMutex) {
+     SegmentManager segment_manager(BufferAllocatorType::OFFSET);
+     auto segment_lock = HoldSegmentMutexForTesting(segment_manager);
+@@ -443,6 +494,7 @@ TEST_F(SegmentTest, MemoryUsageSnapshotCountsSharedCxlAllocatorOnce) {
+     second.protocol = "cxl";
+     InstallSharedCxlAllocatorForTesting(segment_manager, allocator,
+                                         {first, second});
++    EXPECT_FALSE(segment_manager.GetMemoryFit(kAllocationSize, 1));
+
+     snapshot = segment_manager.GetMemoryUsageSnapshot();
+     usage = segment_manager.GetMemoryUsage();
+diff --git a/mooncake-store/tests/storage_backend_test.cpp b/mooncake-store/tests/storage_backend_test.cpp
+index 9134d4c2beb7a2e2991e63098fa11501f1272071..6c6be110e1774939fb50c005a659f386089df5a4 100644
+--- a/mooncake-store/tests/storage_backend_test.cpp
++++ b/mooncake-store/tests/storage_backend_test.cpp
+@@ -33,6 +33,21 @@
+ #include "utils/common.h"
+
+ namespace fs = std::filesystem;
++
++namespace mooncake {
++struct BucketPhysicalScanTestPeer {
++    static void AfterScan(BucketStorageBackend& backend,
++                           std::function<void()> hook) {
++        backend.after_physical_scan_for_test_ = std::move(hook);
++    }
++
++    static void BeforeWrite(BucketStorageBackend& backend,
++                            std::function<void()> hook) {
++        backend.before_bucket_write_for_test_ = std::move(hook);
++    }
++};
++}  // namespace mooncake
++
+ namespace mooncake::test {
+
+ // Ignore the #3528 path lock when tests assert "empty" / file counts.
+@@ -3624,6 +3639,179 @@ TEST_F(StorageBackendTest,
+     EXPECT_EQ(notified_keys, expected_keys);
+ }
+
++TEST_F(StorageBackendTest, DuplicateDoesNotStartPhysicalScan) {
++    FileStorageConfig cfg;
++    cfg.storage_filepath = data_path;
++    BucketBackendConfig bc;
++    bc.eviction_policy = BucketEvictionPolicy::FIFO;
++    bc.max_total_size = 512LL << 20;
++    bc.max_physical_bytes = 256LL << 20;
++    bc.disk_scan_cache_ms = 0;
++    BucketStorageBackend backend(cfg, bc);
++    ASSERT_TRUE(backend.Init());
++    unsigned scans = 0;
++    BucketPhysicalScanTestPeer::AfterScan(backend, [&] { ++scans; });
++    std::string value(512, 'x');
++    const auto write = [&](const char* key) {
++        return backend.BatchOffload({{key, {Slice{value.data(), value.size()}}}},
++                                    nullptr);
++    };
++    ASSERT_TRUE(write("existing"));
++    ASSERT_GT(scans, 0u);
++    const auto before = scans;
++    auto retry = write("existing");
++    ASSERT_TRUE(retry);  // v0.3.14 treats repeated puts as a no-op.
++    EXPECT_EQ(scans, before);
++    ASSERT_TRUE(write("other"));
++    EXPECT_GT(scans, before);
++}
++
++TEST_F(StorageBackendTest, BucketLoadsCompleteWhileEvictionQuotaScanIsPaused) {
++    FileStorageConfig config;
++    config.storage_filepath = data_path;
++    BucketBackendConfig bucket_config;
++    bucket_config.bucket_keys_limit = 4;
++    bucket_config.bucket_size_limit = 16 * 1024;
++    bucket_config.max_total_size = 32 * 1024;
++    bucket_config.max_physical_bytes = 8 * 1024 * 1024;
++    bucket_config.disk_scan_cache_ms = 0;
++    bucket_config.eviction_policy = BucketEvictionPolicy::FIFO;
++    BucketStorageBackend backend(config, bucket_config);
++    ASSERT_TRUE(backend.Init());
++
++    std::error_code ec;
++    const auto space = fs::space(data_path, ec);
++    if (ec || space.available < (257ULL << 20)) {
++        GTEST_SKIP() << "Not enough free space to isolate the watermark path";
++    }
++    std::string old(6144, 'a'), retained(6144, 'b');
++    const auto save = [&](const char* key, std::string& bytes) {
++        return backend.BatchOffload({{key, {Slice{bytes.data(), bytes.size()}}}},
++                                    nullptr);
++    };
++    ASSERT_TRUE(save("old", old));
++    ASSERT_TRUE(save("retained", retained));
++
++    std::promise<void> scanning, resume_scan;
++    auto scan_started = scanning.get_future();
++    auto scan_released = resume_scan.get_future();
++    BucketPhysicalScanTestPeer::AfterScan(backend, [&] {
++        scanning.set_value();
++        scan_released.wait();
++    });
++    auto evict = std::async(std::launch::async, [&] {
++        return backend.EvictAboveDiskWatermark(0.30, 0.25);
++    });
++    auto started = scan_started.wait_for(std::chrono::seconds(2));
++    if (started != std::future_status::ready) {
++        resume_scan.set_value();
++        ADD_FAILURE() << "Did not reach the physical quota scan";
++        return;
++    }
++
++    auto reader = std::async(std::launch::async, [&] {
++        std::string bytes(retained.size(), '\0');
++        std::unordered_map<std::string, Slice> load{
++            {"retained", Slice{bytes.data(), bytes.size()}}};
++        return backend.BatchLoad(load).has_value() && bytes == retained;
++    });
++    const auto read_before_scan_finished =
++        reader.wait_for(std::chrono::seconds(2));
++    resume_scan.set_value();
++    auto evicted = evict.get();
++    EXPECT_EQ(read_before_scan_finished, std::future_status::ready);
++    EXPECT_TRUE(reader.get());
++    ASSERT_TRUE(evicted.has_value());
++    EXPECT_EQ(evicted.value(), std::vector<std::string>{"old"});
++    EXPECT_TRUE(backend.IsExist("retained").value());
++}
++
++TEST_F(StorageBackendTest, BucketPublicationWaitsForEvictionSnapshot) {
++    FileStorageConfig config;
++    config.storage_filepath = data_path;
++    BucketBackendConfig bucket_config;
++    bucket_config.bucket_keys_limit = 4;
++    bucket_config.bucket_size_limit = 16 * 1024;
++    bucket_config.max_total_size = 32 * 1024;
++    bucket_config.max_physical_bytes = 8 * 1024 * 1024;
++    bucket_config.disk_scan_cache_ms = 0;
++    bucket_config.eviction_policy = BucketEvictionPolicy::FIFO;
++    BucketStorageBackend backend(config, bucket_config);
++    ASSERT_TRUE(backend.Init());
++    std::error_code ec;
++    const auto space = fs::space(data_path, ec);
++    if (ec || space.available < (257ULL << 20)) {
++        GTEST_SKIP() << "Not enough free space to isolate the watermark path";
++    }
++
++    std::string old(6144, 'a'), incoming(6144, 'b');
++    const auto save = [&](const char* key, std::string& bytes) {
++        return backend.BatchOffload({{key, {Slice{bytes.data(), bytes.size()}}}},
++                                    nullptr);
++    };
++    ASSERT_TRUE(save("old", old));
++
++    std::promise<void> before_write, write_release, snapshot, scan_release;
++    auto writer_entered = before_write.get_future();
++    auto writer_can_run = write_release.get_future();
++    auto snapshot_taken = snapshot.get_future();
++    auto scanner_can_run = scan_release.get_future();
++    int scans = 0;  // The hooks run under the quota mutex.
++    BucketPhysicalScanTestPeer::AfterScan(backend, [&] {
++        if (++scans != 2) return;
++        snapshot.set_value();
++        scanner_can_run.wait();
++    });
++    BucketPhysicalScanTestPeer::BeforeWrite(backend, [&] {
++        before_write.set_value();
++        writer_can_run.wait();
++    });
++    auto writer = std::async(std::launch::async, [&] {
++        return save("incoming", incoming);
++    });
++    using namespace std::chrono_literals;
++    if (writer_entered.wait_for(2s) != std::future_status::ready) {
++        write_release.set_value();
++        scan_release.set_value();
++        ADD_FAILURE() << "Writer did not reserve its pending bucket";
++        return;
++    }
++    // Snapshot on a directory that does not yet contain the pending bucket.
++    auto evict = std::async(std::launch::async, [&] {
++        return backend.EvictAboveDiskWatermark(0.15, 0.10);
++    });
++    const auto captured = snapshot_taken.wait_for(2s);
++    write_release.set_value();
++    // Without publication ordering, the writer would publish before Prepare
++    // can use this snapshot and become an unaccounted eviction candidate.
++    const auto published_while_parked = writer.wait_for(150ms);
++    scan_release.set_value();
++    EXPECT_EQ(captured, std::future_status::ready);
++    EXPECT_EQ(published_while_parked, std::future_status::timeout);
++    EXPECT_TRUE(writer.get());
++    auto evicted = evict.get();
++    ASSERT_TRUE(evicted.has_value());
++    EXPECT_EQ(evicted.value(), std::vector<std::string>{"old"});
++    EXPECT_TRUE(backend.IsExist("incoming").value());
++}
++
++TEST_F(StorageBackendTest, BucketPhysicalQuotaRejectsUnreclaimableUsage) {
++    FileStorageConfig config;
++    config.storage_filepath = data_path;
++    BucketBackendConfig bc;
++    bc.max_total_size = 512LL << 20;
++    bc.max_physical_bytes = 1;
++    bc.eviction_policy = BucketEvictionPolicy::FIFO;
++    BucketStorageBackend backend(config, bc);
++    ASSERT_TRUE(backend.Init());
++    std::string value(512, 'x');
++    auto write = backend.BatchOffload(
++        {{"new", {Slice{value.data(), value.size()}}}}, nullptr);
++    ASSERT_FALSE(write);
++    EXPECT_EQ(write.error(), ErrorCode::FILE_WRITE_FAIL);
++    EXPECT_FALSE(backend.IsExist("new").value());
++}
++
+ TEST_F(StorageBackendTest, BucketWatermarkEvictionUsesHandlerAndKeepsNewest) {
+     FileStorageConfig config;
+     config.storage_filepath = data_path;
+diff --git a/mooncake-store/tests/transfer_task_test.cpp b/mooncake-store/tests/transfer_task_test.cpp
+index 96a30e842abb729d0bff7584a9a4f08751a33ad2..88ad8689916048a08f3f1cefd062e57580ad4fbd 100644
+--- a/mooncake-store/tests/transfer_task_test.cpp
++++ b/mooncake-store/tests/transfer_task_test.cpp
+@@ -5,11 +5,14 @@
+ #include <gtest/gtest.h>
+
+ #include <algorithm>
++#include <atomic>
+ #include <chrono>
+ #include <cstdlib>
++#include <future>
+ #include <limits>
+ #include <memory>
+ #include <numeric>
++#include <optional>
+ #include <stdexcept>
+ #include <thread>
+ #include <type_traits>
+@@ -18,6 +21,7 @@
+
+ #include "types.h"
+ #include "pinned_buffer_pool.h"
++#include "transfer_engine_impl.h"
+ #if defined(USE_CUDA) || defined(MOONCAKE_TEST_CUDA_H2D)
+ #include <cuda_runtime_api.h>
+ #endif
+@@ -676,6 +680,208 @@ TEST_F(TransferTaskTest, BatchWriteHonorsLocalMemcpySetting) {
+     EXPECT_EQ(engine.freeEngine(), 0);
+ }
+
++// Exercise the Store submitter and the real batch completion handshake without
++// a NIC. Only the transport's submission and completion timing are scripted.
++class TransferEngineImplTestPeer {
++   public:
++    static void InstallRdma(TransferEngine& engine,
++                            std::shared_ptr<Transport> transport) {
++        auto& impl = *engine.impl_;
++        impl.multi_transports_->transport_map_["rdma"] = std::move(transport);
++        auto desc = std::make_shared<TransferMetadata::SegmentDesc>();
++        desc->name = "test-remote";
++        desc->protocol = "rdma";
++        impl.getMetadata()->addLocalSegment(42, "test-remote", std::move(desc));
++    }
++};
++
++namespace {
++
++enum class ReadPath {
++    RejectAfterPost,
++    StatusError,
++    Timeout,
++    SliceTimeout,
++    Drop,
++    Mixed,
++};
++
++class DelayedRdma final : public Transport {
++   public:
++    explicit DelayedRdma(ReadPath path) : path_(path) {}
++
++    Status submitTransferTask(
++        const std::vector<TransferTask*>& tasks) override {
++        auto* task = tasks.front();
++        pending = new Slice{};
++        pending->task = task;
++        pending->length = 1;
++        task->slice_list.push_back(pending);
++        task->slice_count = 1;
++        if (path_ == ReadPath::Mixed) {
++            auto* failed = new Slice{};
++            failed->task = task;
++            task->slice_list.push_back(failed);
++            task->slice_count = 2;
++            failed->markFailed();
++        }
++        if (path_ == ReadPath::RejectAfterPost) {
++            entered.set_value();
++            return Status::InvalidArgument("rejected after posting a slice");
++        }
++        return Status::OK();
++    }
++
++    Status getTransferStatus(BatchID id, size_t index,
++                             TransferStatus& status) override {
++        status.transferred_bytes = 0;
++        if (!polled_.exchange(true)) {
++            if (path_ == ReadPath::SliceTimeout) {
++                status.s = TransferStatusEnum::TIMEOUT;
++                return Status::OK();
++            }
++            entered.set_value();
++        }
++        if (path_ == ReadPath::StatusError) {
++            return Status::Context("injected status error");
++        }
++        auto& task = toBatchDesc(id).task_list[index];
++        const auto done =
++            __atomic_load_n(&task.completion_state, __ATOMIC_ACQUIRE);
++        status.s = TransferStatusEnum::WAITING;
++        if (done == (Slice::kCompletionSealBit | task.slice_count)) {
++            status.s = path_ == ReadPath::Mixed ? TransferStatusEnum::FAILED
++                                               : TransferStatusEnum::COMPLETED;
++        }
++        return Status::OK();
++    }
++
++    std::promise<void> entered;
++    Slice* pending = nullptr;
++
++   private:
++    const ReadPath path_;
++    std::atomic<bool> polled_{false};
++    bool supportsBatchCompletionCounter() const override { return true; }
++    const char* getName() const override { return "rdma"; }
++    Status submitTransfer(BatchID,
++                          const std::vector<TransferRequest>&) override {
++        return Status::InvalidArgument("expected task submission");
++    }
++    int registerLocalMemory(void*, size_t, const std::string&, bool,
++                            bool) override {
++        return 0;
++    }
++    int unregisterLocalMemory(void*, bool) override { return 0; }
++    int registerLocalMemoryBatch(const std::vector<BufferEntry>&,
++                                 const std::string&) override {
++        return 0;
++    }
++    int unregisterLocalMemoryBatch(const std::vector<void*>&) override {
++        return 0;
++    }
++};
++
++void RunStoreRead(ReadPath path, bool complete = true) {
++    using namespace std::chrono_literals;
++    ScopedEnvVar no_tent("MC_USE_TENT", "0");
++    ScopedEnvVar no_tev1("MC_USE_TEV1", "0");
++    TransferEngine engine(false);
++    ASSERT_EQ(engine.init("P2PHANDSHAKE", "127.0.0.1:0", "", 0, "tcp"), 0);
++    ASSERT_FALSE(engine.isUsingTent());
++    auto transport = std::make_shared<DelayedRdma>(path);
++    TransferEngineImplTestPeer::InstallRdma(engine, transport);
++    std::shared_ptr<StorageBackend> backend;
++    TransferSubmitter submitter(engine, backend, engine.getLocalIpAndPort());
++    char buffer[2]{};
++    std::vector<TransferRequest> requests(1);
++    std::optional<TransferFuture> retained;
++    auto entered = transport->entered.get_future();
++    auto result = std::async(std::launch::async, [&] {
++        std::optional<TransferFuture> read;
++        if (path == ReadPath::Timeout) {
++            // Expire the normal wait budget without waiting sixty seconds.
++            auto id = engine.allocateBatchID(1);
++            auto& req = requests.front();
++            req.opcode = TransferRequest::READ;
++            req.source = buffer;
++            req.target_id = 42;
++            req.length = 1;
++            auto state = std::make_shared<TransferEngineOperationState>(
++                engine, id, 1, std::chrono::steady_clock::now());
++            EXPECT_TRUE(engine.submitTransfer(id, requests).ok());
++            read.emplace(std::move(state));
++        } else {
++            read = submitter.submit_batch_get_offload_object(
++                "test-remote", {"key"}, {64}, {{"key", {{buffer, 2}}}},
++                OffloadBufferAccess::kTransferEngine,
++                TransferIntent::kForegroundGet);
++        }
++        if (path == ReadPath::RejectAfterPost) {
++            EXPECT_FALSE(read);
++            return ErrorCode::TRANSFER_FAIL;
++        }
++        if (!read) return ErrorCode::INTERNAL_ERROR;
++        if (path == ReadPath::Drop) {
++            transport->entered.set_value();
++            read.reset();
++            return ErrorCode::OK;
++        }
++        // The waiter itself must fence failure, not just the last destructor.
++        retained.emplace(read->share());
++        if (path == ReadPath::SliceTimeout) {
++            EXPECT_FALSE(read->isReady());
++            transport->entered.set_value();
++        }
++        return read->get();
++    });
++    ASSERT_EQ(entered.wait_for(2s), std::future_status::ready);
++    ASSERT_EQ(result.wait_for(20ms), std::future_status::timeout);
++    if (!complete) {
++        (void)result.get();  // The process must exit before this returns.
++        return;
++    }
++    auto* slice = transport->pending;
++    auto& batch = Transport::toBatchDesc(slice->task->batch_id);
++    batch.active_completion_callbacks.fetch_add(1);
++    slice->markSuccess();
++    EXPECT_EQ(result.wait_for(20ms), std::future_status::timeout);
++    batch.active_completion_callbacks.fetch_sub(1, std::memory_order_release);
++    EXPECT_EQ(result.get(), path == ReadPath::Drop ? ErrorCode::OK
++                                                 : ErrorCode::TRANSFER_FAIL);
++}
++
++TEST(StoreRdmaDrainTest, RejectedSubmitWaitsForPostedPrefix) {
++    RunStoreRead(ReadPath::RejectAfterPost);
++}
++
++TEST(StoreRdmaDrainTest, StatusErrorCannotReleaseBorrowedPages) {
++    RunStoreRead(ReadPath::StatusError);
++}
++
++TEST(StoreRdmaDrainTest, LateSuccessDoesNotTurnTimeoutIntoHit) {
++    RunStoreRead(ReadPath::Timeout);
++}
++
++TEST(StoreRdmaDrainTest, SliceTimeoutPollDoesNotBlockOrForgetFailure) {
++    RunStoreRead(ReadPath::SliceTimeout);
++}
++
++TEST(StoreRdmaDrainTest, DroppedFutureDrainsBeforeFree) {
++    RunStoreRead(ReadPath::Drop);
++}
++
++TEST(StoreRdmaDrainTest, LastSuccessfulSliceDoesNotHideFailure) {
++    RunStoreRead(ReadPath::Mixed);
++}
++
++TEST(StoreRdmaDrainDeathTest, CannotReturnUnretiredPages) {
++    ASSERT_EXIT(RunStoreRead(ReadPath::Timeout, false),
++                ::testing::ExitedWithCode(EXIT_FAILURE), "outstanding slices");
++}
++
++}  // namespace
++
+ TEST_F(TransferTaskTest, RemoteTransferWaitCompletesCorrectly) {
+     ScopedEnvVar memcpy_disabled("MC_STORE_MEMCPY", "0");
+     ScopedEnvVar tent_config("MC_TENT_CONF", nullptr);
+diff --git a/mooncake-transfer-engine/include/transport/transport.h b/mooncake-transfer-engine/include/transport/transport.h
+index 40ab5787084914f40cdec68bde8ed1f6757125ac..5893bce44ec8a8274e5c83dad75b158634afd695 100644
+--- a/mooncake-transfer-engine/include/transport/transport.h
++++ b/mooncake-transfer-engine/include/transport/transport.h
+@@ -303,7 +303,7 @@ class Transport {
+             // getTransferStatus; packing both into one word is a follow-up.
+             const uint64_t state =
+                 __atomic_add_fetch(&t->completion_state, 1, __ATOMIC_ACQ_REL);
+-            finishIfComplete(t, state, false);
++            finishIfComplete(t, state);
+         }
+
+         void markFailed() {
+@@ -311,9 +311,15 @@ class Transport {
+             status = Slice::FAILED;
+             TransferTask *t = task.load(std::memory_order_acquire);
+             __atomic_fetch_add(&t->failed_slice_count, 1, __ATOMIC_ACQ_REL);
++            // Another slice (or the submitter sealing this task) may wake
++            // the event waiter. Publish failure before advancing the latch.
++            if (t->batch_id) {
++                toBatchDesc(t->batch_id)
++                    .has_failure.store(true, std::memory_order_release);
++            }
+             const uint64_t state =
+                 __atomic_add_fetch(&t->completion_state, 1, __ATOMIC_ACQ_REL);
+-            finishIfComplete(t, state, true);
++            finishIfComplete(t, state);
+         }
+
+         static void unsealTaskSubmission(TransferTask *task) {
+@@ -324,22 +330,19 @@ class Transport {
+             CompletionCallbackPin pin(task);
+             const uint64_t state = __atomic_or_fetch(
+                 &task->completion_state, kCompletionSealBit, __ATOMIC_ACQ_REL);
+-            finishIfComplete(task, state, false);
++            finishIfComplete(task, state);
+         }
+
+         volatile int64_t ts;
+
+        private:
+-        static inline void finishIfComplete(TransferTask *task, uint64_t state,
+-                                            bool is_failed) {
++        static inline void finishIfComplete(TransferTask *task,
++                                            uint64_t state) {
+             // Handshake / dummy slices are not attached to a BatchDesc.
+             if (!task->batch_id) return;
+             // Callers hold a pin on this BatchDesc across the publish and
+             // this callback; see CompletionCallbackPin.
+             auto &batch_desc = toBatchDesc(task->batch_id);
+-            if (is_failed) {
+-                batch_desc.has_failure.store(true, std::memory_order_relaxed);
+-            }
+
+             const uint64_t done = state & kCompletionDoneMask;
+             const uint64_t slice_count =
+@@ -549,6 +552,8 @@ class Transport {
+     struct BatchDesc {
+         BatchID id;
+         size_t batch_size;
++        // Keep Store request pointers valid through deferred cleanup.
++        std::vector<TransferRequest> store_requests;
+         std::vector<TransferTask> task_list;
+         void *context;  // for transport implementers.
+         int64_t start_timestamp;
