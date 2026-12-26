@@ -6,13 +6,15 @@
 
 |节点|进程|资源与关键参数|
 |---|---|---|
-|P|预填充、P 侧车、Router、etcd、Mooncake master、4 段 L2|TP1 DP4 EP4；CPU Engram；0.985，24 序列，batch 2048，PIECEWISE 至 512，Cake 单块 1024；4×100 GiB L2|
+|P|预填充、P 侧车、Router、etcd、Mooncake master、4 段 L2|TP1 DP4 EP4；CPU Engram；0.977，24 序列，batch 2048，PIECEWISE 至 512，Cake 单块 1024；4×100 GiB L2|
 |D0|解码主节点、D 侧车、4 段 L2|本机 8 卡，rank 0–7；GPU Engram；4×256 GiB L2|
 |D1|解码从节点|本机 8 卡，rank 8–15，headless；不另注册侧车|
 
-两台 D 组成**一个** TP1 DP16 EP16 实例。每卡 64 序列，batch 512，显存比例 0.98，K4 自适应，FULL_DECODE_ONLY 上限 320。主模型单次 224 行，草稿 320 行。实际验证行数看本卡当前批量。静态权重映射只用于 1214，关闭 EPLB 和权重热替换，不加 eager。服务名 `deepseek-v4.1-flash-1214`，最大上下文 1,048,576。配置上限不代表已做百万上下文压测。
+两台 D 组成**一个** TP1 DP16 EP16 实例。每卡 80 序列，batch 512，显存比例 0.98，K4 自适应，FULL_DECODE_ONLY 上限 400。主模型单次 224 行，草稿 400 行。实际验证行数看本卡当前批量。静态权重映射只用于 1214，关闭 EPLB 和权重热替换，不加 eager。服务名 `deepseek-v4.1-flash-1214`，最大上下文 1,048,576。配置上限不代表已做百万上下文压测。
 
-旧镜像 dfb62ed 不含 Cake。使用本分支重新构建。本轮分支保留 D 侧 64/320 配置；第 27 轮实验环境为 72/360，另含调度和草稿内核改动，不应只改序列数。
+使用同一提交构建 P/D。D 每卡 80 序列、K4、图上限 400，草稿内核、工作区和 JIT 缓存键 `draft_r400` 同步。高负载一般为 160 行；每卡至少 68 条且平均已计算上下文至少 65,536 时，目标放宽到 192 行。图宽仍受跨卡同步影响。P/D 都用紧凑 NVFP4（页距 67,584 字节），勿与旧布局混用。构建需含支持 `sm_120a` 的 NVCC。
+
+以下示例是单组 P。四机实测用两台 P 各两组 DEP4，同一套双缓存亲和路由，L2 每台 P 400 GiB、每台 D 600 GiB，共 2,000 GiB，无 L3。`HCAS` 用于 NCCL，`KV_HCA` 单独指定 P→D 的 UCX 网卡；按机器实际 GID 和拓扑选择，不能照搬设备序号。
 
 ## 2. 构建或分发统一镜像
 
@@ -22,7 +24,7 @@
 git switch ds1214-1219
 # 在有 Rust 工具链、protoc 及依赖的 Linux 环境构建；也可直接复用下述已验二进制。
 (cd rust && cargo build --locked --release -p vllm-cmd --bin vllm-rs --features native-tls-vendored)
-export IMAGE=tokmo/vllm:ds1214-1219-pd-mixed-1225
+export IMAGE=tokmo/vllm:ds1214-ep16-seq80-fast27-rebuild
 CTX=$(mktemp -d)
 bash tools/ds1214/context.sh "$CTX" "$PWD/rust/target/release/vllm-rs"
 docker build --network none --build-arg BASE_IMAGE=d17:nosync2 -t "$IMAGE" "$CTX"
@@ -33,7 +35,7 @@ docker run --rm --network none "$IMAGE" --help
 本次复用与 `fa55188` 中 runtime 改动一致的 Linux 二进制，SHA-256 为 `6737881bbca853d15b4afdc167efecebd254fcd3ae8508566ab0cab5da0dfa31`。第二个路径必填，防止误用底图旧 Rust 入口。构建脚本从 HEAD 提取全部 vLLM Python 源码、角色配置、联合专家表、入口和补丁。EP16 默认采用 Coding 优先、兼顾数学的混合专家排列。补丁应用失败应检查底图，不能跳过。镜像约 41.2 GB；优先在内网仓库按摘要分发，或在构建机执行：
 
 ```bash
-export IMAGE=tokmo/vllm:ds1214-1219-pd-mixed-1225
+export IMAGE=tokmo/vllm:ds1214-ep16-seq80-fast27-rebuild
 # PEER 是预先确认的内网 SSH 目标，每台缺少镜像的节点执行一次。
 set -o pipefail
 docker save "$IMAGE" | ssh "$PEER" docker load
@@ -80,7 +82,7 @@ MC_TE_FILTERS="$HCA" MC_MAX_MR_SIZE=4294967296 MC_GID_INDEX=3 MC_IB_TC=106 moonc
 # 先在各机设置 P_IP、D0_IP、LOCAL_IP、NET_IF、HCAS、KV_HCA、ROLE。
 export P_IP D0_IP LOCAL_IP NET_IF HCAS KV_HCA ROLE
 export MODEL_DIR=/data/models/DeepSeek-V4.1-Flash-1214
-export IMAGE=tokmo/vllm:ds1214-1219-pd-mixed-1225
+export IMAGE=tokmo/vllm:ds1214-ep16-seq80-fast27-rebuild
 if [ "$ROLE" = p ]; then
   # 仅在确认四卡全部支持互访后使用 all_lsa；其他拓扑默认 all_gin。
   export DS1214_CAKE_TRANSPORT=all_lsa DS1214_FUSED_STAGE=1
@@ -97,7 +99,7 @@ docker logs --tail 80 "ds1214-$ROLE"
 
 `--kv-cache-dtype fp8` 是外层设置；`DS1214_KV_LAYOUT=fp4` 将主模型历史记录设为 288 B，滑窗与草稿保持紧凑 FP8，索引另存。NIXL push 使用 CUDA 直传、UCX，租约 120 秒。P 同时接 Mooncake。两端 `ds_kv21_abi` 和 P 的 `cache_prefix` 使用 `ds1214lab17-kv21-v1-fp4`，存储另加布局摘要。不要仅改一侧或删除布局检查。部署脚本用的是新变量名，不要继续依赖旧环境文件。
 
-12 月 25 日构建：`tokmo/vllm:ds1214-1219-pd-mixed-1225`，镜像 ID `sha256:22721b72eb51caab3d572be871c05f87270135dfa99c74f675ad52f485b63dd7`。复用上文 Rust 二进制；检查角色参数使用 --dry-run，不代表已跑完整集群压测。
+历史构建（不含此次 80/400 和紧凑 KV）：`tokmo/vllm:ds1214-1219-pd-mixed-1225`，镜像 ID `sha256:22721b72eb51caab3d572be871c05f87270135dfa99c74f675ad52f485b63dd7`。复用上文 Rust 二进制；检查角色参数使用 --dry-run，不代表已跑完整集群压测。
 
 ## 5. 侧车和 Router
 
