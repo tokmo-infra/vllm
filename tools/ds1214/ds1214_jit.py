@@ -32,7 +32,7 @@ def build(name):
                 *backend_flags,
             ]
         )
-    uri = "ds1214_1219_ep16_" + name
+    uri = "ds1214_1219_ep16_" + name + ("_r400" if name == "draft" else "")
     directory = jit_env.FLASHINFER_GEN_SRC_DIR / uri
     directory.mkdir(parents=True, exist_ok=True)
     source = directory / filename

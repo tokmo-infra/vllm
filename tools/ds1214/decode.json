@@ -37,7 +37,7 @@
   "--gpu-memory-utilization",
   "0.98",
   "--max-num-seqs",
-  "64",
+  "80",
   "--max-num-batched-tokens",
   "512",
   "--kv-cache-dtype",
@@ -81,7 +81,7 @@
   "--compilation-config",
   {
     "cudagraph_mode": "FULL_DECODE_ONLY",
-    "max_cudagraph_capture_size": 320,
+    "max_cudagraph_capture_size": 400,
     "cudagraph_capture_sizes": [
       5,
       10,
@@ -115,7 +115,11 @@
       260,
       280,
       300,
-      320
+      320,
+      340,
+      360,
+      380,
+      400
     ]
   },
   "--moe-backend",

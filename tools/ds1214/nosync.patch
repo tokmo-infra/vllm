@@ -177,7 +177,7 @@
 +        )
 +        assert world_size == 16 and hidden == 5120
 +        if num_experts == 128:
-+            assert top_k == 3 and capacity <= 320
++            assert top_k == 3 and capacity <= 400
 +            self.module = build("draft").build_and_load()
 +        else:
 +            assert num_experts == 512 and top_k == 6 and intermediate == 2304 and capacity <= 224
@@ -246,7 +246,7 @@
  # host and EP16 across two, DeepSeek-V4.1-Flash and GLM-5.3-Flash MoE shapes, balanced routing);
  # from 256 cake wins. Its pools hold max_tokens_per_rank rows per source rank and route slot.
 -MAX_TOKENS_PER_RANK = 224
-+MAX_TOKENS_PER_RANK = 320
++MAX_TOKENS_PER_RANK = 400
 
 
  @dataclass

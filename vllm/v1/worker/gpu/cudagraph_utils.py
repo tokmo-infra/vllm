@@ -327,12 +327,12 @@ class CudaGraphManager:
             varlen_sizes = self.vllm_config.get_varlen_decode_cudagraph_token_sizes(
                 self.decode_query_len
             )
-            if (
-                os.getenv("DS1214_ROLE") == "decode"
-                and self.decode_query_len == 5
-                and max(varlen_sizes, default=0) == 320
-            ):
-                varlen_sizes = sorted(set(varlen_sizes) | {144, 176, 208})
+            if os.getenv("DS1214_ROLE") == "decode" and self.decode_query_len == 5:
+                from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
+                    ds1214_capture_sizes,
+                )
+
+                varlen_sizes = ds1214_capture_sizes(varlen_sizes, self.max_num_reqs)
             for num_tokens, num_active_loras in product(
                 varlen_sizes, self.lora_capture_cases
             ):
@@ -1130,7 +1130,14 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
                     for name, value in vars(speculator).items()
                     if isinstance(value, CudaGraphManager)
                 ]
-            manager._max_full_descs_to_capture = _FULL_GRAPH_PROFILING_SAMPLES
+            # Sampling the two largest shapes can mistake a one-time pool
+            # expansion for a recurring cost at every smaller capture.
+            full_profile = (
+                os.getenv("DS1214_ROLE") == "decode" and manager.varlen_decode
+            )
+            manager._max_full_descs_to_capture = (
+                None if full_profile else _FULL_GRAPH_PROFILING_SAMPLES
+            )
             mem_samples: list[int] = []
             manager._capture_mem_samples = mem_samples
 
@@ -1143,6 +1150,18 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
             # they share the global pool at runtime, so the overlap is not
             # double-counted.
             num_full_graphs = len(manager._capture_descs.get(CUDAGraphMode.FULL, []))
+            if full_profile and len(mem_samples) == num_full_graphs and measured > 0:
+                # Every graph was captured. Do not multiply the first pool growth
+                # by the number of graphs: the allocator reuses that memory.
+                # All graphs were measured, so keep a proportional safety margin
+                # for replay. Retain the previous floor for non-compact layouts.
+                floor_mib = 896 if os.getenv("DS1214_KV_COMPACT") == "1" else 1280
+                reserved = measured + max(floor_mib << 20, measured // 4)
+                logger.info(
+                    "Graph pool MiB measured=%d reserved=%d graphs=%d",
+                    measured >> 20, reserved >> 20, num_full_graphs,
+                )
+                return reserved
             full_estimate = _extrapolate_full_graph_memory(mem_samples, num_full_graphs)
             return max(measured - sum(mem_samples) + full_estimate, 0)
         finally:
@@ -1235,7 +1254,6 @@ def _ds1214_capture(manager, desc):
     if not (
         os.getenv("DS1214_ROLE") == "decode"
         and isinstance(manager, ModelCudaGraphManager)
-        and manager._capture_mem_samples is None
         and manager.varlen_decode
         and desc.max_query_len == 5
         and desc.num_tokens <= 224

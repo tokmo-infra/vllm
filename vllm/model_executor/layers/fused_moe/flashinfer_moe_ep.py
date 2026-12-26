@@ -470,7 +470,7 @@ class FlashInferMoeEp:
             ):
                 raise ValueError("SM120 nosync requires DS1214 EP16 decode")
             limit = (
-                _SM120_NOSYNC_MAX_TOKENS_PER_CHUNK if moe.num_experts == 384 else 320
+                _SM120_NOSYNC_MAX_TOKENS_PER_CHUNK if moe.num_experts == 384 else 400
             )
             self._chunk_size = min(moe.max_num_tokens, limit)
         self.replica = None

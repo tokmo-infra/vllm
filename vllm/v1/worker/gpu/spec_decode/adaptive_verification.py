@@ -164,6 +164,8 @@ def assign_draft_token_budget(
     `survival` is int32 scratch with room for `num_reqs * num_steps` slots.
     """
     num_steps = confidence_probs.shape[1]
+    # With progress weighting the entire rank must fit one reduction.
+    block = 256 if lengths is None else (64 if idx_mapping.shape[0] <= 64 else 128)
     _assign_draft_token_budget_kernel[(1,)](
         confidence_probs,
         confidence_probs.stride(0),
@@ -176,9 +178,9 @@ def assign_draft_token_budget(
         idx_mapping.shape[0],
         draft_budget,
         NUM_STEPS=num_steps,
-        BLOCK_REQS=64 if lengths is not None else 256,
-        BLOCK_SIZE=256 if lengths is not None else 1024,
-        num_warps=2 if lengths is not None else 8,
+        BLOCK_REQS=block,
+        BLOCK_SIZE=4 * block,
+        num_warps=block // 32,
     )
 
 
@@ -327,17 +329,20 @@ class AdaptiveVerificationManager:
             self._confidence_probs, idx_mapping, capacities, 1, self._draft_survival
         )
 
-        if self.num_speculative_steps == 4 and self.req_states.max_num_reqs == 64:
-            capacities.fill_(4)
-            assign_draft_token_budget(
-                self._confidence_probs,
-                idx_mapping,
-                capacities,
-                1,
-                self._draft_survival,
-                (self.req_states.total_len.gpu, self.req_states.prompt_len.gpu),
-                0.001,
-            )
+        if self._ds1214 and self.num_speculative_steps == 4:
+            # Warm each reachable progress-weighted block shape once.
+            for n in (_LAG_START, 65):
+                if n > min(self.req_states.max_num_reqs, _K4_MAX_REQS):
+                    break
+                assign_draft_token_budget(
+                    self._confidence_probs,
+                    torch.arange(n, device=capacities.device),
+                    self._batch_draft_capacity[:n].fill_(4),
+                    _ds1214_graph_budget(n),
+                    self._draft_survival,
+                    (self.req_states.total_len.gpu, self.req_states.prompt_len.gpu),
+                    0.001,
+                )
 
     def add_request(self, req_idx: int) -> None:
         self._stale_confidences[self._stale_idx].np[req_idx].fill(1.0)
@@ -462,8 +467,7 @@ class AdaptiveVerificationManager:
         self._lag_scale = 0.0
         if (
             self._ds1214
-            and 0 < num_reqs <= 64
-            and num_non_draft_tokens_total == num_reqs
+            and 0 < num_reqs <= _K4_MAX_REQS
             and self.num_speculative_steps == 4
             and max_draft_budget == 4 * num_reqs
             and np.all(scheduled_drafts == 4)
@@ -471,7 +475,13 @@ class AdaptiveVerificationManager:
         ):
             # No host sort/argmax: for a pure step the fixed grid replaces it.
             draft_budget = min(max_draft_budget, _ds1214_graph_budget(num_reqs))
-            if num_reqs >= 49:
+            # A deep, busy batch benefits from amortizing its history scan
+            # over more accepted tokens. The length mirror is already on CPU.
+            if num_reqs >= 68 and (
+                self.req_states.num_computed_tokens_np[slots].sum() >= 65536 * num_reqs
+            ):
+                draft_budget = min(max_draft_budget, 192 - num_reqs)
+            if num_reqs >= _LAG_START:
                 self._lag_scale = 0.001
         else:
             stale_confidences = self._stale_confidences[self._stale_idx].np[slots]
@@ -713,18 +723,33 @@ def maybe_create_adaptive_verification_manager(
     )
 
 
+_K4_MAX_REQS = 80
+_LAG_START = 49
+
+
+def ds1214_capture_sizes(sizes: list[int], max_reqs: int) -> list[int]:
+    # Graph refill consumes spare rows. Capture the actual K4 targets even
+    # when the configured graph ceiling changes. Keep mixed-step buckets.
+    ceiling = max(sizes, default=0)
+    extra = {168, 176, 184, 208}
+    for n in range(1, min(max_reqs, _K4_MAX_REQS) + 1):
+        extra.add(n + _ds1214_graph_budget(n))
+    return sorted(set(sizes).union(r for r in extra if r <= ceiling))
+
+
 def _ds1214_graph_budget(n: int) -> int:
     # n is the number of requests in this rank's current pure decode step.
-    # Below a graph boundary, take spare verified prefixes for free; above
-    # it, stay on the smaller graph if the mean still reaches 2.5 drafts.
+    # Use the measured width at high occupancy. Keep the smaller graphs
+    # when the batch drains; a verification row includes the decode token.
     if n > 32:
-        rows = 112 if n <= 35 else 128 if n <= 41 else 144 if n <= 48 else 160
+        rows = 112 if n <= 35 else 128 if n <= 41 else 144 if n < _LAG_START else 160
         return min(4 * n, rows - n)
     if n <= 4:
         return 4 * n
     floor = (7 * n + 1) // 2
-    # Preserve the measured 64-row sweet spot as batches move from 16 to 18.
-    if 16 <= n <= 18:
-        return 64 - n
+    # Avoid the 64 -> 80 cost cliff. At least 2.2 verification drafts per
+    # request still fit on the smaller graph through 20 active requests.
+    if 16 <= n <= 22:
+        return (64 if n <= 20 else 72) - n
     grid = (16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160)
     return min(4 * n, next(rows for rows in grid if rows >= floor) - n)

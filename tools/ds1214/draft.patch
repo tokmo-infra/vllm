@@ -14,7 +14,7 @@
    // sources' likely do too); the 8- and 24-token builds keep the poller's wait for every chunk
    a.chunk_rows = topk == 6 ? 192 : 512; const bool gate = a.gin.mask && s::chunked(a.T * a.TOPK, 1, a.chunk_rows);
 -  TVM_FFI_ICHECK(world==16 && capacity<=224 && experts==512 && hidden==5120 && inter==2304 && topk==6);
-+  TVM_FFI_ICHECK(world==16 && capacity<=320 && experts==128 && topk==3 && hidden==5120 && (experts==384 || experts==128 || experts==416 || experts==448 || experts==512));
++  TVM_FFI_ICHECK(world==16 && capacity<=400 && experts==128 && topk==3 && hidden==5120 && (experts==384 || experts==128 || experts==416 || experts==448 || experts==512));
    if(width<=16)sm120_launch<16>(a,dev,stream);
 -  else if(width==24)sm120_launch<24>(a,dev,stream);
    else sm120_launch_gated<32>(a,dev,stream,gate);
@@ -36,7 +36,7 @@
  constexpr int kMaxTopk = 8;               // routes per token (pool metadata packs token * 8 + k)
  #ifndef FLASHINFER_MEGAMOE_SM120_MAX_TOKENS
 -#define FLASHINFER_MEGAMOE_SM120_MAX_TOKENS 224
-+#define FLASHINFER_MEGAMOE_SM120_MAX_TOKENS 320
++#define FLASHINFER_MEGAMOE_SM120_MAX_TOKENS 400
  #endif
  constexpr int kMaxTokens = FLASHINFER_MEGAMOE_SM120_MAX_TOKENS;  // tokens per rank (capacity)
  constexpr int kRtRoutes = 128 * kMaxTopk;  // routes every CTA keeps in shared memory (the first)
