@@ -25,6 +25,7 @@ from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     BlockHashListWithBlockSize,
 )
+from vllm.v1.token_buffer import TokenBuffer, token_slice
 
 logger = init_logger(__name__)
 
@@ -351,7 +352,9 @@ class ReqMeta:
         if tracker.token_ids and not skip_save:
             # Scheduler tracking continues while this job is handled by an
             # asynchronous worker, so metadata must own a stable snapshot.
-            token_ids = tracker.token_ids[token_ids_start:num_tokens_to_save]
+            token_ids = TokenBuffer(
+                token_slice(tracker.token_ids, token_ids_start, num_tokens_to_save)
+            )
 
         if load_spec is not None and load_spec.can_load:
             logger.debug(

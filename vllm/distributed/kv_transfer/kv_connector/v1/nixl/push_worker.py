@@ -35,7 +35,7 @@ import os
 import queue
 import threading
 import time
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from concurrent.futures import Future
 from typing import TYPE_CHECKING, Any
 
@@ -60,6 +60,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     TransferHandle,
     TransferId,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_frames import (
+    Registrations,
+    frames,
+)
 from vllm.logger import init_logger
 
 if TYPE_CHECKING:
@@ -77,6 +81,8 @@ logger = init_logger(__name__)
 _PUSH_WRITER_POLL_INTERVAL_MS = 1.0
 # Interval (s) between warnings about expired leases held for in-flight WRITEs.
 _HELD_LEASE_WARNING_INTERVAL_S = 30.0
+_EXPIRED_PUSH = b"\xffPUSH_EXPIRED:"
+_MAX_EXPIRED_PUSHES = 8192
 
 
 class NixlPushConnectorWorker(NixlBaseConnectorWorker):
@@ -123,6 +129,11 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         # not yet been matched with a finished P request. Keyed by transfer_id
         # since D request ids can repeat across D instances.
         self._pending_d_registrations: dict[TransferId, dict[str, Any]] = {}
+        # Only unmatched expirations, never block IDs or submitted WRITEs.
+        self._expired_pushes: OrderedDict[TransferId, ReqId] = OrderedDict()
+        self._poll_expired_until = 0.0
+        self._recv_transfer_ids: dict[ReqId, TransferId] = {}
+        self._registrations = Registrations()
         # Requests being submitted or with WRITEs in flight -> destination
         # engine. Guarded by ``_sending_transfers_lock``.
         self._inflight_pushes: dict[ReqId, EngineId] = {}
@@ -143,7 +154,9 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         # writer busy-polling forever.
         self._evict_finished_inbox: queue.Queue[str] = queue.Queue()
         # Handshakes that have just completed and are ready for the WRITE on wthread
-        self._deferred_push_inbox = queue.Queue[tuple[str, BlockIds, dict[str, Any]]]()
+        self._deferred_push_inbox = queue.Queue[
+            tuple[str, BlockIds | None, dict[str, Any]]
+        ]()
 
         # Wake signal from engine main thread (start_load_kv / get_finished).
         # Writer self-polls at _PUSH_WRITER_POLL_INTERVAL_MS while it has
@@ -224,6 +237,11 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         # --- D-side: registrations to send to P via NIXL ---
         if metadata.push_registrations:
             for req_id, reg_data in metadata.push_registrations.items():
+                # Opt in per registration; old consumers cannot decode a NACK.
+                recv = self._recving_metadata.get(req_id)
+                if recv is not None and recv.remote is not None:
+                    self._recv_transfer_ids[req_id] = reg_data["transfer_id"]
+                    reg_data = dict(reg_data, nack_for=recv.remote.request_id)
                 self._reg_send_inbox.put((req_id, reg_data))
             self._push_writer_wake.set()
 
@@ -302,7 +320,12 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                         rid = self._evict_finished_inbox.get_nowait()
                     except queue.Empty:
                         break
-                    self._push_finished_blocks.pop(rid, None)
+                    pending = self._push_finished_blocks.pop(rid, None)
+                    if pending is not None:
+                        self._expired_pushes[pending[1]] = rid
+                        if len(self._expired_pushes) > _MAX_EXPIRED_PUSHES:
+                            self._expired_pushes.popitem(last=False)
+                        self._poll_expired_until = time.perf_counter() + 480.0
                     self._push_kv_checksums.pop(rid, None)
 
                 # 4. NIXL notifs: route PUSH_REG; forward the rest.
@@ -340,14 +363,45 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             if self._push_finished_blocks:
                 self._push_writer_stop.wait(timeout=sleep_s)
             else:
-                self._push_writer_wake.wait()
+                # A drained P may receive a late registration with no engine step.
+                poll = time.perf_counter() < self._poll_expired_until
+                self._push_writer_wake.wait(timeout=0.05 if poll else None)
                 self._push_writer_wake.clear()
 
     def _handle_push_reg_notif(self, notif: bytes) -> None:
         try:
-            reg_data = msgspec.msgpack.decode(notif[len(PUSH_REG_NOTIF_PREFIX) :])
+            payload = self._registrations.feed(notif[len(PUSH_REG_NOTIF_PREFIX) :])
+            if payload is None:
+                return
+            reg_data = msgspec.msgpack.decode(payload)
         except Exception:
             logger.exception("Failed to decode PUSH_REG notification payload")
+            return
+        if isinstance(reg_data, dict) and "release_only" in reg_data:
+            # Optional hint for an already finished P request. Never retain
+            # late/early hints: a missed hint safely falls back to the lease.
+            rid = reg_data["release_only"]
+            if (
+                not isinstance(rid, str)
+                or reg_data.get("remote_engine_id") != self.engine_id
+                or "request_id" in reg_data
+                or "local_block_ids" in reg_data
+            ):
+                return
+            pending = self._push_finished_blocks.get(rid)
+            if pending is None or pending[1] != reg_data.get("transfer_id"):
+                return
+            with self._sending_transfers_lock:
+                if (
+                    rid not in self._reqs_to_send
+                    or rid in self._inflight_pushes
+                    or rid in self._sending_transfers
+                    or rid in self._send_failures
+                ):
+                    return
+                del self._push_finished_blocks[rid]
+                # Like a replica with no WRITE, finish via the main poller.
+                self._sending_transfers[rid] = []
             return
         rid = reg_data.get("request_id") if isinstance(reg_data, dict) else None
         if not isinstance(rid, str):
@@ -358,10 +412,18 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             logger.warning("PUSH_REG notif for %s missing transfer_id; dropping", rid)
             return
 
-        match = self._pop_matching_finished_blocks(transfer_id)
+        source = reg_data.get("nack_for")
+        if source is not None and (
+            not isinstance(source, str)
+            or reg_data.get("remote_engine_id") != self.engine_id
+        ):
+            return
+        match = self._pop_matching_finished_blocks(transfer_id, source)
         if match is not None:
             fin_id, blocks = match
             self._do_start_push_kv(fin_id, blocks, reg_data)
+        elif source is not None and self._expired_pushes.get(transfer_id) == source:
+            self._do_start_push_kv(source, None, reg_data)
         else:
             self._pending_d_registrations[transfer_id] = reg_data
 
@@ -369,7 +431,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         self, request_id: str, blocks: BlockIds, transfer_id: TransferId
     ) -> None:
         matched = self._pending_d_registrations.pop(transfer_id, None)
-        if matched is not None:
+        if matched is not None and matched.get("nack_for", request_id) == request_id:
             self._do_start_push_kv(request_id, blocks, matched)
             return
         self._push_finished_blocks[request_id] = (blocks, transfer_id)
@@ -413,7 +475,8 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 self._log_failure(
                     failure_type="push_reg_handshake_failed", req_id=rid, error=e
                 )
-                self._failed_recv_reqs.put(rid)
+                if "release_only" not in rd:
+                    self._failed_recv_reqs.put(rid)
                 return
             # Re-queue for the writer to send now that the handshake is done.
             self._reg_send_inbox.put((rid, rd))
@@ -425,7 +488,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
 
     def _do_send_reg_notif(self, req_id: str, reg_data: dict[str, Any]) -> None:
         engine_id = reg_data["remote_engine_id"]
-        notif_msg = PUSH_REG_NOTIF_PREFIX + msgspec.msgpack.encode(reg_data)
+        packets = frames(msgspec.msgpack.encode(reg_data))
         # _remote_agents is mutated on other threads; snapshot under the lock.
         with self._handshake_lock:
             agents = dict(self._remote_agents.get(engine_id) or {})
@@ -436,11 +499,15 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 req_id,
             )
             self.xfer_stats.record_failed_notification()
-            self._failed_recv_reqs.put(req_id)
+            if "release_only" not in reg_data:
+                self._failed_recv_reqs.put(req_id)
             return
         for rank, agent_name in agents.items():
             try:
-                self.nixl_wrapper.send_notif(agent_name, notif_msg=notif_msg)
+                for part in packets:
+                    self.nixl_wrapper.send_notif(
+                        agent_name, notif_msg=PUSH_REG_NOTIF_PREFIX + part
+                    )
             except Exception as e:
                 self._log_failure(
                     failure_type="push_reg_notif_failed",
@@ -452,15 +519,25 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 # Earlier registrations may still trigger WRITEs into D's blocks.
                 # Keep the receive pending until those writes are finished.
         logger.debug(
-            "Sent PUSH_REG for %s to engine %s (%dB)", req_id, engine_id, len(notif_msg)
+            "Sent PUSH_REG for %s to engine %s (%d frames)",
+            req_id,
+            engine_id,
+            len(packets),
         )
 
     # --- Matching helpers --------------------------------------------- #
 
     def _pop_matching_finished_blocks(
-        self, transfer_id: TransferId
+        self, transfer_id: TransferId, source: str | None = None
     ) -> tuple[str, BlockIds] | None:
         """Pop the P-side finished blocks with the same *transfer_id*."""
+        # A delayed registration must not consume another request's blocks.
+        if source is not None:
+            pending = self._push_finished_blocks.get(source)
+            if pending is None or pending[1] != transfer_id:
+                return None
+            del self._push_finished_blocks[source]
+            return source, pending[0]
         for fin_id, (blocks, fin_transfer_id) in self._push_finished_blocks.items():
             if fin_transfer_id == transfer_id:
                 del self._push_finished_blocks[fin_id]
@@ -506,7 +583,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
     def _do_start_push_kv(
         self,
         request_id: str,
-        local_block_ids: BlockIds,
+        local_block_ids: BlockIds | None,
         registration_data: dict[str, Any],
     ) -> None:
         with self._sending_transfers_lock:
@@ -515,7 +592,17 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 request_id not in self._reqs_to_send
                 and request_id not in self._reqs_to_process
             ):
-                logger.warning("Not pushing KV for %s: already released.", request_id)
+                # Expiry raced matching or the reverse handshake. Never use
+                # the old blocks, including on the deferred callback.
+                if (
+                    registration_data.get("nack_for") != request_id
+                    or registration_data.get("remote_engine_id") != self.engine_id
+                    or request_id in self._inflight_pushes
+                    or request_id in self._sending_transfers
+                ):
+                    return
+                local_block_ids = None
+            elif local_block_ids is None:
                 return
             self._inflight_pushes[request_id] = registration_data["decode_engine_id"]
         try:
@@ -528,7 +615,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
     def _start_push_kv(
         self,
         request_id: str,
-        local_block_ids: BlockIds,
+        local_block_ids: BlockIds | None,
         registration_data: dict[str, Any],
     ) -> None:
         """Start push-based KV transfer from P worker to D node.
@@ -539,7 +626,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         the handshake resolves -- so the writer thread never blocks on the
         network (mirrors `_send_registration_to_p`).
         """
-        if not local_block_ids:
+        if local_block_ids is not None and not local_block_ids:
             logger.warning("No local blocks to push for request %s", request_id)
             return
 
@@ -563,7 +650,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             def _on_handshake(
                 f: Future[tuple[dict[tuple[int, int], str], float]],
                 rid: str = request_id,
-                blocks: BlockIds = local_block_ids,
+                blocks: BlockIds | None = local_block_ids,
                 rd: dict[str, Any] = registration_data,
             ) -> None:
                 if (e := f.exception()) is not None:
@@ -580,6 +667,22 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         # Keep the engine alive while it is actively receiving pushes, mirroring
         # how pull-mode transfers touch _engine_last_active in start_load_kv.
         self._engine_last_active[decode_engine_id] = time.perf_counter()
+
+        if local_block_ids is None:
+            # Same destinations as a WRITE, including replicated D ranks.
+            msg = _EXPIRED_PUSH + msgspec.msgpack.encode(
+                (
+                    decode_request_id,
+                    decode_engine_id,
+                    request_id,
+                    self.engine_id,
+                    registration_data["transfer_id"],
+                )
+            )
+            for rank in set().union(*self.source_ranks[decode_engine_id]):
+                agent = self._remote_agents[decode_engine_id][0, rank]
+                self.nixl_wrapper.send_notif(agent, notif_msg=msg)
+            return
 
         logical_local = self._as_grouped_block_ids(local_block_ids)
         logical_remote = self._as_grouped_block_ids(remote_block_ids)
@@ -786,6 +889,31 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             except queue.Empty:
                 break
 
+            if notif.startswith(_EXPIRED_PUSH):
+                try:
+                    rid, target, source_id, peer, tid = msgspec.msgpack.decode(
+                        notif[len(_EXPIRED_PUSH) :],
+                        type=tuple[str, str, str, str, str],
+                    )
+                except msgspec.DecodeError:
+                    continue
+                recv = self._recving_metadata.get(rid)
+                # One NACK cannot fence another sender's WRITE. Leave any
+                # ambiguous case to the existing timeout/quarantine path.
+                if (
+                    target == self.engine_id
+                    and recv is not None
+                    and recv.remote is not None
+                    and recv.remote.engine_id == peer
+                    and recv.remote.request_id == source_id
+                    and self._recv_transfer_ids.get(rid) == tid
+                    and self._push_senders.get(peer) == {0: 1}
+                    and not self.consumer_notification_counts_by_req.get(rid)
+                    and rid not in self._recving_transfers
+                ):
+                    self._recv_failures.add(rid)
+                continue
+
             if notif.startswith(KV_CHECKSUM_NOTIF_PREFIX):
                 try:
                     req_id, _tp_size, checksums = msgspec.msgpack.decode(
@@ -832,6 +960,8 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         self._push_writer_wake.set()
 
         results = super().get_transfer_results()
+        for rid in results.finished_recving:
+            self._recv_transfer_ids.pop(rid, None)
         done_sending = results.finished_sending
 
         # ``_pop_done_transfers`` mutates ``_sending_transfers``; the

@@ -121,6 +121,13 @@ def handshake(worker, caches, original, logger):
         strides = tuple(v * size for v in t.stride()[1:])
         storage = t.untyped_storage()
         end = t.data_ptr() - storage.data_ptr() + (t.shape[0] - 1) * pitch + length
+        if os.getenv("DS1214_KV_COMPACT") == "1":
+            # TP1 BLHNC: 3 x 32 + 64 history and index states, or four SWA pages.
+            if mode != "fp4" or pitch != 67584 or split != 1:
+                raise ValueError(f"KV21 compact {name}: {mode=} {pitch=} {split=}")
+            if name.endswith(".indexer.k_cache"):
+                if length != {32: 4352, 64: 8448}[spec.num_states]:
+                    raise ValueError(f"KV21 compact {name}: bad index page {length}")
         if (
             shape != (1, spec.num_states // split, width // size)
             or width % size

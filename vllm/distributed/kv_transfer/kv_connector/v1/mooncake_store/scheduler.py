@@ -39,6 +39,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
+from vllm.v1.token_buffer import TokenBuffer, token_slice
 
 logger = init_logger(__name__)
 
@@ -390,7 +391,7 @@ class MooncakeStoreScheduler:
                 allocated_block_ids=unfolded_block_ids,
                 num_saved_tokens=0,
                 token_ids=(
-                    prefill_tokens[:num_tokens_to_compute]
+                    TokenBuffer(token_slice(prefill_tokens, 0, num_tokens_to_compute))
                     if self.enable_kv_events
                     else None
                 ),

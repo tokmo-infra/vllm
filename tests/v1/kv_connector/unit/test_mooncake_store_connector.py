@@ -1044,6 +1044,42 @@ def test_lookup_client_refreshes_changed_or_expired_query(monkeypatch, change):
         client.close()
 
 
+@pytest.mark.parametrize("change", ["hash", "tokens", "discard"])
+def test_late_demand_preserves_tail_until_admission_or_change(monkeypatch, change):
+    client, sock = _make_lookup_client({"lookup_timeout_s": 15.0})
+    clock = [0.0]
+    monkeypatch.setattr(worker.time, "monotonic", lambda: clock[0])
+    gate = threading.Event()
+    hit = MooncakeLookupResult(20, (TailKeyBoundary(group_id=0, num_tokens=24),))
+    hashes = [b"h0", b"h1", b"h2"]
+
+    miss = MooncakeLookupResult(0)
+    sock.recv.side_effect = [protocol.encode_lookup_response(r) for r in (hit, miss)]
+    client.executor.submit(gate.wait, 5)
+    try:
+        assert client.lookup("req", 48, hashes, non_block=True) is None
+        gate.set()
+        _wait_completed(client._lookups["req"])
+        # Both the initial poll and a retry after failed allocation miss the TTL.
+        for now in (3.0, 6.0):
+            clock[0] = now
+            assert client.lookup("req", 48, hashes, non_block=True) == hit
+        assert sock.send_multipart.call_count == 1
+
+        if change == "discard":
+            client.discard("req")
+        elif change == "hash":
+            hashes[-1] = b"other"
+        num_tokens = 49 if change == "tokens" else 48
+        client.lookup("req", num_tokens, hashes, non_block=True)
+        _wait_completed(client._lookups["req"])
+        assert client.lookup("req", num_tokens, hashes, non_block=True) == miss
+        assert sock.send_multipart.call_count == 2
+    finally:
+        gate.set()
+        client.close()
+
+
 @pytest.mark.parametrize("prefetched", [False, True])
 def test_pending_lookup_is_not_restarted_by_ttl(monkeypatch, prefetched):
     """A lookup still queued past the TTL is kept, not resubmitted behind

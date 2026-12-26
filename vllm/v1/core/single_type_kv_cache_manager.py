@@ -343,8 +343,12 @@ class SingleTypeKVCacheManager(ABC):
             # `sum(reservations) <= pool` <=> `sum(peak_real_held) <= pool`.
             # Drift between the two would re-introduce the deadlock from
             # issue #39734 or, worse, mid-prefill OOM.
+            # The cap counts live blocks. The table includes leading nulls,
+            # so express the cap in the same coordinates before subtracting it.
+            skipped = self.get_num_skipped_tokens(total_computed_tokens)
             num_required_blocks = min(
-                num_required_blocks, self.max_admission_blocks_per_request
+                num_required_blocks,
+                skipped // self.block_size + self.max_admission_blocks_per_request,
             )
         num_req_blocks = len(self.req_to_blocks.get(request_id, ()))
         num_unbacked_blocks = self._num_unbacked_leading_blocks(num_tokens_main_model)
@@ -531,13 +535,18 @@ class SingleTypeKVCacheManager(ABC):
             cow_blocks.append(cow_block)
 
         req_blocks = self.req_to_blocks[request_id]
-        # The nulls are new block-table entries the worker must append too.
-        null_blocks = [self._null_block] * max(
-            self._num_unbacked_leading_blocks(num_tokens_main_model) - len(req_blocks),
-            0,
-        )
-        req_blocks.extend(null_blocks)
         num_required_blocks = cdiv(num_tokens, self.block_size)
+        num_nulls = self._num_unbacked_leading_blocks(num_tokens_main_model) - len(
+            req_blocks
+        )
+        # Most decode steps fit the current table. A partial hit may still
+        # have replaced the tail above; the worker needs that update.
+        if num_nulls <= 0 and num_required_blocks <= len(req_blocks):
+            return cow_blocks
+
+        # The nulls are new block-table entries the worker must append too.
+        null_blocks = [self._null_block] * max(num_nulls, 0)
+        req_blocks.extend(null_blocks)
         num_new_blocks = num_required_blocks - len(req_blocks)
         if num_new_blocks <= 0:
             return null_blocks + cow_blocks

@@ -79,6 +79,7 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
         # D-side: registration data to pass to D workers via metadata on
         # the next ``build_connector_meta`` call.
         self._push_pending_registrations: dict[ReqId, dict[str, Any]] = {}
+        self._local_prefix_hits: set[ReqId] = set()
 
         # D-side: track the wall-clock deadline for each registered request
         # to detect "registered but never fulfilled" failures (e.g. the P
@@ -137,8 +138,11 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
 
         actual = self._get_remote_prefill_token_count(request)
         count = actual - num_computed_tokens
+        self._local_prefix_hits.discard(request.request_id)
         if count > 0:
             return count, True
+        if actual > 0:
+            self._local_prefix_hits.add(request.request_id)
         return 0, False
 
     def update_state_after_alloc(
@@ -173,9 +177,27 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
         if not params.get("do_remote_prefill"):
             return
 
+        full_hit = request.request_id in self._local_prefix_hits
+        self._local_prefix_hits.discard(request.request_id)
         if num_external_tokens <= 0:
-            # Nothing to receive: full prefix-cache hit on D, no
-            # registration to stage.
+            # A zero allocation alone does not prove a hit (e.g. rescheduling).
+            # Only after allocation commits can D relinquish P's send lease.
+            if full_hit and num_external_tokens == 0:
+                params["do_remote_prefill"] = False
+                self._stop_heartbeat(request.request_id)
+                remote_id = params.get("remote_request_id")
+                if isinstance(remote_id, str) and remote_id:
+                    # No request_id: older producers drop this advisory packet
+                    # instead of interpreting it as a WRITE registration.
+                    self._push_pending_registrations[request.request_id] = {
+                        "release_only": remote_id,
+                        "transfer_id": params["transfer_id"],
+                        "remote_engine_id": params["remote_engine_id"],
+                        "remote_host": params["remote_host"],
+                        "remote_port": params["remote_port"],
+                        "remote_tp_size": params["tp_size"],
+                        "remote_pp_size": params.get("pp_size", 1),
+                    }
             return
 
         # First-pass D path: stash registration data the worker will
@@ -242,6 +264,7 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
 
         is_p_node = bool(params.get("do_remote_decode"))
 
+        self._local_prefix_hits.discard(request.request_id)
         self._stop_heartbeat(request.request_id)
         # Drop any pending registration deadline; the request either
         # completed or was cancelled.
@@ -334,11 +357,9 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
         meta = super().build_connector_meta(scheduler_output)
         assert isinstance(meta, NixlConnectorMetadata)
 
-        # Watchdog: any D-side registration whose deadline has passed without
-        # a corresponding push completion is treated as failed and cleaned up.
-        # The corresponding request is already tracked via _reqs_need_recv;
-        # the engine layer will eventually time it out via the lease, but we
-        # at least drop the stale registration so we don't keep retrying.
+        # The P lease cannot certify that a remote WRITE has stopped.
+        # Report timeouts on this step; the scheduler resolves completion
+        # races and ends the request without declaring its blocks reusable.
         now = time.perf_counter()
         # Deadlines are inserted in non-decreasing order (monotonic clock +
         # constant timeout, armed once per request), and dict insertion order
@@ -349,6 +370,8 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             if deadline > now:
                 break
             expired.append(rid)
+        if expired:
+            scheduler_output.timed_out_kv_loads += tuple(expired)
         for rid in expired:
             self._push_registration_deadlines.pop(rid, None)
             # Avoid resending a registration that already timed out.

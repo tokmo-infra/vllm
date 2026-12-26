@@ -58,6 +58,7 @@ from vllm.utils.hashing import get_hash_fn_by_name
 from vllm.utils.network_utils import make_zmq_socket
 from vllm.utils.system_utils import decorate_logs, set_process_title
 from vllm.utils.watch_dog import get_watch_dog, start_watch_dog
+from vllm.v1 import prefill_watch
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 from vllm.v1.core import kv_cache_utils
 from vllm.v1.core.kv_cache_planning import (
@@ -127,6 +128,7 @@ from vllm.v1.structured_output import StructuredOutputManager
 from vllm.version import __version__ as VLLM_VERSION
 
 logger = init_logger(__name__)
+_FLOW_AUDIT = prefill_watch.ENABLED
 
 
 HANDSHAKE_TIMEOUT_MINS = 5
@@ -713,15 +715,24 @@ class EngineCore:
         # or finished and not yet removed from the batch.
         if not self.scheduler.has_requests():
             return {}, False
+        flow_start = time.monotonic() if _FLOW_AUDIT else 0.0
+        if _FLOW_AUDIT:
+            prefill_watch.phase("schedule")
         scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
         if scheduler_output.total_num_scheduled_tokens > 0:
             self.num_executed_steps += 1
+        flow_scheduled = time.monotonic() if _FLOW_AUDIT else 0.0
+        if _FLOW_AUDIT:
+            prefill_watch.scheduled(scheduler_output)
         future = self.model_executor.execute_model(scheduler_output, non_block=True)
         grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
         with self.log_error_detail(scheduler_output):
             model_output = self._wait_for_output(future)
             if model_output is None:
                 model_output = self.model_executor.sample_tokens(grammar_output)
+        flow_output = time.monotonic() if _FLOW_AUDIT else 0.0
+        if _FLOW_AUDIT:
+            prefill_watch.phase("update")
         iteration_details = self._untimed_iteration_details(scheduler_output)
 
         # Before processing the model output, process any aborts that happened
@@ -730,6 +741,22 @@ class EngineCore:
         engine_core_outputs = self.scheduler.update_from_output(
             scheduler_output, model_output
         )
+        if _FLOW_AUDIT:
+            end = time.monotonic()
+            if end - flow_start >= 0.5 or (
+                not scheduler_output.total_num_scheduled_tokens
+                and end - flow_start >= 0.1
+            ):
+                logger.warning(
+                    "P flow dp=%d start=%.6f tokens=%d schedule/execute+sample/update "
+                    "ms=%.1f/%.1f/%.1f",
+                    self.vllm_config.parallel_config.data_parallel_rank,
+                    flow_start,
+                    scheduler_output.total_num_scheduled_tokens,
+                    (flow_scheduled - flow_start) * 1000,
+                    (flow_output - flow_scheduled) * 1000,
+                    (end - flow_output) * 1000,
+                )
         self._attach_iteration_details(engine_core_outputs, iteration_details)
         self._attach_weight_version(engine_core_outputs)
 
@@ -2928,11 +2955,16 @@ class DPEngineCoreProc(EngineCoreProc):
     @fault_tolerant_wrapper
     def run_busy_loop(self):
         """Core busy loop of the EngineCore for data parallel case."""
-        # Loop until process is sent a SIGINT or SIGTERM
+        prefill_watch.start(self.dp_rank, logger)
         while self._handle_shutdown():
-            # 1) Poll the input queue until there is work to do.
             was_running = self.engines_running
+            if _FLOW_AUDIT and was_running:
+                prefill_watch.begin(self.current_wave, self.step_counter)
             self._process_input_queue()
+            if _FLOW_AUDIT:
+                if not was_running:
+                    prefill_watch.begin(self.current_wave, self.step_counter)
+                prefill_watch.phase("step")
             # Publish request counts before and after GPU step to ensure freshness.
             self._maybe_publish_request_counts()
 
@@ -2966,11 +2998,15 @@ class DPEngineCoreProc(EngineCoreProc):
             if not executed:
                 if not local_unfinished_reqs and not self.engines_running:
                     # All engines are idle.
+                    if _FLOW_AUDIT:
+                        prefill_watch.idle()
                     continue
 
                 # Execute a dummy pass when no ready requests ran, unless the
                 # engine is sleeping.
                 elif not self.model_executor.is_sleeping:
+                    if _FLOW_AUDIT:
+                        prefill_watch.phase("dummy")
                     self.execute_dummy_batch()
                     iteration_details = self._untimed_iteration_details(None)
                     if iteration_details is not None and not self.has_coordinator:
@@ -2980,9 +3016,13 @@ class DPEngineCoreProc(EngineCoreProc):
                         )
 
             # 3) All-reduce operation to determine global unfinished reqs.
+            if _FLOW_AUDIT:
+                prefill_watch.phase("global_sync")
             self.engines_running = self._has_global_unfinished_reqs(
                 local_unfinished_reqs
             )
+            if _FLOW_AUDIT:
+                prefill_watch.idle()
 
             if not self.engines_running:
                 if self.dp_rank == 0 or not self.has_coordinator:

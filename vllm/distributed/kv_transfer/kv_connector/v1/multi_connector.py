@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
+import os
+import time
 from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
@@ -31,6 +33,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
     PromMetricT,
 )
 from vllm.logger import init_logger
+from vllm.v1 import prefill_watch
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -50,6 +53,7 @@ if TYPE_CHECKING:
     from vllm.v1.request import Request
 
 logger = init_logger(__name__)
+_FLOW_AUDIT = prefill_watch.ENABLED
 
 _K = TypeVar("_K")
 
@@ -531,7 +535,18 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                         completed_loads.append(req_id)
 
         for i, c in enumerate(self._connectors):
+            poll_start = time.monotonic() if _FLOW_AUDIT else 0.0
             child_results = c.get_transfer_results(finished_req_ids)
+            if _FLOW_AUDIT:
+                elapsed = time.monotonic() - poll_start
+                if elapsed >= 0.1:
+                    logger.warning(
+                        "P poll pid=%d connector=%s start=%.6f ms=%.1f",
+                        os.getpid(),
+                        type(c).__name__,
+                        poll_start,
+                        elapsed * 1000,
+                    )
             results.kv_checksums.update(child_results.kv_checksums)
             if not self._range_load:
                 results.finished_recving.update(child_results.finished_recving)

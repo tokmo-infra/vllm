@@ -24,7 +24,7 @@ import logging
 import queue
 import threading
 import time
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from concurrent.futures import Future
 from typing import Any, Self
 from unittest.mock import MagicMock, patch
@@ -45,6 +45,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     PUSH_REG_NOTIF_PREFIX,
     NixlAgentMetadata,
     NixlConnectorMetadata,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_frames import (
+    Registrations,
+    frames,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_worker import (
     NixlPushConnectorWorker,
@@ -390,7 +394,7 @@ class TestPushScheduler:
         # Force the deadline into the past.
         sched._push_registration_deadlines[d_req.request_id] = time.perf_counter() - 1.0
 
-        scheduler_output = MagicMock()
+        scheduler_output = MagicMock(timed_out_kv_loads=())
         scheduler_output.scheduled_new_reqs = []
         scheduler_output.scheduled_cached_reqs = MagicMock(
             req_ids=[], resumed_req_ids=set()
@@ -405,6 +409,7 @@ class TestPushScheduler:
         assert d_req.request_id not in sched._push_registration_deadlines
         assert d_req.request_id not in sched._push_pending_registrations
         assert d_req.request_id not in meta.push_registrations
+        assert scheduler_output.timed_out_kv_loads == (d_req.request_id,)
 
 
 # ----------------------------------------------------------------- #
@@ -436,6 +441,11 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w._push_kv_checksums = {}
         w._received_kv_checksums = {}
         w._pending_d_registrations = {}
+        w._expired_pushes = OrderedDict()
+        w._poll_expired_until = 0.0
+        w._recv_transfer_ids = {}
+        w._registrations = Registrations()
+        w._progress_during_prefill = False
         w._reg_send_inbox = queue.Queue()
         w._finished_blocks_inbox = queue.Queue()
         w._pending_completion_notifs = queue.Queue()
@@ -450,6 +460,7 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w._pending_recv_notifs = {}
         w._failed_recv_reqs = queue.Queue()
         w._recv_failures = set()
+        w._report_invalid_block_ids = False
         w._recving_transfers = defaultdict(list)
         w._is_hma_required = False
         w.remote_group_ids = {}
@@ -626,6 +637,21 @@ class TestPushWriterRegSend:
 
 
 class TestPushWriterMatching:
+    def test_large_registration_needs_all_fragments(self):
+        w = _StubWriterWorker.fresh()
+        reg = _registration_data("req-large")
+        reg["local_block_ids"] = [list(range(90000, 92500))]
+        parts = frames(msgspec.msgpack.encode(reg))
+        assert len(parts) > 1
+        assert all(len(PUSH_REG_NOTIF_PREFIX + part) < 4096 for part in parts)
+        for part in [parts[-1], *reversed(parts[1:])]:
+            w._handle_push_reg_notif(PUSH_REG_NOTIF_PREFIX + part)
+            assert not w._pending_d_registrations
+        w._handle_push_reg_notif(PUSH_REG_NOTIF_PREFIX + parts[0])
+        assert w._pending_d_registrations["xfer-0"] == msgspec.msgpack.decode(
+            msgspec.msgpack.encode(reg)
+        )
+
     def test_handle_push_reg_matches_existing_finished_blocks(self):
         """PUSH_REG arrives second (P finished first): match + fire."""
         w = _StubWriterWorker.fresh()
@@ -1185,6 +1211,38 @@ class TestPushWriterNotifs:
         assert results.kv_checksums == expected
         assert consumer._received_kv_checksums == {}
 
+    @pytest.mark.parametrize("case", ["matched", "stale", "multiple_senders"])
+    def test_expired_push_fails_only_matching_single_sender(self, monkeypatch, case):
+        consumer = self._pollable_worker()
+        producer, target = TestPushPrefixCaching._worker_driving_xfer(
+            monkeypatch, consumer.engine_id
+        )
+        producer.engine_id = "prefill-engine"
+        producer._remote_agents[target] = {(0, 0): "agent-d"}
+        meta = _recv_metadata(producer.engine_id)
+        meta.push_registrations["req"] = _registration_data(
+            "req", decode_engine_id=target
+        )
+        consumer.start_load_kv(meta)
+        consumer._push_senders[producer.engine_id] = {
+            0: 2 if case == "multiple_senders" else 1
+        }
+        _, registration = consumer._reg_send_inbox.get_nowait()
+        if case == "stale":
+            registration = dict(registration, transfer_id="previous")
+
+        # The reverse handshake completed after P had released its source blocks.
+        NixlPushConnectorWorker._do_start_push_kv(
+            producer, "p-req", ([10],), registration
+        )
+        producer.nixl_wrapper.make_prepped_xfer.assert_not_called()
+        packet = producer.nixl_wrapper.send_notif.call_args.kwargs["notif_msg"]
+        consumer._pending_completion_notifs.put(packet)
+        results = consumer.get_transfer_results()
+        expected = {"req"} if case == "matched" else set()
+        assert results.failed_recving == results.finished_recving == expected
+        assert ("req" in consumer._recving_metadata) == (case != "matched")
+
     def test_get_transfer_results_evicts_completed_state(self):
         """Transfer completion should enqueue evictions and wake the writer."""
         w = _StubWriterWorker.fresh()
@@ -1451,6 +1509,71 @@ class TestPushWriterNotifs:
 
 class TestPushSchedulerNegative:
     """Failure / no-op paths on the scheduler side."""
+
+    def test_bounded_replay_hit_releases_only_matching_idle_producer(self):
+        sched = make_nixl_push_scheduler()
+        sched._bounded_replay = True
+        w = TestPushWriterNotifs._pollable_worker()
+        req = _make_request(request_id="local", remote_engine_id=w.engine_id)
+        req.prompt_token_ids = list(range(65))
+        req.skip_reading_external_kv = False
+        sched.on_new_request(req)
+        assert sched.get_num_new_matched_tokens(req, 64) == (0, False)
+        assert not sched._push_pending_registrations
+        sched.update_state_after_alloc(req, _BlocksMock(([1],)), 0)
+        sched.request_finished(req, ())
+        assert not sched._reqs_need_recv and not sched._push_registration_deadlines
+        assert not sched._heartbeat_req_engine
+        data = sched._push_pending_registrations["local"]
+        assert "request_id" not in data
+        rid = data["release_only"]
+        assert rid == "prefill-local"
+        receiver = TestPushWriterNotifs._pollable_worker()
+        receiver._remote_agents[w.engine_id] = {(0, 0): "agent-p"}
+        receiver._do_send_reg_notif("local", data)
+        packet = receiver.nixl_wrapper.send_notif.call_args.kwargs["notif_msg"]
+        assert packet.startswith(PUSH_REG_NOTIF_PREFIX)
+        # Ahead of P's metadata or late after lease expiry: never park a
+        # release hint as an unmatched WRITE registration.
+        w._handle_push_reg_notif(packet)
+        assert not w._pending_d_registrations and not w._sending_transfers
+        w._reqs_to_process.add(rid)
+        w._reqs_to_send[rid] = time.perf_counter() + 120
+        w._handle_finished_blocks(rid, ([10],), "xfer-0")
+        for key in ("transfer_id", "remote_engine_id", "release_only"):
+            invalid = dict(data, **{key: "stale"})
+            w._handle_push_reg_notif(
+                PUSH_REG_NOTIF_PREFIX + msgspec.msgpack.encode(invalid)
+            )
+        w._inflight_pushes[rid] = "other"
+        w._handle_push_reg_notif(packet)
+        assert not w._sending_transfers and rid in w._push_finished_blocks
+        del w._inflight_pushes[rid]
+        w._handle_push_reg_notif(packet)
+        assert w.get_transfer_results().finished_sending == {rid}
+        w._handle_push_reg_notif(packet)
+        assert not w.get_transfer_results().finished_sending
+        assert not w._pending_d_registrations and not w.start_push_calls
+
+    def test_release_hint_loss_cannot_fail_a_local_decode(self):
+        w = TestPushWriterNotifs._pollable_worker()
+        data = {"release_only": "p-rid", "remote_engine_id": "peer", "transfer_id": "t"}
+        w._do_send_reg_notif("d-rid", data)
+        w.nixl_wrapper.send_notif.assert_not_called()
+        assert w._failed_recv_reqs.empty()
+        w.xfer_stats.record_failed_notification.assert_called_once()
+
+    def test_full_hit_rechecked_before_allocation(self):
+        sched = make_nixl_push_scheduler()
+        _stub_sw_clipping(sched)
+        req = _make_request(request_id="retry")
+        req.prompt_token_ids = list(range(64))
+        assert sched.get_num_new_matched_tokens(req, 64) == (0, False)
+        assert sched.get_num_new_matched_tokens(req, 32) == (32, True)
+        sched.update_state_after_alloc(req, _BlocksMock(([3, 4],)), 32)
+        reg = sched._push_pending_registrations["retry"]
+        assert "release_only" not in reg and reg["local_block_ids"] == ([3, 4],)
+        assert "retry" in sched._reqs_need_recv
 
     def test_update_state_after_alloc_no_kv_transfer_params_is_noop(self):
         """Requests without kv_transfer_params must not register anything."""

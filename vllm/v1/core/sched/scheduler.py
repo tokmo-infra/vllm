@@ -1212,6 +1212,9 @@ class Scheduler(SchedulerInterface):
             # Cleared once self.async_kv_waiting's head can't start a load.
             take_async_kv = True
             while True:
+                # After a blocked head, only drain an existing holder, then stop.
+                if stopped_on_kv and (self.running or not self.kv_holding_waiting):
+                    break
                 # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
                 # in `running` but still hold a model-runner request slot.
                 num_running = len(self.running) + self.num_waiting_for_streaming_input
@@ -1684,6 +1687,9 @@ class Scheduler(SchedulerInterface):
                     if request.has_encoder_inputs and not self.is_encoder_decoder:
                         self.encoder_cache_manager.free(request)
                     stopped_on_kv = True
+                    if not self.running and request_queue is self.kv_holding_waiting:
+                        skip_request(request_queue)
+                        continue
                     break
 
                 # KVTransfer: the connector uses this info to determine
@@ -3004,6 +3010,10 @@ class Scheduler(SchedulerInterface):
 
         request_errors = self.grammar_compile_error_reqs
         self.grammar_compile_error_reqs = {}
+        if scheduler_output.timed_out_kv_loads:
+            self._resolve_kv_timeouts(
+                scheduler_output.timed_out_kv_loads, kv_connector_output, request_errors
+            )
         error_req_ids = set(request_errors)
         error_req_ids.update(self.encoder_cache_mismatch_reqs)
         self.encoder_cache_mismatch_reqs.clear()
@@ -3973,15 +3983,16 @@ class Scheduler(SchedulerInterface):
                 self.kv_cache_manager.finalize_partial_tail_offloads(request)
             )
 
-        # Free any out-of-window prefix blocks before we hand the block table to
-        # the connector, on the processed-token basis (see `allocate_slots`).
-        self.kv_cache_manager.remove_skipped_blocks(
-            request_id=request.request_id,
-            processed_computed_tokens=max(
-                0, request.num_computed_tokens - request.num_in_flight_tokens
-            ),
-            num_prompt_tokens=request.num_prompt_tokens,
-        )
+        # The async receive frontier is provisional. Even sliding-window
+        # blocks may still be WRITE targets when a load times out or aborts.
+        if request.request_id not in self._kv_transfer_req_ids:
+            self.kv_cache_manager.remove_skipped_blocks(
+                request_id=request.request_id,
+                processed_computed_tokens=max(
+                    0, request.num_computed_tokens - request.num_in_flight_tokens
+                ),
+                num_prompt_tokens=request.num_prompt_tokens,
+            )
 
         block_ids = self.kv_cache_manager.get_block_ids_for_computed_tokens(
             request_id=request.request_id,
@@ -4287,6 +4298,46 @@ class Scheduler(SchedulerInterface):
                 break
 
         return affected_req_ids, total_affected_tokens, blocks_to_evict
+
+    def _resolve_kv_timeouts(
+        self,
+        expired: tuple[str, ...],
+        output: KVConnectorOutput | None,
+        errors: dict[str, RequestError],
+    ) -> None:
+        # A previous async step or the current poll can win the race. Let
+        # normal completion/failure handling decide in either case.
+        done = output.finished_recving if output is not None else None
+        for rid in expired:
+            req = self.requests.get(rid)
+            if (
+                req is None
+                or req.status != RequestStatus.WAITING_FOR_REMOTE_KVS
+                or rid in self.finished_recving_kv_req_ids
+                or (done and rid in done)
+            ):
+                continue
+            # Never recompute into, or synthesize finished_recving for,
+            # memory that may still be the target of a remote WRITE.
+            # finish_requests retains the blocks until a real completion.
+            errors[rid] = RequestError(
+                code="kv_load_timeout",
+                message="Timed out waiting for remote KV transfer",
+                retryable=True,
+            )
+            params = req.kv_transfer_params or {}
+            logger.error(
+                "KV timeout: failing %s; holding blocks for late WRITE; "
+                "transfer_id=%s peer=%s P_request=%s",
+                rid,
+                params.get("transfer_id"),
+                params.get("remote_engine_id"),
+                params.get("remote_request_id"),
+            )
+        if self.aux_output_connector is not None:
+            timed_out = set(expired).intersection(errors)
+            if timed_out:
+                self.aux_output_connector.loads_failed(timed_out)
 
     def _handle_failed_recving(self, failed_req_ids: set[str]) -> set[str]:
         """Fail closed for layouts whose block IDs are not globally unique."""

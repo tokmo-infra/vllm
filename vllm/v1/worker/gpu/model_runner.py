@@ -92,6 +92,7 @@ from vllm.utils.torch_utils import (
     async_tensor_h2d,
     current_stream,
 )
+from vllm.v1 import prefill_watch
 from vllm.v1.conf_compute_utils import install as install_conf_compute_copy_patches
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
@@ -216,6 +217,7 @@ from vllm.v1.worker.utils import (
 from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
 
 logger = init_logger(__name__)
+_FLOW_AUDIT = prefill_watch.ENABLED
 
 
 class GPUModelRunner(LoRAModelRunnerMixin):
@@ -1950,6 +1952,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | IntermediateTensors | None:
+        flow_start = time.monotonic() if _FLOW_AUDIT else 0.0
+        if _FLOW_AUDIT:
+            prefill_watch.phase("dummy_state" if dummy_run else "state")
         # Drain transfers that still read pages this step may reuse.
         self.kv_connector.handle_preemptions(scheduler_output)
         if not dummy_run:
@@ -1973,6 +1978,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 )
             if scheduler_output.total_num_scheduled_tokens == 0:
                 # No need to run the model.
+                if _FLOW_AUDIT:
+                    prefill_watch.phase("no_forward")
                 empty_output = self.kv_connector.no_forward(scheduler_output)
                 output = self._merge_ec_connector_no_forward(
                     scheduler_output, empty_output
@@ -2011,6 +2018,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # cross-attention cache with dynamic encoder outputs.
             skip_compiled = True
 
+        flow_dispatch = time.monotonic() if _FLOW_AUDIT else 0.0
+        if _FLOW_AUDIT:
+            prefill_watch.phase("dispatch_dummy" if dummy_run else "dispatch")
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
             num_reqs,
@@ -2029,6 +2039,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             allow_skip_drafts=scheduler_output.skip_drafts,
         )
 
+        flow_synced = time.monotonic() if _FLOW_AUDIT else 0.0
+        if _FLOW_AUDIT:
+            prefill_watch.phase("prepare_dummy" if dummy_run else "prepare")
         if batch_desc.num_tokens == 0:
             # All DP ranks have zero tokens to run.
             empty_output = self.kv_connector.no_forward(scheduler_output)
@@ -2271,6 +2284,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.step_timing.record_batch(
             input_batch, batch_desc.cg_mode == CUDAGraphMode.FULL
         )
+        flow_launch = time.monotonic() if _FLOW_AUDIT else 0.0
+        if _FLOW_AUDIT:
+            prefill_watch.phase("submit_dummy" if dummy_run else "submit")
         self.step_timing.forward_start()
 
         # Run model.
@@ -2324,6 +2340,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     model_output = self.model(**model_inputs)
 
         self.kv_connector.finish_forward()
+        if _FLOW_AUDIT:
+            prefill_watch.phase("dummy_tail" if dummy_run else "output")
+            end = time.monotonic()
+            if end - flow_start >= 0.25:
+                logger.warning(
+                    "P launch dp=%d start=%.6f dummy=%s tokens=%d "
+                    "state/dispatch+sync/prepare/submit ms=%.1f/%.1f/%.1f/%.1f",
+                    self.dp_rank,
+                    flow_start,
+                    dummy_run,
+                    num_toks,
+                    (flow_dispatch - flow_start) * 1000,
+                    (flow_synced - flow_dispatch) * 1000,
+                    (flow_launch - flow_synced) * 1000,
+                    (end - flow_launch) * 1000,
+                )
 
         if self.is_last_pp_rank:
             if self.use_aux_hidden_state_outputs:

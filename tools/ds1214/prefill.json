@@ -35,7 +35,7 @@
   "--enable-ep-weight-filter",
   "--disable-eplb",
   "--gpu-memory-utilization",
-  "0.985",
+  "0.977",
   "--max-num-seqs",
   "24",
   "--max-num-batched-tokens",

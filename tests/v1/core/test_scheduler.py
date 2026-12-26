@@ -7560,6 +7560,51 @@ def test_fcfs_mixed_blocked_types_remote_load_drains_first():
     scheduler._update_waiting_for_remote_kv.assert_called_once_with(req_remote)
 
 
+@pytest.mark.parametrize("race", ["late", "same_step", "aborted"])
+def test_remote_kv_timeout_never_implies_write_completion(race):
+    scheduler = create_scheduler(
+        use_kv_connector=mock_kv(matched_tokens=32, is_async=True),
+        block_size=16,
+    )
+    scheduler.recompute_kv_load_failures = False
+    req = create_requests(num_requests=1, num_tokens=48, block_size=16)[0]
+    rid = req.request_id
+    scheduler.add_request(req)
+    step = scheduler.schedule()
+    assert req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    step.timed_out_kv_loads = (rid,)
+    if race == "aborted":
+        scheduler.finish_requests([rid], RequestStatus.FINISHED_ABORTED)
+    runner = ModelRunnerOutput(req_ids=[])
+    if race == "same_step":
+        runner = _runner_output([], {rid})
+    results = scheduler.update_from_output(step, runner)
+    outputs = [o for batch in results.values() for o in batch.outputs]
+    if race == "same_step":
+        assert not outputs
+        assert rid in scheduler.finished_recving_kv_req_ids
+        assert rid not in scheduler._aborted_kv_loads
+        return
+    if race == "late":
+        assert len(outputs) == 1
+        assert outputs[0].finish_reason == FinishReason.ERROR
+        assert outputs[0].error.code == "kv_load_timeout"
+        assert outputs[0].error.retryable
+    else:
+        assert not outputs
+        assert req.status == RequestStatus.FINISHED_ABORTED
+    assert scheduler.get_request_counts() == (0, 0)
+    assert rid in scheduler.requests and rid in scheduler._aborted_kv_loads
+    assert rid in scheduler._kv_transfer_req_ids
+    assert not any(scheduler._kv_fetch_counts.values())
+    assert scheduler.has_requests()
+    late = scheduler.update_from_output(scheduler.schedule(), _runner_output([], {rid}))
+    assert not any(batch.outputs for batch in late.values())
+    assert rid not in scheduler.requests
+    assert rid not in scheduler._aborted_kv_loads
+    assert rid not in scheduler._kv_transfer_req_ids
+
+
 def test_abort_request_waiting_for_remote_kvs():
     scheduler = create_scheduler(use_kv_connector=True)
 
@@ -9407,6 +9452,57 @@ def test_ec_connector_pending_prefetch_only_checks_future_mm_features():
         f"Expected only {HASH_FUTURE!r} from future mm feature filtering, "
         f"got {future_hashes!r}. Past/boundary features must be filtered out."
     )
+
+
+def test_async_swa_long_hit_reserves_live_tail():
+    """One window block plus two tail blocks exhaust the three usable blocks."""
+    from tests.v1.kv_connector.unit.utils import create_model_runner_output
+
+    scheduler = create_scheduler(
+        num_blocks=4,
+        max_num_batched_tokens=64,
+        kv_cache_layer_config=new_sliding_window_layer(sliding_window=16),
+        use_kv_connector=mock_kv(matched_tokens=256, is_async=True),
+    )
+    a, b = create_requests(2, num_tokens=288)
+    scheduler.add_request(a)
+    scheduler.add_request(b)
+    output = scheduler.schedule()
+    assert a.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert b.status == RequestStatus.WAITING
+    assert scheduler.kv_cache_manager.get_request_remaining_blocks(a) == 2
+    scheduler.update_from_output(
+        output, create_model_runner_output([], finished_recving={a.request_id})
+    )
+    assert scheduler.schedule().num_scheduled_tokens == {a.request_id: 32}
+
+
+def test_idle_scheduler_drains_smaller_completed_load():
+    """A needs two blocks, B needs one. Only one remains after both loads."""
+    from tests.v1.kv_connector.unit.utils import create_model_runner_output
+
+    scheduler = create_scheduler(
+        num_blocks=8, use_kv_connector=mock_kv(matched_tokens=32, is_async=True)
+    )
+    (a,) = create_requests(1, num_tokens=64, req_ids=["a"])
+    (b,) = create_requests(1, num_tokens=48, req_ids=["b"], max_tokens=1)
+    scheduler.add_request(a)
+    scheduler.add_request(b)
+    output = scheduler.schedule()
+    assert a.status == b.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    pool = scheduler.kv_cache_manager.block_pool
+    # Other KV users consume two blocks before the receives complete.
+    held = pool.get_new_blocks(2)
+    assert pool.get_num_free_blocks() == 1
+    scheduler.update_from_output(
+        output, create_model_runner_output([], finished_recving={"a", "b"})
+    )
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {"b": 16}
+    assert list(scheduler.kv_holding_waiting) == [a]
+    scheduler.update_from_output(output, create_model_runner_output([b]))
+    assert scheduler.schedule().num_scheduled_tokens == {"a": 32}
+    pool.free_blocks(held)
 
 
 def test_async_load_reservation_prevents_wedge_e2e():

@@ -371,6 +371,10 @@ class SchedulerOutput:
     encoder_cache_events: "list[ECCacheEvent] | None" = None
     encoder_cache_epoch: int = 0
 
+    # A connector deadline is a request failure, not a DMA completion.
+    # Resolve against this step's actual completions in update_from_output.
+    timed_out_kv_loads: tuple[str, ...] = ()
+
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":
         return cls(

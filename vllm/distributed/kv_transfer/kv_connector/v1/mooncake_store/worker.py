@@ -3288,6 +3288,7 @@ class LookupState:
     )
     # Repeated reads of a cached outcome must not update the breaker again.
     result: MooncakeLookupResult | None = None
+    demand_consumed_late: bool = False
 
     def __post_init__(self) -> None:
         self.future.add_done_callback(self._completion)
@@ -3425,15 +3426,21 @@ class LookupKeyClient:
         now = time.monotonic()
         signature = _lookup_signature(num_tokens, block_hashes)
         state = self._lookups.get(req_id)
-        if state is not None and (
-            state.signature != signature
-            or (
-                state.completed_at is not None
-                and now - state.completed_at > self._lookup_ttl_s
-            )
-        ):
-            self.discard(req_id)
-            state = None
+        if state is not None:
+            completed = state.completed_at
+            expired = completed is not None and now - completed > self._lookup_ttl_s
+            if state.signature != signature:
+                self.discard(req_id)
+                state = None
+            elif expired:
+                if non_block and state.payload is not None and state.result is None:
+                    # Demand lookup is already tied to this exact content hash.
+                    # It carries only length / hash boundaries, never addresses.
+                    # Re-read by key in the worker, handling eviction as usual.
+                    state.demand_consumed_late = True
+                elif not (non_block and state.demand_consumed_late):
+                    self.discard(req_id)
+                    state = None
         if state is None:
             # Only new lookups are gated; pending ones are bounded by deadline.
             if not self.circuit_breaker.allow():
@@ -3468,6 +3475,10 @@ class LookupKeyClient:
                 # exception. A cached miss must not retain the current hashes.
                 e.__traceback__ = e.__context__ = e.__cause__ = None
                 state.result = MooncakeLookupResult(0)
+            if state.demand_consumed_late and state.result.hit_length:
+                logger.info_once(
+                    "Mooncake delayed demand retained for verified load"
+                )
         result = state.result
         if not non_block:
             self.discard(req_id)
