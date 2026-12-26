@@ -1,0 +1,116 @@
+--- a/vllm/third_party/deep_gemm/include/deep_gemm/impls/sm120_fp8_paged_mqa_logits.cuh
++++ b/vllm/third_party/deep_gemm/include/deep_gemm/impls/sm120_fp8_paged_mqa_logits.cuh
+@@ -21,6 +21,38 @@
+ #include <deep_gemm/scheduler/sm120_paged_mqa_logits.cuh>
+
+ namespace deep_gemm {
++
++// Flat single-token decode only. Global split s belongs to CTA (s / Chunk) % grid.
++// Each warp carries its own cursor; no inter-CTA state or extra launch.
++template <uint32_t Block, uint32_t Groups, uint32_t Chunk>
++struct SM120MQAStripes {
++    const uint32_t* lens;
++    uint32_t rows, ctas, row, offset, remaining, tiles, splits;
++
++    CUTLASS_DEVICE SM120MQAStripes(const uint32_t* ptr, uint32_t n, uint32_t id, uint32_t grid)
++        : lens(ptr), rows(n), ctas(grid), row(0), offset(id * Chunk), remaining(Chunk),
++          tiles(0), splits(0) {}
++
++    CUTLASS_DEVICE bool fetch(uint32_t& q, uint32_t& kv, uint32_t& count) {
++        // A skip can cross several rows, including empty rows. Work in whole
++        // splits, not tiles: even a partial final split consumes one slot.
++        while (offset >= splits) {
++            offset -= splits;
++            if (row == rows) return false;
++            tiles = math::ceil_div(lens[row++], Block);
++            splits = math::ceil_div(tiles, Groups);
++        }
++        q = row - 1;
++        kv = offset * Groups;
++        count = tiles;
++        ++offset;
++        if (--remaining == 0) {
++            remaining = Chunk;
++            offset += (ctas - 1) * Chunk;
++        }
++        return true;
++    }
++};
+
+ template <uint32_t kNextN, uint32_t kNumHeads,
+           uint32_t kHeadDim, uint32_t PAGE_KV,
+@@ -159,6 +191,37 @@
+         blockIdx.x, batch_size, context_lens, schedule_meta, indices);
+     DG_STATIC_ASSERT(SPLIT_KV % BLOCK_KV == 0, "Unaligned SPLIT_KV");
+
++    static constexpr bool kStripeShape = kNextN == 1 and kIsContextLens2D and not kIsVarlen and
++        kNumHeads == 32 and kHeadDim == 128 and (PAGE_KV == 32 or PAGE_KV == 64) and
++        SPLIT_KV == 128 and sizeof(logits_dtype_t) == 4;
++    bool striped = false;
++    if constexpr (kStripeShape) {
++        if (batch_size >= 96 and batch_size <= 400 and gridDim.x == 156) {
++            // Graph width is padded. Use actual work, identically in every warp.
++            uint32_t local = 0;
++            #pragma unroll
++            for (uint32_t i = 0; i < 160; i += 32) {
++                const uint32_t r = i + lane_idx;
++                if (r < batch_size) local += math::ceil_div(context_lens[r], SPLIT_KV);
++            }
++            // Keep the five unrolled loads for small graphs. Scan the tail
++            // in warp-uniform rounds, including a possible partial last warp.
++            #pragma unroll 1
++            for (uint32_t i = 160; i < batch_size; i += 32) {
++                const uint32_t r = i + lane_idx;
++                if (r < batch_size) local += math::ceil_div(context_lens[r], SPLIT_KV);
++            }
++            striped = __reduce_add_sync(0xffffffffu, local) >= 256u * gridDim.x;
++        }
++    }
++    SM120MQAStripes<BLOCK_KV, kNumGroups, 16> stripes(context_lens, batch_size, blockIdx.x, gridDim.x);
++    const auto fetch_task = [&](uint32_t& q, uint32_t& kv, uint32_t& count) {
++        if constexpr (kStripeShape) {
++            if (striped) return stripes.fetch(q, kv, count);
++        }
++        return scheduler.fetch_next_task(q, kv, count);
++    };
++
+     const auto get_q_pipeline = [=](const uint32_t& q_iter_idx) -> cute::tuple<uint32_t, uint32_t> {
+         return {q_iter_idx % kNumQStages, (q_iter_idx / kNumQStages) & 1};
+     };
+@@ -191,14 +254,16 @@
+         uint32_t next_q_idx, next_kv_idx, next_num_kv;
+         bool fetched_next_task;
+
+-        if ((fetched_next_task = scheduler.fetch_next_task(next_q_idx, next_kv_idx, next_num_kv)))
++        if ((fetched_next_task = fetch_task(next_q_idx, next_kv_idx, next_num_kv)))
+             issue_tma_q(0, next_q_idx), q_iter_idx = 1;
+
+         int kv_block_idx_ptr = 32;
+         uint32_t kv_block_idx_storage;
+
+         while (fetched_next_task) {
+-            if (q_idx != next_q_idx)
++            // Even for the same Q, a stripe boundary invalidates the warp's
++            // contiguous lookahead. Short-circuit before reading the first kv_idx.
++            if (q_idx != next_q_idx or (striped and next_kv_idx != kv_idx + kNumGroups))
+                 kv_block_idx_ptr = 32;
+
+             q_idx = next_q_idx;
+@@ -229,7 +294,7 @@
+                 full_kv_barriers[kv_stage_idx]->arrive_and_expect_tx(SMEM_KV_SIZE_PER_STAGE + SMEM_KV_SCALE_SIZE_PER_STAGE);
+             }
+
+-            fetched_next_task = scheduler.fetch_next_task(next_q_idx, next_kv_idx, next_num_kv);
++            fetched_next_task = fetch_task(next_q_idx, next_kv_idx, next_num_kv);
+             // Use the scheduler's actual next task: zero-context atoms can be
+             // skipped, so q_idx + last_advance may point at the wrong Q tile.
+             if (fetched_next_task and q_idx != next_q_idx) {
+@@ -255,7 +320,7 @@
+         uint32_t q_stage_idx, q_phase;
+         bool is_paired_atom = false;
+
+-        while (scheduler.fetch_next_task(next_q_idx, next_kv_idx, next_num_kv)) {
++        while (fetch_task(next_q_idx, next_kv_idx, next_num_kv)) {
+             // Q changes
+             if (q_idx != next_q_idx) {
+                 if (q_iter_idx > 0) {

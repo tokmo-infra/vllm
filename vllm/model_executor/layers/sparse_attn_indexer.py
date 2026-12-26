@@ -396,6 +396,14 @@ def _upcast_logits_kernel(src_ptr, dst_ptr, row_ends_ptr, stride, BLOCK: tl.cons
 
 _DS1214_DECODE = os.getenv("DS1214_ROLE") == "decode"
 _DS1214_MASK: bool = False
+# Keep the 96..224 custom kernels intact on compact D workers.
+_KV21_ROWS = 224
+_KV21_SPLIT = (
+    _DS1214_DECODE
+    and os.getenv("DS1214_KV_COMPACT") == "1"
+    and os.getenv("DS1214_KV_LAYOUT") == "fp4"
+    and os.getenv("DS1214_KV_SPLIT_R1") == "1"
+)
 
 
 # Do not replace apply_candidate_mask globally: other callers can read the tail.
@@ -563,11 +571,9 @@ def _varlen_decode_rows(
     start: int,
     end: int,
 ) -> None:
-    """The varlen (SM100) decode logits, candidate selection and top-k of rows
-    `[start, end)`, with the slice's own DeepGEMM schedule."""
-    assert decode.indices is not None
+    """One slice of SM100 varlen or SM120 flattened single-token rows."""
     seq_lens = decode.seq_lens[start:end]
-    indices = decode.indices[start:end]
+    indices = decode.indices[start:end] if decode.indices is not None else None
     schedule = decode.schedule_metadata
     if end - start < decode.seq_lens.shape[0]:
         schedule = get_paged_mqa_logits_metadata(
@@ -777,7 +783,19 @@ def sparse_attn_indexer(
         and topk_tokens in (512, 1024, 2048)
     )
 
-    # assert isinstance(attn_metadata, dict)
+    # Only the uncompressed indexer exceeds 896 MiB at 400 rows.
+    split_r1 = (
+        _KV21_SPLIT
+        and max_model_len == 1048576
+        and current_platform.is_device_capability_family(120)
+        and not use_pcp
+        and not use_fp4_cache
+        and dcp_world_size == 1
+        and topk_tokens == 512
+        and topk_backend in ("auto", "persistent")
+        and logits_dtype == torch.float32
+        and head_dim == 128
+    )
     if not isinstance(attn_metadata, dict):
         # Reserve workspace for indexer during profiling run
         values_spec, scales_spec = _gather_workspace_shapes(
@@ -831,6 +849,17 @@ def sparse_attn_indexer(
                 decode_budget // (logits_dtype.itemsize * max_model_len),
             )
             decode_copy_bytes = 0
+        if split_r1:
+            if cfg is not None:
+                from vllm.logger import init_logger
+
+                if max_decode_tokens != 400 or cfg.num_speculative_tokens != 4:
+                    raise RuntimeError("KV21 split requires the seq80 K4 profile")
+                init_logger(__name__).info_once(
+                    "KV21 R1 split: rows=%d cap=%d width=%d",
+                    max_decode_tokens, _KV21_ROWS, max_model_len, scope="process",
+                )
+            max_decode_tokens = min(max_decode_tokens, _KV21_ROWS)
         decode_width = max_model_len
         if not use_pcp:
             # Decode rows score only this rank's KV shard, as below.
@@ -1266,43 +1295,6 @@ def sparse_attn_indexer(
             if use_fp4_cache
             else padded_q_quant_decode_tokens
         )
-        if chunk_decode:
-            assert decode_metadata.indices is not None
-            assert decode_metadata.global_seq_lens is None
-            assert not needs_padded_path
-            ranges = _decode_chunk_ranges(
-                num_padded_tokens,
-                max_model_len,
-                decode_budget,
-                logits_dtype.itemsize,
-            )
-            if ranges:
-                padded_q_scale, decode_weights = mqa_logits_mx_inputs(
-                    padded_q_quant_cast,
-                    padded_q_scale,
-                    weights[:num_padded_tokens],
-                    logits_dtype,
-                )
-                for start, end in ranges:
-                    _varlen_decode_rows(
-                        padded_q_quant_cast,
-                        padded_q_scale,
-                        decode_weights,
-                        kv_cache,
-                        decode_metadata,
-                        max_model_len,
-                        attn_metadata_narrowed.max_seq_len,
-                        topk_backend,
-                        topk_tokens,
-                        topk_indices_buffer,
-                        candidate_blocks,
-                        candidate_block_size,
-                        candidate_write,
-                        logits_dtype,
-                        start,
-                        end,
-                    )
-                return topk_indices_buffer
         # With localized (DCP) seq_lens a row scores only this rank's KV
         # shard: size its logits by that, not by the whole model length.
         decode_width = max_model_len
@@ -1326,6 +1318,87 @@ def sparse_attn_indexer(
             decode_width = dcp_decode_logits_width(
                 max_model_len, dcp_world_size, cp_kv_cache_interleave_size
             )
+        if chunk_decode or (split_r1 and num_padded_tokens > _KV21_ROWS):
+            if split_r1:
+                # Do not exceed the profiled bound on a metadata mismatch.
+                if (
+                    next_n != 1
+                    or needs_padded_path
+                    or decode_metadata.indices is not None
+                    or decode_metadata.global_seq_lens is not None
+                    or seq_lens.shape != (batch_size, 1)
+                    or decode_metadata.block_table.shape[0] < batch_size
+                    or kv_cache.shape[1:] != (64, 1, 132)
+                    or kv_cache.stride(0) != 67584
+                ):
+                    raise RuntimeError("KV21 split requires flat R1 PAGE64 decode")
+                decode_budget = _KV21_ROWS * max_model_len * logits_dtype.itemsize
+            else:
+                assert decode_metadata.indices is not None
+                assert decode_metadata.global_seq_lens is None
+                assert not needs_padded_path
+            ranges = _decode_chunk_ranges(
+                num_padded_tokens,
+                decode_width,
+                decode_budget,
+                logits_dtype.itemsize,
+            )
+            if ranges:
+                padded_q_scale, decode_weights = mqa_logits_mx_inputs(
+                    padded_q_quant_cast,
+                    padded_q_scale,
+                    weights[:num_padded_tokens],
+                    logits_dtype,
+                )
+                for start, end in ranges:
+                    _varlen_decode_rows(
+                        padded_q_quant_cast,
+                        padded_q_scale,
+                        decode_weights,
+                        kv_cache,
+                        decode_metadata,
+                        decode_width,
+                        attn_metadata_narrowed.max_seq_len,
+                        # Auto would take the 96..224 local prefill shortcut
+                        # on slices, unlike the parent batch's persistent top-k.
+                        "persistent" if split_r1 else topk_backend,
+                        topk_tokens,
+                        topk_indices_buffer,
+                        candidate_blocks,
+                        candidate_block_size,
+                        candidate_write,
+                        logits_dtype,
+                        start,
+                        end,
+                    )
+                return topk_indices_buffer
+        # DeepSeek R1: the adaptive long graph verifies >160 rows. Candidate
+        # source stays dense; consumers preserve original token indices for top-k.
+        table = decode_metadata.block_table
+        if (
+            split_r1 and 160 < num_padded_tokens <= _KV21_ROWS
+            and candidate_blocks is not None and not candidate_write
+            and not has_prefill and not needs_padded_path and next_n == 1
+            and decode_metadata.indices is None and decode_metadata.global_seq_lens is None
+            and candidate_block_size == 8 and candidate_blocks.shape[1] == 2048
+            and candidate_blocks.is_contiguous() and candidate_blocks.dtype == torch.int32
+            and kv_cache.shape[1:] == (64, 1, 132) and kv_cache.stride(1) == 132
+            and kv_cache.stride(-1) == 1 and kv_cache.dtype == torch.uint8
+            and padded_q_quant_cast.shape == (batch_size, 1, 32, 128)
+            and padded_q_quant_cast.is_contiguous() and padded_q_quant_cast.dtype == torch.float8_e4m3fn
+            and padded_q_scale is None and weights.dtype == torch.float32
+            and weights.is_contiguous() and weights.shape[1:] == (32,)
+            and seq_lens.is_contiguous() and seq_lens.dtype == torch.int32
+            and table.stride(1) == 1 and table.dtype == torch.int32
+        ):
+            from .ds1214_select import score_selected
+            logits = score_selected(padded_q_quant_cast, kv_cache, weights,
+                                    seq_lens, table, candidate_blocks, decode_width)
+            topk_indices = topk_indices_buffer[:num_padded_tokens, :topk_tokens]
+            get_indexer_topk(topk_backend)(
+                logits, seq_lens, 1, topk_indices, topk_tokens, attn_metadata_narrowed.max_seq_len
+            )
+            return topk_indices_buffer
         if current_platform.is_xpu():
             if padded_q_scale is not None:
                 raise RuntimeError("XPU fp8_paged_mqa_logits does not support FP4 Q")
@@ -1402,7 +1475,7 @@ def sparse_attn_indexer(
                 and decode_metadata.global_seq_lens is None
                 and row_repeat == 1
                 and vis.numel() == num_rows == seq_lens.numel()
-                and 0 < num_rows <= 160
+                and 0 < num_rows <= 224
                 and topk_tokens == 512
                 and 16384 <= logits.shape[1] <= 1048576
                 and logits.dtype == torch.float32

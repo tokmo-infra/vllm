@@ -3,6 +3,7 @@
 """Top-k kernels for the DSA sparse attention indexer."""
 
 import functools
+import os
 import time
 
 import torch
@@ -18,6 +19,7 @@ from vllm.v1.worker.workspace import current_workspace_manager
 logger = init_logger(__name__)
 
 RADIX_TOPK_WORKSPACE_SIZE = 1024 * 1024
+_DS1214_D = os.getenv("DS1214_ROLE") == "decode"
 
 # Prefill chunks with fewer rows run faster on top_k_per_row_prefill (GB300),
 # and their many distinct small shapes would JIT-compile gvr_2 mid-serving.
@@ -556,6 +558,31 @@ class SparseIndexerTopk(torch.nn.Module):
                 max_seq_len,
             )
         elif backend == "persistent":
+            # The EP16 decode graph pads FP32 logits to the model limit.
+            # Use the live exclusive row ends instead of splitting each row
+            # across CTAs based on that padded stride. A zero start makes
+            # prefill's row-relative indices valid decode coordinates.
+            num_rows = logits.shape[0]
+            if (
+                _DS1214_D
+                and self._backend == "auto"
+                and current_platform.is_device_capability_family(120)
+                and topk_tokens == 512
+                and 96 <= num_rows <= 224
+                and logits.dtype == torch.float32
+                and logits.stride(1) == 1
+                and logits.shape[1] in (524288, 1048576)
+                and topk_indices.shape == (num_rows, topk_tokens)
+                and topk_indices.is_contiguous()
+                and topk_indices.dtype == torch.int32
+                and not torch.are_deterministic_algorithms_enabled()
+            ):
+                ends = self._row_ends(seq_lens, next_n, num_rows).contiguous()
+                torch.ops._C.top_k_per_row_prefill(
+                    logits, torch.zeros_like(ends), ends, topk_indices,
+                    num_rows, logits.stride(0), 1, topk_tokens,
+                )
+                return
             (topk_workspace,) = current_workspace_manager().get_simultaneous(
                 ((RADIX_TOPK_WORKSPACE_SIZE,), torch.uint8),
             )
