@@ -4,6 +4,8 @@
 
 from typing import TYPE_CHECKING, ClassVar, cast
 
+import os
+
 import torch
 
 from vllm.config import VllmConfig
@@ -653,7 +655,8 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         if self._footer21 and cache is None:
             raise RuntimeError("KV21 missing compressed cache")
         fmt = "fp8_dsv41_fp4_ca" if self._footer21 else "fp8_dsv41"
-        backend = "cake" if self._footer21 and kw["query"].shape[0] <= 160 else "sparse"
+        limit = 224 if os.getenv("DS1214_ROLE") == "decode" else 160
+        backend = "cake" if self._footer21 and kw["query"].shape[0] <= limit else "sparse"
         return trtllm_batch_decode_sparse_mla_dsv4(
             **kw, backend=backend, kv_cache_format=fmt
         )

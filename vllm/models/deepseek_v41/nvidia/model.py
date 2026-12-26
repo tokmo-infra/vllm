@@ -1004,6 +1004,12 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
 
         self.engram_layout = EngramLayout.from_config(config)
         engram_config = vllm_config.engram_config
+        self.mask_host_engram_padding = bool(
+            engram_config
+            and engram_config.cpu_offload
+            and envs.VLLM_MOE_SKIP_PADDING
+            and vllm_config.parallel_config.prefill_context_parallel_size == 1
+        )
         self.vllm_config = vllm_config
         engram_prefetch_stream = (
             torch.cuda.Stream()
@@ -1303,6 +1309,11 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                     image_mask,
                     lookback_token_ids,
                     image_sentinel_mask(lookback_token_ids),
+                    is_padding=(
+                        get_forward_context().is_padding
+                        if self.mask_host_engram_padding
+                        else None
+                    ),
                 )
             else:
                 # DP-sharded lookups are collective, so a replica skipping the

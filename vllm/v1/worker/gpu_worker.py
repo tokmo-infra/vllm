@@ -120,6 +120,7 @@ from vllm.utils.torch_utils import (
     set_torch_threads_for_runtime,
 )
 from vllm.utils.vmm_driver import vmm_unavailable_reason
+from vllm.v1 import prefill_watch
 from vllm.v1.attention.backends.utils import record_kv_cache_layout
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig
@@ -1235,11 +1236,10 @@ class Worker(WorkerBase):
             # So leave a small buffer (=150MiB) to avoid OOM.
             redundancy_buffer_memory = 150 * (1 << 20)
 
-            non_kv_cache_memory = (
-                self.total_consumed
-                + self.peak_activation_memory
-                + cuda_graph_memory_bytes
-            )
+            # The activation reserve already includes the graph estimate.
+            # Replace it by the actual measurement for the startup hint.
+            transient = self.peak_activation_memory - self.cudagraph_memory_estimate
+            non_kv_cache_memory = self.total_consumed + transient + cuda_graph_memory_bytes
             kv_cache_memory_bytes_to_gpu_limit = (
                 self.init_snapshot.free_memory
                 - non_kv_cache_memory
@@ -1260,7 +1260,7 @@ class Worker(WorkerBase):
                 f"{format_gib(self.requested_memory)} GiB). "
                 f"Actual usage is {format_gib(self.total_consumed)} "
                 f"GiB for consumed memory (weights + non-torch), "
-                f"{format_gib(self.peak_activation_memory)} GiB "
+                f"{format_gib(transient)} GiB "
                 f"for peak activation, and {format_gib(cuda_graph_memory_bytes)} "
                 f"GiB for CUDAGraph memory. Replace gpu_memory_utilization "
                 f"config with `--kv-cache-memory="
@@ -1335,6 +1335,7 @@ class Worker(WorkerBase):
         # Warmup / first-compile is done — activate the `VLLM_GPU_SYNC_CHECK`
         # gate so subsequent `execute_model` / `sample_tokens` calls enforce it.
         enable_gpu_sync_check()
+        prefill_watch.start(self.parallel_config.data_parallel_rank, logger)
 
         num_kv_blocks = None
         if self.cache_config.enable_extensible_kv_cache:

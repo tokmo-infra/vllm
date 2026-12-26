@@ -206,6 +206,9 @@ def _indexer_k_cache_head_dim(index_head_dim: int, use_fp4_kv: bool) -> int:
 _KV21 = os.environ.get("DS1214_KV_LAYOUT", "")
 if _KV21 not in ("", "fp8", "fp4"):
     raise RuntimeError("unknown DS1214_KV_LAYOUT")
+_KV21_COMPACT = os.environ.get("DS1214_KV_COMPACT", "0") == "1"
+if _KV21_COMPACT and _KV21 != "fp4":
+    raise RuntimeError("DS1214_KV_COMPACT requires DS1214_KV_LAYOUT=fp4")
 
 
 def _use_v41_mxfp8_kv_record() -> bool:
@@ -634,6 +637,15 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             raise RuntimeError(
                 f"Invalid KV21 backend: {type(self).__name__}, {self.kv_cache_dtype}"
             )
+        if _KV21_COMPACT:
+            pc = vllm_config.parallel_config
+            if (
+                pc.pipeline_parallel_size != 1
+                or pc.tensor_parallel_size != 1
+                or pc.decode_context_parallel_size != 1
+                or cache_config.block_size != 64
+            ):
+                raise RuntimeError("KV21 compact requires TP/PP/DCP=1, block size 64")
         self.swa_bytes_per_token = 528 if self.kv_mxfp8 else 584
         # nvfp4_ds_mla keeps the MXFP8 sliding-window record and stores the
         # compressed cache as NVFP4 (256 B of e2m1 pairs + 32 e4m3 scales).
@@ -684,10 +696,12 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             block_size=32,
             packed_bytes_per_token=self.swa_bytes_per_token,
             packed_page_alignment=self.kv_page_alignment,
-            # FlashMLA reads the interleaved V4.1 records as rows of the whole
-            # cache, so the packed block has to hold whole rows of both.
+            # SM120 footer kernels address pages by byte stride. FlashMLA's
+            # interleaved rows instead require whole rows of both caches.
             packed_block_stride_alignment=(
-                math.lcm(self.swa_bytes_per_token, self.compressed_bytes_per_token)
+                512
+                if _KV21_COMPACT
+                else math.lcm(self.swa_bytes_per_token, self.compressed_bytes_per_token)
                 if self.kv_mxfp8
                 else None
             ),
@@ -1423,6 +1437,10 @@ class DeepseekV4IndexerCache(torch.nn.Module, AttentionLayerBase):
         page_alignment = (
             576 if uses_fp8_ds_mla_layout and not _use_v41_mxfp8_kv_record() else 512
         )
+        if _KV21_COMPACT:
+            if self.head_dim != 132 or self.dtype != torch.uint8:
+                raise RuntimeError("KV21 compact requires the 132-byte FP8 indexer")
+            page_alignment = 256
         spec = MLAAttentionSpec(
             block_size=self.cache_config.block_size,
             num_kv_heads=1,
@@ -1430,10 +1448,8 @@ class DeepseekV4IndexerCache(torch.nn.Module, AttentionLayerBase):
             head_size=self.head_dim,
             dtype=self.dtype,
             tokens_per_state=self.compress_ratio,
-            # The indexer page shares a physical block with the main KV cache
-            # (the block stride is the sum of every page in the group), so it
-            # has to carry the same padding: the packed KV pages' alignment,
-            # else 512B for FlashInfer sparse (#44577).
+            # Compact index pages keep 256-byte starts; the shared block
+            # stride is independently aligned by the SWA spec.
             alignment=page_alignment,
             # DeepGEMM's paged sparse logits need a 256B-aligned block stride;
             # V4 records keep their TMA stride (V4.1's is on the SWA spec).
